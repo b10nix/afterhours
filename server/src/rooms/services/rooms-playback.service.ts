@@ -2132,8 +2132,6 @@ export class RoomsPlaybackService {
     userId: string,
     dto: PlaybackPlayDto,
   ): Promise<RoomPlayback> {
-    this.validatePlayDtoSync(dto);
-
     const { entryToken, initialPlayback } = await this.coordinator.runExclusive(
       roomId,
       async () => {
@@ -2151,6 +2149,7 @@ export class RoomsPlaybackService {
         }
 
         await this.assertJamParticipant(room, userId, 'control playback');
+        this.validatePlayDtoSync(dto);
         this.ensureRevisionConstraint(room.playback, dto.expectedRevision);
 
         if (room.status === RoomStatus.Idle) {

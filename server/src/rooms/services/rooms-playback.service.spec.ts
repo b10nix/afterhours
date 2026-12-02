@@ -83,7 +83,12 @@ describe('RoomsPlaybackService', () => {
     service = module.get<RoomsPlaybackService>(RoomsPlaybackService);
   });
 
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   it('should reject playback if room not found', async () => {
+    jest.spyOn(require('fs'), 'existsSync').mockReturnValue(false);
     roomRepo.findOne.mockResolvedValue(null);
     await expect(
       service.startPlayback(roomId, hostId, { sourceId: 'development-sine' }),
@@ -128,6 +133,9 @@ describe('RoomsPlaybackService', () => {
   });
 
   it('should allow active host to start allowlisted playback and broadcast', async () => {
+    jest.spyOn(require('fs'), 'existsSync').mockImplementation((targetPath) =>
+      String(targetPath).endsWith('sine.wav') ? true : false,
+    );
     const existingPlayback = {
       roomId,
       streamGeneration: 1,
