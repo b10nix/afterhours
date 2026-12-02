@@ -65,6 +65,16 @@ export class MsePlayer implements IAudioFrameConsumer {
 
   private callbacks: MsePlayerCallbacks = {};
 
+  // Adaptive buffering & stall telemetry (M8.2.2)
+  private underrunCount = 0;
+  private totalBufferingMs = 0;
+  private longestStallMs = 0;
+  private stallStartedAtMs: number | null = null;
+  private lastFragmentArrivalAtMs: number | null = null;
+  private lastFragmentIntervalMs = 0;
+  private adaptiveJamBufferSec = 0.5;
+  private lastUnderrunAtMs = 0;
+
   // Buffer thresholds (seconds)
   private static readonly BUFFER_STARTUP_THRESHOLD = 1.0;
   private static readonly SYNC_DRIFT_THRESHOLD = 5.0;
@@ -681,6 +691,14 @@ export class MsePlayer implements IAudioFrameConsumer {
         this.autoplayBlocked = false;
         this.callbacks.onAutoplayUnlocked?.();
       }
+      if (this.stallStartedAtMs !== null) {
+        const stallMs = Math.max(0, Date.now() - this.stallStartedAtMs);
+        this.totalBufferingMs += stallMs;
+        if (stallMs > this.longestStallMs) {
+          this.longestStallMs = stallMs;
+        }
+        this.stallStartedAtMs = null;
+      }
       this.callbacks.onPlaybackStateChange?.('playing');
     });
 
@@ -698,6 +716,13 @@ export class MsePlayer implements IAudioFrameConsumer {
 
     audio.addEventListener('waiting', () => {
       this.isBuffering = true;
+      if (this.hasAppendedMedia && this.stallStartedAtMs === null) {
+        const now = Date.now();
+        this.stallStartedAtMs = now;
+        this.underrunCount += 1;
+        this.lastUnderrunAtMs = now;
+        this.adaptiveJamBufferSec = Math.min(1.8, this.adaptiveJamBufferSec + 0.4);
+      }
       this.callbacks.onPlaybackStateChange?.('buffering');
     });
 
@@ -861,20 +886,41 @@ export class MsePlayer implements IAudioFrameConsumer {
       return;
     }
 
-    // If incoming generation is newer than active, transition cleanly while PRESERVING basePositionSec
+    // If incoming generation is newer than active, transition cleanly while PRESERVING live playhead
     if (frame.streamGeneration > this.activeGeneration) {
-      this.resetStream(frame.streamGeneration, this.basePositionSec);
+      const preservedPosSec =
+        this.activeGeneration > 0 && this.audio && Number.isFinite(this.audio.currentTime)
+          ? Math.max(this.basePositionSec, this.audio.currentTime)
+          : this.basePositionSec;
+      this.resetStream(frame.streamGeneration, preservedPosSec);
     }
 
     const isInit =
       frame.isInitSegment || (frame.flags & AudioFrameFlags.IsInitSegment) !== 0;
+
+    // Track fragment cadence for diagnostics & adaptive buffer decay
+    if (!isInit) {
+      const now = Date.now();
+      if (this.lastFragmentArrivalAtMs !== null) {
+        this.lastFragmentIntervalMs = now - this.lastFragmentArrivalAtMs;
+      }
+      this.lastFragmentArrivalAtMs = now;
+      if (this.lastUnderrunAtMs > 0 && now - this.lastUnderrunAtMs > 30_000) {
+        this.adaptiveJamBufferSec = Math.max(0.5, this.adaptiveJamBufferSec - 0.1);
+        this.lastUnderrunAtMs = now;
+      }
+    }
 
     // Check discontinuity flag on media fragments
     // (Initialization segments carry stream setup flags and must be enqueued, not dropped)
     const isDiscontinuity =
       frame.isDiscontinuity || (frame.flags & AudioFrameFlags.Discontinuity) !== 0;
     if (isDiscontinuity && !isInit) {
-      this.handleDiscontinuity(frame.streamGeneration, this.basePositionSec);
+      const preservedPosSec =
+        this.audio && Number.isFinite(this.audio.currentTime)
+          ? Math.max(this.basePositionSec, this.audio.currentTime)
+          : this.basePositionSec;
+      this.handleDiscontinuity(frame.streamGeneration, preservedPosSec);
       return;
     }
 
@@ -1037,7 +1083,7 @@ export class MsePlayer implements IAudioFrameConsumer {
 
         const availableBuffer = end - this.audio.currentTime;
         const startupThreshold = this.jamModeSyncActive
-          ? Math.min(0.3, MsePlayer.BUFFER_STARTUP_THRESHOLD)
+          ? Math.min(this.adaptiveJamBufferSec, MsePlayer.BUFFER_STARTUP_THRESHOLD)
           : MsePlayer.BUFFER_STARTUP_THRESHOLD;
         // Once minimum buffer startup threshold is satisfied, initiate playback
         if (
@@ -1086,6 +1132,16 @@ export class MsePlayer implements IAudioFrameConsumer {
         // Ignored
       }
     }
+  }
+
+  public getStabilityMetrics() {
+    return {
+      underrunCount: this.underrunCount,
+      totalBufferingMs: this.totalBufferingMs,
+      longestStallMs: this.longestStallMs,
+      lastFragmentIntervalMs: this.lastFragmentIntervalMs,
+      adaptiveJamBufferSec: this.adaptiveJamBufferSec,
+    };
   }
 
   private startStartupWatchdog(): void {

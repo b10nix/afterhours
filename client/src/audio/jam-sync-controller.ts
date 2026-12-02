@@ -12,17 +12,19 @@ export interface JamDriftCorrectionConfig {
   seekCooldownMs: number;
   resyncFallbackMs: number;
   minReadyBufferedSec: number;
+  minCatchupBufferSec?: number;
 }
 
 export const DEFAULT_JAM_DRIFT_CONFIG: JamDriftCorrectionConfig = {
-  deadbandMs: 80,
+  deadbandMs: 120,
   nudgeMaxDriftMs: 450,
-  nudgeSoftRateDelta: 0.03,
-  nudgeFirmRateDelta: 0.05,
+  nudgeSoftRateDelta: 0.02,
+  nudgeFirmRateDelta: 0.035,
   nudgeFirmThresholdMs: 250,
   seekCooldownMs: 3000,
   resyncFallbackMs: 6000,
   minReadyBufferedSec: 0.15,
+  minCatchupBufferSec: 0.8,
 };
 
 export type JamDriftAction = 'none' | 'rate_nudge' | 'seek' | 'resync';
@@ -99,7 +101,24 @@ export function evaluateJamDriftCorrection(params: {
   }
 
   // Moderate drift -> apply smooth pitch-preserved playbackRate nudge
+  // Guard: never speed up (> 1.0x) when buffered ahead is thin, or MSE will underrun & stutter
   if (absDriftMs <= cfg.nudgeMaxDriftMs) {
+    if (driftMs > 0 && cfg.minCatchupBufferSec && cfg.minCatchupBufferSec > 0) {
+      let bufferedAheadSec = 0;
+      for (const [start, end] of bufferedRanges) {
+        if (localPosSec >= Math.max(0, start - 0.05) && localPosSec <= end) {
+          bufferedAheadSec = Math.max(bufferedAheadSec, end - localPosSec);
+        }
+      }
+      if (bufferedAheadSec < cfg.minCatchupBufferSec) {
+        return {
+          driftMs,
+          expectedPosSec,
+          action: 'none',
+          targetRate: 1.0,
+        };
+      }
+    }
     const delta =
       absDriftMs >= cfg.nudgeFirmThresholdMs
         ? cfg.nudgeFirmRateDelta

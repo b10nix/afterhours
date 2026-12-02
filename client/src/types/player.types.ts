@@ -46,6 +46,11 @@ export interface PlayerTelemetry {
   driftCorrectionCount?: number;
   lastDriftAction?: 'none' | 'rate_nudge' | 'seek' | 'resync';
   transitionLatencyMs?: number;
+  underrunCount?: number;
+  totalBufferingMs?: number;
+  longestStallMs?: number;
+  unexpectedRegressionCount?: number;
+  lastFragmentIntervalMs?: number;
 }
 
 export interface QueueItem {

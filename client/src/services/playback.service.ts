@@ -248,6 +248,10 @@ function evaluateJamDriftTick(): void {
     audioEngine.resetPlaybackRate();
   }
 
+  const mseMetrics = !isNativeJam && mse && typeof mse.getStabilityMetrics === 'function'
+    ? mse.getStabilityMetrics()
+    : null;
+
   usePlayerStore.getState().updateTelemetry({
     measuredDriftMs: evaluation.driftMs,
     expectedPositionSec: Number(evaluation.expectedPosSec.toFixed(3)),
@@ -255,6 +259,14 @@ function evaluateJamDriftTick(): void {
     rttMs: clockSync.rttMs,
     driftCorrectionCount: nextCount,
     lastDriftAction: evaluation.action,
+    ...(mseMetrics
+      ? {
+          underrunCount: mseMetrics.underrunCount,
+          totalBufferingMs: mseMetrics.totalBufferingMs,
+          longestStallMs: mseMetrics.longestStallMs,
+          lastFragmentIntervalMs: mseMetrics.lastFragmentIntervalMs,
+        }
+      : {}),
   });
 }
 

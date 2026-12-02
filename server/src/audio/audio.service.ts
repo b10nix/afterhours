@@ -51,6 +51,10 @@ interface RoomAudioState {
   firstMediaFragmentAtMs: number | null;
   ffmpegStartupMs: number | null;
   firstFrameMs: number | null;
+  fragmentCount?: number;
+  lastFragmentAtMs?: number | null;
+  maxFragmentGapMs?: number;
+  lastFragmentSizeBytes?: number;
 }
 
 export interface ActiveStreamMonitorItem {
@@ -81,6 +85,10 @@ export interface AudioStreamDiagnostics {
   firstMediaFragmentAtMs: number | null;
   ffmpegStartupMs: number | null;
   firstFrameMs: number | null;
+  fragmentCount?: number;
+  lastFragmentAtMs?: number | null;
+  maxFragmentGapMs?: number;
+  lastFragmentSizeBytes?: number;
 }
 
 /**
@@ -191,6 +199,10 @@ export class AudioService
     room.firstMediaFragmentAtMs = null;
     room.ffmpegStartupMs = null;
     room.firstFrameMs = null;
+    room.fragmentCount = 0;
+    room.lastFragmentAtMs = null;
+    room.maxFragmentGapMs = 0;
+    room.lastFragmentSizeBytes = 0;
 
     const parser = new Mp4BoxParser();
     room.parser = parser;
@@ -268,6 +280,17 @@ export class AudioService
           `[AudioService room=${roomId}] [T8] First mediaFragment ready at +${elapsed}ms (${fragment.length} bytes)`,
         );
       }
+
+      const fragNow = Date.now();
+      if (currentRoom.lastFragmentAtMs) {
+        const gapMs = fragNow - currentRoom.lastFragmentAtMs;
+        if (gapMs > (currentRoom.maxFragmentGapMs ?? 0)) {
+          currentRoom.maxFragmentGapMs = gapMs;
+        }
+      }
+      currentRoom.lastFragmentAtMs = fragNow;
+      currentRoom.fragmentCount = (currentRoom.fragmentCount ?? 0) + 1;
+      currentRoom.lastFragmentSizeBytes = fragment.length;
 
       currentRoom.sequenceNumber = (currentRoom.sequenceNumber + 1) >>> 0;
       const frame = buildBinaryAudioFrame(
@@ -795,6 +818,8 @@ export class AudioService
         '5',
         '-reconnect_max_retries',
         '3',
+        '-rw_timeout',
+        '10000000',
       );
       if (source.headers && Object.keys(source.headers).length > 0) {
         const headerStr = Object.entries(source.headers)
@@ -807,6 +832,7 @@ export class AudioService
       args.push('-ss', (source.seekPositionMs / 1000).toFixed(3));
     }
     args.push('-re');
+    args.push('-thread_queue_size', '512');
     args.push('-i', source.uri);
     args.push(
       '-vn',

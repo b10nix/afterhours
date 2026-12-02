@@ -216,13 +216,70 @@ export const useRoomStore = create<RoomState>((set, get) => ({
     const prev = get();
     const force = Boolean(options?.force);
     const incomingRev = typeof state.revision === 'number' ? state.revision : undefined;
+    const incomingGen =
+      typeof state.streamGeneration === 'number' ? state.streamGeneration : undefined;
+    const prevGen =
+      typeof prev.playbackState?.streamGeneration === 'number'
+        ? prev.playbackState.streamGeneration
+        : undefined;
     const isSameRoom = !prev.playbackState?.roomId || prev.playbackState.roomId === state.roomId;
 
-    if (!force && isSameRoom && incomingRev !== undefined && prev.lastRevision > 0) {
-      if (incomingRev < prev.lastRevision) {
+    if (!force && isSameRoom) {
+      // Reject strictly older stream generations on the same room
+      if (incomingGen !== undefined && prevGen !== undefined && prevGen > 0 && incomingGen < prevGen) {
         return false;
       }
+
+      // Reject strictly older revisions on the same room
+      if (incomingRev !== undefined && prev.lastRevision > 0 && incomingRev < prev.lastRevision) {
+        return false;
+      }
+
+      // Reject unexplained backward position jumps on the same active track & generation
+      const isIntentionalBackward =
+        state.reason === 'seek' ||
+        state.reason === 'restart' ||
+        state.reason === 'resync' ||
+        state.reason === 'track_change';
       if (
+        !isIntentionalBackward &&
+        prev.playbackState?.isPlaying &&
+        state.isPlaying &&
+        prev.playbackState?.trackId &&
+        state.trackId === prev.playbackState.trackId &&
+        incomingGen !== undefined &&
+        prevGen !== undefined &&
+        incomingGen === prevGen &&
+        (incomingRev === undefined || incomingRev <= prev.lastRevision)
+      ) {
+        const nowMs = Date.now();
+        const prevStartMs =
+          typeof prev.playbackState.startAtServerMs === 'number'
+            ? prev.playbackState.startAtServerMs
+            : prev.playbackState.startedAt
+              ? new Date(prev.playbackState.startedAt).getTime()
+              : NaN;
+        const incStartMs =
+          typeof state.startAtServerMs === 'number'
+            ? state.startAtServerMs
+            : state.startedAt
+              ? new Date(state.startedAt).getTime()
+              : NaN;
+        const prevPosMs =
+          (prev.playbackState.basePositionMs ?? 0) +
+          (Number.isFinite(prevStartMs) ? Math.max(0, nowMs - prevStartMs) : 0);
+        const incPosMs =
+          (state.basePositionMs ?? 0) +
+          (Number.isFinite(incStartMs) ? Math.max(0, nowMs - incStartMs) : 0);
+
+        if (incPosMs + 1500 < prevPosMs) {
+          return false;
+        }
+      }
+
+      if (
+        incomingRev !== undefined &&
+        prev.lastRevision > 0 &&
         incomingRev === prev.lastRevision &&
         prev.playbackState?.streamGeneration === state.streamGeneration &&
         prev.playbackState?.isPlaying === state.isPlaying &&
