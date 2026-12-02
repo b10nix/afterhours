@@ -1,0 +1,293 @@
+import {
+  CanonicalTrack,
+  CanonicalVersionType,
+  HotCacheStatus,
+  TrackAssetAvailabilityState,
+  TrackAssetPlaybackCapability,
+} from '../database/entities';
+import { NormalizedTrack } from '../providers/interfaces/music-provider.interface';
+import { CatalogFullTrackResolverService } from './catalog-full-track-resolver.service';
+import { TrackMatcherService } from './track-matcher.service';
+
+describe('CatalogFullTrackResolverService (M8.2.1)', () => {
+  const baseCanonical = (overrides: Partial<CanonicalTrack> = {}): CanonicalTrack =>
+    ({
+      id: 'ct-1',
+      title: 'drivers license',
+      normalizedTitle: 'drivers license',
+      primaryArtist: 'Olivia Rodrigo',
+      normalizedArtist: 'olivia rodrigo',
+      artists: ['Olivia Rodrigo'],
+      albumTitle: 'SOUR',
+      durationMs: 242_000,
+      isrc: 'USUG12004749',
+      explicit: true,
+      versionType: CanonicalVersionType.Original,
+      versionMarkers: [],
+      assets: [],
+      ...overrides,
+    }) as CanonicalTrack;
+
+  const makeService = (overrides: {
+    canonical?: CanonicalTrack | null;
+    hotCacheHit?: any;
+    hotCacheRepoEntry?: any;
+    policy?: any;
+    providers?: Record<string, any>;
+    resolvePlayback?: jest.Mock;
+    redisCache?: any;
+  } = {}) => {
+    const canonicalRepo: any = {
+      findOne: jest.fn().mockResolvedValue(overrides.canonical ?? baseCanonical()),
+    };
+    const assetRepo: any = {
+      save: jest.fn(async (a: any) => a),
+    };
+    const hotCacheRepo: any = {
+      findOne: jest.fn().mockResolvedValue(overrides.hotCacheRepoEntry ?? null),
+    };
+    const canonicalCatalog: any = {
+      getAssetsForCanonical: jest.fn().mockResolvedValue(overrides.canonical?.assets ?? []),
+      upsertProviderTrackAsset: jest.fn().mockResolvedValue({ asset: { legacyTrackId: 'legacy-1' } }),
+    };
+    const trackMatcher = new TrackMatcherService();
+    const policy = overrides.policy ?? {
+      vaultEnabled: true,
+      soundcloudEnabled: true,
+      youtubeMode: 'fallback',
+      deezerEnabled: true,
+    };
+    const providerMap = overrides.providers ?? {};
+    const providerManager: any = {
+      getSourcePolicy: jest.fn().mockResolvedValue(policy),
+      getProvider: jest.fn((name: string) => providerMap[name] ?? null),
+      resolvePlayback:
+        overrides.resolvePlayback ??
+        jest.fn().mockResolvedValue({ uri: 'https://cdn.example/full.m4a', isPreviewOnly: false }),
+    };
+    const hotCacheService: any = {
+      isEnabled: jest.fn().mockReturnValue(true),
+      findReadyCanonicalEntry: jest.fn().mockResolvedValue(overrides.hotCacheHit ?? null),
+    };
+
+    const service = new CatalogFullTrackResolverService(
+      canonicalRepo,
+      assetRepo,
+      hotCacheRepo,
+      canonicalCatalog,
+      trackMatcher,
+      providerManager,
+      hotCacheService,
+      overrides.redisCache,
+    );
+
+    return { service, providerManager, canonicalCatalog };
+  };
+
+  it('1. resolves Telegram Vault asset with highest priority', async () => {
+    const canonical = baseCanonical({
+      assets: [
+        {
+          id: 'a-vault',
+          provider: 'telegram_vault',
+          providerTrackId: 'tg-1',
+          legacyTrackId: 'track-vault-1',
+          availabilityState: TrackAssetAvailabilityState.Available,
+        } as any,
+      ],
+    });
+    const { service } = makeService({ canonical });
+    const res = await service.resolveCanonicalTrack('ct-1');
+    expect(res.playable).toBe(true);
+    expect(res.sourceKind).toBe('vault');
+    expect(res.preferredProvider).toBe('telegram_vault');
+    expect(res.preferredTrackId).toBe('track-vault-1');
+  });
+
+  it('2 & 3. resolves Local SSD and R2 Hot Cache entries cleanly', async () => {
+    for (const backend of ['local_disk', 'cloudflare_r2']) {
+      const { service } = makeService({
+        hotCacheHit: {
+          entry: {
+            provider: 'youtube',
+            externalId: 'yt-123',
+            storageBackend: backend,
+            status: HotCacheStatus.Ready,
+          },
+        },
+      });
+      const res = await service.resolveCanonicalTrack('ct-1');
+      expect(res.playable).toBe(true);
+      expect(res.sourceKind).toBe('hot_cache');
+      expect(res.preferredProvider).toBe('youtube');
+      expect(res.reason).toContain(backend);
+    }
+  });
+
+  it('4 & 5. resolves SoundCloud first and falls back to YouTube when SoundCloud has no match', async () => {
+    const scProvider = {
+      isEnabled: () => true,
+      searchTracks: jest.fn().mockResolvedValue([
+        {
+          id: 'sc-1',
+          provider: 'soundcloud',
+          externalId: 'sc-track-1',
+          title: 'drivers license',
+          artistName: 'Olivia Rodrigo',
+          durationMs: 242_000,
+          isPlayable: true,
+        },
+      ]),
+    };
+    const { service: scService } = makeService({
+      providers: { soundcloud: scProvider },
+    });
+    const scRes = await scService.resolveCanonicalTrack('ct-1');
+    expect(scRes.playable).toBe(true);
+    expect(scRes.preferredProvider).toBe('soundcloud');
+
+    const ytProvider = {
+      isEnabled: () => true,
+      searchTracks: jest.fn().mockResolvedValue([
+        {
+          id: 'yt-1',
+          provider: 'youtube',
+          externalId: 'ZmDBbnmKpqQ',
+          title: 'Olivia Rodrigo - drivers license (Official Audio)',
+          artistName: 'Olivia Rodrigo - Topic',
+          durationMs: 242_000,
+          isPlayable: true,
+        },
+      ]),
+    };
+    const { service: ytService } = makeService({
+      providers: {
+        soundcloud: { isEnabled: () => true, searchTracks: jest.fn().mockResolvedValue([]) },
+        youtube: ytProvider,
+      },
+    });
+    const ytRes = await ytService.resolveCanonicalTrack('ct-1');
+    expect(ytRes.playable).toBe(true);
+    expect(ytRes.preferredProvider).toBe('youtube');
+    expect(ytRes.preferredExternalId).toBe('ZmDBbnmKpqQ');
+  });
+
+  it('6 & 7. rejects Deezer 30s preview URLs as preview_only while accepting genuine Deezer full URLs', async () => {
+    const canonical = baseCanonical({
+      assets: [
+        {
+          id: 'a-dz',
+          provider: 'deezer',
+          providerTrackId: '1200',
+          availabilityState: TrackAssetAvailabilityState.PreviewOnly,
+          playbackCapability: TrackAssetPlaybackCapability.Preview,
+        } as any,
+      ],
+    });
+    const deezerProvider = {
+      isEnabled: () => true,
+      getCapabilities: () => ({ canStream: true }),
+    };
+
+    const { service: previewSvc } = makeService({
+      canonical,
+      providers: { deezer: deezerProvider },
+      resolvePlayback: jest
+        .fn()
+        .mockResolvedValue({ uri: 'https://cdns-preview-1.dzcdn.net/stream/c-abc123.mp3', isPreviewOnly: true }),
+    });
+    const previewRes = await previewSvc.resolveCanonicalTrack('ct-1');
+    expect(previewRes.playable).toBe(false);
+    expect(previewRes.status).toBe('preview_only');
+    expect(previewRes.isPreviewOnly).toBe(true);
+
+    const { service: fullSvc } = makeService({
+      canonical,
+      providers: { deezer: deezerProvider },
+      resolvePlayback: jest
+        .fn()
+        .mockResolvedValue({ uri: 'https://e-cdns-proxy-a.dzcdn.net/mobile/v1/full_track.flac', isPreviewOnly: false }),
+    });
+    const fullRes = await fullSvc.resolveCanonicalTrack('ct-1');
+    expect(fullRes.playable).toBe(true);
+    expect(fullRes.preferredProvider).toBe('deezer');
+  });
+
+  it('10, 11 & 12. distinguishes disabled, region-restricted, and timeout provider states', async () => {
+    const { service: disabledSvc } = makeService({
+      policy: {
+        vaultEnabled: false,
+        soundcloudEnabled: false,
+        youtubeMode: 'off',
+        deezerEnabled: false,
+      },
+    });
+    const disabledRes = await disabledSvc.resolveCanonicalTrack('ct-1');
+    expect(disabledRes.status).toBe('provider_disabled');
+
+    const { service: restrictedSvc } = makeService({
+      policy: { vaultEnabled: false, soundcloudEnabled: true, youtubeMode: 'off', deezerEnabled: false },
+      providers: {
+        soundcloud: {
+          isEnabled: () => true,
+          searchTracks: jest.fn().mockRejectedValue(new Error('Region restricted geo block')),
+        },
+      },
+    });
+    const restrictedRes = await restrictedSvc.resolveCanonicalTrack('ct-1');
+    expect(restrictedRes.status).toBe('provider_restricted');
+
+    const { service: timeoutSvc } = makeService({
+      policy: { vaultEnabled: false, soundcloudEnabled: true, youtubeMode: 'off', deezerEnabled: false },
+      providers: {
+        soundcloud: {
+          isEnabled: () => true,
+          searchTracks: jest.fn().mockRejectedValue(new Error('Request timed out after 10000ms')),
+        },
+      },
+    });
+    const timeoutRes = await timeoutSvc.resolveCanonicalTrack('ct-1');
+    expect(timeoutRes.status).toBe('temporarily_unavailable');
+  });
+
+  describe('Conservative Matching Safety', () => {
+    const { service } = makeService();
+    const canonical = baseCanonical();
+
+    const mkCand = (overrides: Partial<NormalizedTrack>): NormalizedTrack => ({
+      id: 'c-1',
+      provider: 'youtube',
+      externalId: 'ext-1',
+      title: 'drivers license',
+      artistName: 'Olivia Rodrigo',
+      durationMs: 242_000,
+      isPlayable: true,
+      isAvailable: true,
+      sourceAttribution: 'youtube',
+      playbackCapabilities: { streamType: 'stream', seekable: true },
+      ...overrides,
+    });
+
+    it('matches exact ISRC or title+artist+duration', () => {
+      const exact = service.selectConservativeMatch(canonical, [
+        mkCand({ externalId: 'ok-1' }),
+      ]);
+      expect(exact?.externalId).toBe('ok-1');
+    });
+
+    it('rejects remix, live, acoustic, cover, sped-up, slowed, wrong artist, and duration mismatch', () => {
+      const badCandidates: NormalizedTrack[] = [
+        mkCand({ externalId: 'remix', title: 'drivers license (Tiesto Remix)' }),
+        mkCand({ externalId: 'live', title: 'drivers license (Live at Tiny Desk)' }),
+        mkCand({ externalId: 'acoustic', title: 'drivers license (Acoustic)' }),
+        mkCand({ externalId: 'cover', title: 'drivers license (Cover)' }),
+        mkCand({ externalId: 'sped', title: 'drivers license (Sped Up)' }),
+        mkCand({ externalId: 'slowed', title: 'drivers license (Slowed + Reverb)' }),
+        mkCand({ externalId: 'wrong-artist', artistName: 'Random Cover Band' }),
+        mkCand({ externalId: 'wrong-dur', durationMs: 95_000 }),
+      ];
+
+      expect(service.selectConservativeMatch(canonical, badCandidates)).toBeNull();
+    });
+  });
+});

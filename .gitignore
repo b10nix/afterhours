@@ -1,0 +1,52 @@
+# Environment files (never commit real secrets)
+.env
+.env.*
+!.env.example
+!deploy/.env.example
+!deploy/.env.vps.example
+!server/.env.example
+*.local
+.env.local
+.env.*.local
+
+# Node & build artifacts
+node_modules/
+dist/
+dist-*/
+coverage/
+*.tsbuildinfo
+
+# Temp, runtime data, and logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+server/data/
+server/test-data/
+data/temp/
+backups/
+
+# Secrets, cookies, sessions, keys, certificates, and dumps
+secrets/
+.secrets/
+deploy/secrets/
+*.cookie
+*.cookie.txt
+*cookie*.txt
+*.cookies
+cookies/
+*.session
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.sql
+*.dump
+*.bak
+
+# Local workspace / agent / scratch directories
+.agent/
+.agents/
+.claude/
+scratch/

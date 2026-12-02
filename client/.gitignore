@@ -1,0 +1,21 @@
+# Local env files
+.env.local
+.env.*.local
+
+# Dependencies
+node_modules/
+
+# Production build artifacts
+dist/
+dist-ssr/
+*.local
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?

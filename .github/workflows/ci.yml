@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  server:
+    name: Server Build & Test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: server/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+
+  client:
+    name: Client Build & Test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: client/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+
+  docker-validate:
+    name: Validate VPS Compose & Build Images
+    runs-on: ubuntu-latest
+    needs: [server, client]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate VPS Compose configuration
+        run: |
+          docker compose \
+            --project-name afterhours-live-test \
+            --env-file deploy/.env.vps.example \
+            -f deploy/docker-compose.vps.yml \
+            config >/dev/null
+      - name: Verify forbidden host ports (80, 443, 8080) are not published
+        run: |
+          if docker compose \
+            --project-name afterhours-live-test \
+            --env-file deploy/.env.vps.example \
+            -f deploy/docker-compose.vps.yml \
+            config | grep -E 'published: "?(80|443|8080)"?'; then
+            echo "Forbidden host port found in VPS compose config!"
+            exit 1
+          fi
+      - name: Build VPS Docker images
+        run: |
+          docker compose \
+            --project-name afterhours-live-test \
+            --env-file deploy/.env.vps.example \
+            -f deploy/docker-compose.vps.yml \
+            build

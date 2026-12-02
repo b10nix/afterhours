@@ -1,0 +1,182 @@
+name: ${COMPOSE_PROJECT_NAME:-afterhours-live-test}
+
+x-vps-logging: &vps-logging
+  driver: local
+  options:
+    max-size: '20m'
+    max-file: '5'
+
+services:
+  gateway:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.caddy
+      args:
+        VITE_TELEGRAM_BOT_NAME: ${VITE_TELEGRAM_BOT_NAME:-}
+    restart: unless-stopped
+    logging: *vps-logging
+    ports:
+      - '${PUBLIC_HTTPS_PORT:-8443}:443'
+    environment:
+      DOMAIN: ${DOMAIN:-afterhoursfm.app}
+      ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL is required}
+      CF_API_TOKEN: ${CF_API_TOKEN:?CF_API_TOKEN is required}
+      PUBLIC_HTTPS_PORT: ${PUBLIC_HTTPS_PORT:-8443}
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    healthcheck:
+      test: ['CMD', 'wget', '--no-verbose', '--tries=1', '--spider', 'http://127.0.0.1:2019/config/']
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    depends_on:
+      server:
+        condition: service_healthy
+    networks:
+      - afterhours-vps-net
+
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    logging: *vps-logging
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-afterhours_v2_live_test}
+      POSTGRES_USER: ${POSTGRES_USER:-afterhours}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-afterhours} -d ${POSTGRES_DB:-afterhours_v2_live_test}']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - afterhours-vps-net
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    logging: *vps-logging
+    command: redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - afterhours-vps-net
+
+  bgutil-pot:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    restart: unless-stopped
+    logging: *vps-logging
+    healthcheck:
+      test: ['CMD', 'node', '-e', "const req=require('http').get('http://127.0.0.1:4416/ping',r=>{process.exit(r.statusCode===200?0:1)});req.on('error',()=>process.exit(1));"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    networks:
+      - afterhours-vps-net
+
+  server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.server
+    restart: unless-stopped
+    logging: *vps-logging
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: 3000
+      HOST: 0.0.0.0
+      DATABASE_URL: postgresql://${POSTGRES_USER:-afterhours}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@db:5432/${POSTGRES_DB:-afterhours_v2_live_test}
+      DATA_DIR: /app/data
+      CACHE_DIR: /app/data/hot-cache
+      FLAC_DIR: /app/data/flac
+      TEMP_DIR: /app/data/temp
+      VAULT_DIR: /app/data/vault
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      ENABLE_SWAGGER: ${ENABLE_SWAGGER:-false}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://afterhoursfm.app:8443}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      TELEGRAM_VAULT_CHAT_ID: ${TELEGRAM_VAULT_CHAT_ID:-}
+      TELEGRAM_VAULT_STRING_SESSION: ${TELEGRAM_VAULT_STRING_SESSION:-}
+      ADMIN_TELEGRAM_USER_IDS: ${ADMIN_TELEGRAM_USER_IDS:-}
+      AUTH_DATE_MAX_AGE_SEC: ${AUTH_DATE_MAX_AGE_SEC:-86400}
+      AUTH_CLOCK_SKEW_SEC: ${AUTH_CLOCK_SKEW_SEC:-60}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-7d}
+      WS_TICKET_EXPIRES_IN_SEC: ${WS_TICKET_EXPIRES_IN_SEC:-60}
+      COOKIE_DOMAIN: ${COOKIE_DOMAIN:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      REDIS_ENABLED: ${REDIS_ENABLED:-true}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      YTDLP_ENABLED: ${YTDLP_ENABLED:-true}
+      YTDLP_PATH: ${YTDLP_PATH:-yt-dlp}
+      YTDLP_PO_TOKEN_ENABLED: ${YTDLP_PO_TOKEN_ENABLED:-true}
+      YTDLP_POT_PROVIDER_URL: ${YTDLP_POT_PROVIDER_URL:-http://bgutil-pot:4416}
+      YOUTUBE_COOKIES_FILE: ${YOUTUBE_COOKIES_FILE:-/run/secrets/youtube-cookies.txt}
+      YTDLP_COOKIES_ENABLED: ${YTDLP_COOKIES_ENABLED:-false}
+      YTDLP_COOKIE_FILES: ${YTDLP_COOKIE_FILES:-}
+      YTDLP_COOKIE_FAILOVER_ENABLED: ${YTDLP_COOKIE_FAILOVER_ENABLED:-true}
+      YTDLP_COOKIE_MAX_ATTEMPTS: ${YTDLP_COOKIE_MAX_ATTEMPTS:-1}
+      YTDLP_PROXY: ${YTDLP_PROXY:-}
+      YTDLP_SEARCH_CACHE_TTL_SEC: ${YTDLP_SEARCH_CACHE_TTL_SEC:-300}
+      YTDLP_METADATA_CACHE_TTL_SEC: ${YTDLP_METADATA_CACHE_TTL_SEC:-900}
+      YTDLP_RESOLVED_URL_TTL_MAX_SEC: ${YTDLP_RESOLVED_URL_TTL_MAX_SEC:-120}
+      YTDLP_PREFETCH_ENABLED: ${YTDLP_PREFETCH_ENABLED:-false}
+      YTDLP_PREFETCH_MAX_CONCURRENT: ${YTDLP_PREFETCH_MAX_CONCURRENT:-1}
+      JAM_EXPERIMENTAL_NATIVE_AUDIO: ${JAM_EXPERIMENTAL_NATIVE_AUDIO:-false}
+      LASTFM_API_KEY: ${LASTFM_API_KEY:-}
+      LASTFM_USER_AGENT: ${LASTFM_USER_AGENT:-Afterhours/2.0}
+      LASTFM_PUBLIC_USE_APPROVED: ${LASTFM_PUBLIC_USE_APPROVED:-false}
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_ENDPOINT: ${R2_ENDPOINT:-}
+      R2_REGION: ${R2_REGION:-auto}
+      R2_VAULT_BUCKET: ${R2_VAULT_BUCKET:-afterhours-vault}
+      R2_HOT_CACHE_BUCKET: ${R2_HOT_CACHE_BUCKET:-afterhours-hot-cache}
+      R2_SIGNED_URL_TTL_SEC: ${R2_SIGNED_URL_TTL_SEC:-900}
+      R2_REQUEST_TIMEOUT_MS: ${R2_REQUEST_TIMEOUT_MS:-5000}
+      SOUNDCLOUD_ENABLED: ${SOUNDCLOUD_ENABLED:-true}
+      SOUNDCLOUD_COOKIES_FILE: ${SOUNDCLOUD_COOKIES_FILE:-/run/secrets/sc_cookies.txt}
+      SOUNDCLOUD_SEARCH_TIMEOUT_MS: ${SOUNDCLOUD_SEARCH_TIMEOUT_MS:-12000}
+      SOUNDCLOUD_RESOLVE_TIMEOUT_MS: ${SOUNDCLOUD_RESOLVE_TIMEOUT_MS:-15000}
+      SOUNDCLOUD_MAX_CONCURRENT: ${SOUNDCLOUD_MAX_CONCURRENT:-2}
+      SOUNDCLOUD_SEARCH_CACHE_TTL_SEC: ${SOUNDCLOUD_SEARCH_CACHE_TTL_SEC:-300}
+    volumes:
+      - app-data:/app/data
+      - ${YOUTUBE_COOKIES_HOST_DIR:-./secrets}:/run/secrets:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      bgutil-pot:
+        condition: service_started
+    healthcheck:
+      test: ['CMD', 'wget', '--no-verbose', '--tries=1', '--spider', 'http://127.0.0.1:3000/api/health/ready']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - afterhours-vps-net
+
+volumes:
+  pgdata:
+  app-data:
+  redis-data:
+  caddy-data:
+  caddy-config:
+
+networks:
+  afterhours-vps-net:
+    driver: bridge

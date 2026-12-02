@@ -1,0 +1,595 @@
+/**
+ * Music Provider Manager Service
+ * Milestone 6.2 — External Music Discovery & Direct Streaming Resolver
+ *
+ * Orchestrates external providers, dispatches parallel searches with timeout isolation,
+ * enforces provider capability policies, manages short-lived metadata caching,
+ * and handles secure playback resolution.
+ */
+
+import {
+  BadRequestException,
+  HttpException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  Optional,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { OperationalSwitchesService } from '../storage/operational-switches.service';
+import {
+  DEFAULT_MUSIC_SOURCES_POLICY,
+  MusicSourceConfigService,
+  MusicSourcesPolicy,
+} from '../storage/music-source-config.service';
+export type { MusicSourcesPolicy };
+import { AudiusProvider } from './adapters/audius.provider';
+import { DeezerProvider } from './adapters/deezer.provider';
+import { JamendoProvider } from './adapters/jamendo.provider';
+import { MusicBrainzProvider } from './adapters/musicbrainz.provider';
+import { SoundCloudProvider } from './adapters/soundcloud.provider';
+import { YouTubeProvider } from './adapters/youtube.provider';
+import { RedisCacheService } from './cache/redis-cache.service';
+import {
+  extractVersionModifiers,
+  normalizeForMatch,
+  selectBestYouTubeMatch,
+} from './youtube/youtube-match.util';
+import { YtdlpClassifiedError, YtdlpErrorCategory } from './youtube/ytdlp-error.types';
+import {
+  ExternalDiscoveryResponse,
+  IMusicProvider,
+  NormalizedArtist,
+  NormalizedTrack,
+  ResolvedPlaybackSource,
+} from './interfaces/music-provider.interface';
+
+interface CacheEntry<T> {
+  data: T;
+  cachedAt: number;
+}
+
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+@Injectable()
+export class ProviderManagerService {
+  private readonly logger = new Logger(ProviderManagerService.name);
+  private readonly providers = new Map<string, IMusicProvider>();
+  private readonly searchCache = new Map<string, CacheEntry<NormalizedTrack[]>>();
+  private readonly inFlightResolutions = new Map<string, Promise<ResolvedPlaybackSource>>();
+
+  /**
+   * M6.5: New external music search discovery is served strictly via YouTube InnerTube.
+   * Audius remains registered in `providers` solely to resolve legacy saved tracks.
+   */
+  private static readonly DISCOVERY_SEARCH_PROVIDER_IDS = new Set([
+    'soundcloud',
+    'deezer',
+    'youtube',
+  ]);
+
+  constructor(
+    private readonly audiusProvider: AudiusProvider,
+    private readonly musicBrainzProvider: MusicBrainzProvider,
+    private readonly jamendoProvider: JamendoProvider,
+    @Optional() private readonly youtubeProvider?: YouTubeProvider,
+    @Optional() private readonly cache?: RedisCacheService,
+    @Optional() private readonly soundcloudProvider?: SoundCloudProvider,
+    @Optional() private readonly operationalSwitches?: OperationalSwitchesService,
+    @Optional() private readonly musicSourceConfig?: MusicSourceConfigService,
+    @Optional() private readonly deezerProvider?: DeezerProvider,
+  ) {
+    this.registerProvider(this.audiusProvider);
+    this.registerProvider(this.musicBrainzProvider);
+    this.registerProvider(this.jamendoProvider);
+    if (this.soundcloudProvider) {
+      this.registerProvider(this.soundcloudProvider);
+    }
+    if (this.deezerProvider) {
+      this.registerProvider(this.deezerProvider);
+    }
+    if (this.youtubeProvider) {
+      this.registerProvider(this.youtubeProvider);
+    }
+    this.musicSourceConfig?.registerOnPolicyChanged(() => {
+      this.searchCache.clear();
+    });
+  }
+
+  public clearSearchCache(): void {
+    this.searchCache.clear();
+  }
+
+  public async getSourcePolicy(): Promise<MusicSourcesPolicy> {
+    if (!this.musicSourceConfig) {
+      return { ...DEFAULT_MUSIC_SOURCES_POLICY };
+    }
+    return this.musicSourceConfig.getPolicy();
+  }
+
+  private isAllowedForSearch(providerId: string, policy: MusicSourcesPolicy): boolean {
+    const id = (providerId || '').toLowerCase();
+    if (id === 'soundcloud') return policy.soundcloudEnabled;
+    if (id === 'deezer') return policy.deezerEnabled;
+    if (id === 'youtube') return policy.youtubeMode === 'on';
+    return true;
+  }
+
+  private assertAllowedForPlayback(
+    providerId: string,
+    policy: MusicSourcesPolicy,
+    isFallback = false,
+  ): void {
+    const id = (providerId || '').toLowerCase();
+    if (id === 'soundcloud' && !policy.soundcloudEnabled) {
+      throw new ServiceUnavailableException(
+        'SoundCloud is currently disabled by administrator policy.',
+      );
+    }
+    if (id === 'deezer' && !policy.deezerEnabled) {
+      throw new ServiceUnavailableException(
+        'Deezer is currently disabled by administrator policy.',
+      );
+    }
+    if (id === 'youtube') {
+      if (policy.youtubeMode === 'off') {
+        throw new ServiceUnavailableException(
+          'YouTube is currently disabled by administrator policy.',
+        );
+      }
+      if (policy.youtubeMode === 'fallback_only' && !isFallback) {
+        throw new ServiceUnavailableException(
+          'YouTube direct playback is disabled (FALLBACK_ONLY mode is active).',
+        );
+      }
+    }
+  }
+
+  public registerProvider(provider: IMusicProvider): void {
+    this.providers.set(provider.id.toLowerCase(), provider);
+    this.logger.log(
+      `Registered music provider: "${provider.name}" (id: ${provider.id}, enabled: ${provider.isEnabled()})`,
+    );
+  }
+
+  public getProvider(id: string): IMusicProvider | undefined {
+    return this.providers.get((id || '').toLowerCase());
+  }
+
+  public getEnabledProviders(): IMusicProvider[] {
+    return Array.from(this.providers.values()).filter((p) => p.isEnabled());
+  }
+
+  /**
+   * Dispatches parallel searches across all enabled providers.
+   * Isolates provider timeouts so one slow provider cannot block or degrade the user experience.
+   */
+  public async searchTracks(query: string, limit = 20): Promise<NormalizedTrack[]> {
+    const q = (query || '').trim();
+    if (!q) return [];
+
+    const cacheKey = `tracks:${q.toLowerCase()}:${limit}`;
+    const cached = this.searchCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAt < SEARCH_CACHE_TTL_MS) {
+      return cached.data;
+    }
+
+    const policy = await this.getSourcePolicy();
+    const enabled = this.getEnabledProviders().filter(
+      (p) =>
+        ProviderManagerService.DISCOVERY_SEARCH_PROVIDER_IDS.has(p.id) &&
+        this.isAllowedForSearch(p.id, policy) &&
+        p.getCapabilities().canSearchTracks,
+    );
+
+    if (enabled.length === 0) return [];
+
+    const searchPromises = enabled.map(async (provider) => {
+      try {
+        return await provider.searchTracks(q, limit);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logger.warn(`Provider "${provider.name}" search threw error: ${msg}`);
+        return [];
+      }
+    });
+
+    const settled = await Promise.allSettled(searchPromises);
+    const combined: NormalizedTrack[] = [];
+
+    for (const result of settled) {
+      if (result.status === 'fulfilled' && Array.isArray(result.value)) {
+        combined.push(...result.value);
+      }
+    }
+
+    // Sort: Playable tracks first, then preserve provider relevance
+    combined.sort((a, b) => {
+      if (a.isPlayable === b.isPlayable) return 0;
+      return a.isPlayable ? -1 : 1;
+    });
+
+    const sliced = combined.slice(0, limit);
+    this.searchCache.set(cacheKey, { data: sliced, cachedAt: Date.now() });
+
+    return sliced;
+  }
+
+  /**
+   * Executes unified discovery search:
+   * 1. SoundCloud (Primary Search)
+   * 2. YouTube InnerTube (Secondary Search)
+   * Orders SoundCloud results first, YouTube underneath, with conservative deduplication.
+   */
+  public async searchDiscovery(
+    query: string,
+    limit = 20,
+    continuation?: string,
+  ): Promise<ExternalDiscoveryResponse> {
+    const q = (query || '').trim();
+    if (!q && !continuation) {
+      return { tracks: [], playlists: [] };
+    }
+
+    const policy = await this.getSourcePolicy();
+
+    // Continuation pages belong to YouTube InnerTube pagination
+    if (continuation) {
+      if (
+        policy.youtubeMode !== 'on' ||
+        !this.youtubeProvider ||
+        !this.youtubeProvider.isEnabled()
+      ) {
+        return { tracks: [], playlists: [] };
+      }
+      return this.youtubeProvider.searchDiscovery(q, limit, continuation);
+    }
+
+    const scPromise =
+      policy.soundcloudEnabled &&
+      this.soundcloudProvider &&
+      this.soundcloudProvider.isEnabled()
+        ? this.soundcloudProvider.searchTracks(q, Math.min(limit, 8))
+        : Promise.resolve<NormalizedTrack[]>([]);
+
+    const dzPromise =
+      policy.deezerEnabled &&
+      this.deezerProvider &&
+      this.deezerProvider.isEnabled()
+        ? this.deezerProvider.searchTracks(q, Math.min(limit, 6))
+        : Promise.resolve<NormalizedTrack[]>([]);
+
+    const ytPromise =
+      policy.youtubeMode === 'on' &&
+      this.youtubeProvider &&
+      this.youtubeProvider.isEnabled()
+        ? this.youtubeProvider.searchDiscovery(q, limit)
+        : Promise.resolve<ExternalDiscoveryResponse>({ tracks: [], playlists: [] });
+
+    const [scResult, dzResult, ytResult] = await Promise.allSettled([
+      scPromise,
+      dzPromise,
+      ytPromise,
+    ]);
+    const scTracks = scResult.status === 'fulfilled' ? scResult.value : [];
+    const dzTracks = dzResult.status === 'fulfilled' ? dzResult.value : [];
+    const ytDiscovery: ExternalDiscoveryResponse =
+      ytResult.status === 'fulfilled' ? ytResult.value : { tracks: [], playlists: [] };
+
+    const dedupedDzTracks = dzTracks.filter(
+      (dz) => !scTracks.some((sc) => this.isSameRecording(sc, dz)),
+    );
+    const primaryPlusDz = [...scTracks, ...dedupedDzTracks];
+
+    // Deduplicate YouTube tracks that represent the exact same recording as SoundCloud or Deezer
+    const dedupedYtTracks = ytDiscovery.tracks.filter(
+      (yt) => !primaryPlusDz.some((p) => this.isSameRecording(p, yt)),
+    );
+
+    return {
+      tracks: [...primaryPlusDz, ...dedupedYtTracks].slice(0, limit),
+      playlists: ytDiscovery.playlists || [],
+      continuation: ytDiscovery.continuation,
+    };
+  }
+
+  private isSameRecording(primary: NormalizedTrack, secondary: NormalizedTrack): boolean {
+    const pTitle = normalizeForMatch(primary.title);
+    const sTitle = normalizeForMatch(secondary.title);
+    if (!pTitle || !sTitle || pTitle !== sTitle) {
+      return false;
+    }
+
+    // Never merge different versions (remix, live, cover, acoustic, etc.)
+    const pMods = extractVersionModifiers(primary.title);
+    const sMods = extractVersionModifiers(secondary.title);
+    if (pMods.size !== sMods.size) return false;
+    for (const mod of pMods) {
+      if (!sMods.has(mod)) return false;
+    }
+
+    const pArtist = normalizeForMatch(primary.artistName);
+    const sArtist = normalizeForMatch(secondary.artistName);
+    const artistMatches =
+      pArtist === sArtist ||
+      (pArtist.length > 2 && sArtist.includes(pArtist)) ||
+      (sArtist.length > 2 && pArtist.includes(sArtist));
+    if (!artistMatches) {
+      return false;
+    }
+
+    if (primary.durationMs > 0 && secondary.durationMs > 0) {
+      if (Math.abs(primary.durationMs - secondary.durationMs) > 15_000) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  /**
+   * Discovers related tracks via YouTube Music InnerTube (for autoplay / radio).
+   * Never delegates to Audius or mutates explicit user queues.
+   */
+  public async getRelatedTracks(
+    providerId: string,
+    externalId: string,
+    limit = 12,
+  ): Promise<NormalizedTrack[]> {
+    if (
+      providerId.toLowerCase() !== 'youtube' ||
+      !this.youtubeProvider ||
+      !this.youtubeProvider.isEnabled()
+    ) {
+      return [];
+    }
+    return this.youtubeProvider.getRelatedTracks(externalId, limit);
+  }
+
+  /**
+   * Dispatches artist search across active discovery providers only.
+   */
+  public async searchArtists(query: string, limit = 10): Promise<NormalizedArtist[]> {
+    const q = (query || '').trim();
+    if (!q) return [];
+
+    const enabled = this.getEnabledProviders().filter(
+      (p) =>
+        ProviderManagerService.DISCOVERY_SEARCH_PROVIDER_IDS.has(p.id) &&
+        p.getCapabilities().canSearchArtists &&
+        typeof p.searchArtists === 'function',
+    );
+
+    const promises = enabled.map(async (p) => {
+      try {
+        return await p.searchArtists!(q, limit);
+      } catch {
+        return [];
+      }
+    });
+
+    const settled = await Promise.allSettled(promises);
+    const combined: NormalizedArtist[] = [];
+    for (const res of settled) {
+      if (res.status === 'fulfilled') combined.push(...res.value);
+    }
+    return combined.slice(0, limit);
+  }
+
+  /**
+   * Retrieves track metadata from designated provider.
+   */
+  public async getTrackDetails(
+    providerId: string,
+    externalId: string,
+  ): Promise<NormalizedTrack | null> {
+    const provider = this.getProvider(providerId);
+    if (!provider || !provider.isEnabled()) {
+      throw new NotFoundException(`Provider "${providerId}" is not available`);
+    }
+
+    return provider.getTrackDetails(externalId);
+  }
+
+  /**
+   * Resolves direct, authorized playable audio source for an external track.
+   * Includes Redis stream caching (warm repeat playback) and single-flight in-flight deduplication.
+   */
+  public async resolvePlayback(
+    providerId: string,
+    externalId: string,
+    opts?: { isFallback?: boolean },
+  ): Promise<ResolvedPlaybackSource> {
+    if (await this.operationalSwitches?.isVaultOnlyMode()) {
+      throw new ServiceUnavailableException(
+        'Vault-Only Mode is active: external streaming extraction is temporarily disabled.',
+      );
+    }
+
+    const policy = await this.getSourcePolicy();
+    this.assertAllowedForPlayback(providerId, policy, Boolean(opts?.isFallback));
+
+    const provider = this.getProvider(providerId);
+    if (!provider) {
+      throw new BadRequestException(`Unknown music provider: "${providerId}"`);
+    }
+
+    if (!provider.isEnabled()) {
+      throw new BadRequestException(
+        `Music provider "${provider.name}" is currently disabled`,
+      );
+    }
+
+    const caps = provider.getCapabilities();
+    if (!caps.canStream) {
+      throw new BadRequestException(
+        `Provider "${provider.name}" does not support direct audio playback (search/metadata only)`,
+      );
+    }
+
+    const cleanProviderId = providerId.toLowerCase();
+    const cacheKey = RedisCacheService.getStreamKey(cleanProviderId, externalId);
+
+    // 1. Check Redis / memory stream cache for warm repeated playback
+    if (this.cache) {
+      try {
+        const cached = await this.cache.get<ResolvedPlaybackSource>(cacheKey);
+        if (cached && cached.uri) {
+          this.logger.log(
+            `[ProviderManager] Stream cache hit for ${cleanProviderId}:${externalId} (warm startup)`,
+          );
+          return cached;
+        }
+      } catch (err) {
+        this.logger.warn(`[ProviderManager] Stream cache lookup error: ${err}`);
+      }
+    }
+
+    // 2. Single-Flight Deduplication: share existing in-flight promise for concurrent identical requests
+    const flightKey = `${cleanProviderId}:${externalId}`;
+    const inFlight = this.inFlightResolutions.get(flightKey);
+    if (inFlight) {
+      this.logger.log(`[ProviderManager] Deduplicating concurrent resolution for ${flightKey}`);
+      return inFlight;
+    }
+
+    const resolutionPromise = (async () => {
+      try {
+        const resolved = await provider.resolvePlayback(externalId);
+        if (!resolved || !resolved.uri) {
+          throw new BadRequestException(
+            `Failed to resolve playable media source for track "${externalId}" from provider "${provider.name}"`,
+          );
+        }
+
+        // Cache resolved stream URL with safe, bounded TTL
+        if (this.cache) {
+          try {
+            let ttlSec = cleanProviderId === 'youtube' ? 120 : 600; // 2 min max for YouTube, 10 min for Audius/Jamendo
+            if (resolved.expiresAt) {
+              const expSec = resolved.expiresAt > 1e11 ? Math.floor(resolved.expiresAt / 1000) : resolved.expiresAt;
+              const remaining = expSec - Math.floor(Date.now() / 1000) - 30;
+              if (remaining > 10) {
+                ttlSec = Math.min(ttlSec, remaining);
+              }
+            }
+            await this.cache.set(cacheKey, resolved, ttlSec);
+          } catch (cacheErr) {
+            this.logger.warn(`[ProviderManager] Failed to cache stream for ${flightKey}: ${cacheErr}`);
+          }
+        }
+
+        return resolved;
+      } catch (err: unknown) {
+        if (err instanceof HttpException) {
+          throw err;
+        }
+        if (
+          err instanceof YtdlpClassifiedError &&
+          err.category === YtdlpErrorCategory.BOT_VERIFICATION_REQUIRED
+        ) {
+          throw new BadRequestException(
+            `Provider "${provider.name}" requires authentication/cookies for this track: ${err.message}`,
+          );
+        }
+        if (err instanceof YtdlpClassifiedError) {
+          throw new BadRequestException(err.consumerMessage || err.message);
+        }
+        throw err;
+      } finally {
+        this.inFlightResolutions.delete(flightKey);
+      }
+    })();
+
+    this.inFlightResolutions.set(flightKey, resolutionPromise);
+    return resolutionPromise;
+  }
+
+  /**
+   * Resolves playback for an external track, automatically falling back from SoundCloud
+   * to YouTube when SoundCloud is preview-only, unavailable, or extraction fails.
+   */
+  public async resolvePlaybackWithFallback(
+    providerId: string,
+    externalId: string,
+    trackMeta?: { title?: string | null; artistName?: string | null; durationMs?: number | null },
+  ): Promise<{
+    actualProvider: string;
+    actualExternalId: string;
+    resolved: ResolvedPlaybackSource;
+    fellBack: boolean;
+  }> {
+    const cleanProvider = (providerId || '').toLowerCase();
+    try {
+      const resolved = await this.resolvePlayback(cleanProvider, externalId);
+      return {
+        actualProvider: cleanProvider,
+        actualExternalId: externalId,
+        resolved,
+        fellBack: false,
+      };
+    } catch (err: unknown) {
+      const policy = await this.getSourcePolicy();
+      if (cleanProvider === 'soundcloud' && !policy.soundcloudEnabled) {
+        throw err;
+      }
+      if (
+        cleanProvider !== 'soundcloud' ||
+        policy.youtubeMode === 'off' ||
+        !this.youtubeProvider ||
+        !this.youtubeProvider.isEnabled()
+      ) {
+        throw err;
+      }
+
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn(
+        `SoundCloud resolution failed for "${externalId}" (${msg}); attempting YouTube fallback`,
+      );
+
+      let title = (trackMeta?.title || '').trim();
+      let artistName = (trackMeta?.artistName || '').trim();
+      let durationMs = trackMeta?.durationMs || 0;
+
+      if (!title || !artistName) {
+        const details = await this.soundcloudProvider?.getTrackDetails(externalId).catch(() => null);
+        if (details) {
+          title = title || details.title;
+          artistName = artistName || details.artistName;
+          durationMs = durationMs || details.durationMs;
+        }
+      }
+
+      if (!title || !artistName) {
+        throw new BadRequestException(
+          'SoundCloud track is preview-only or unavailable, and insufficient metadata exists for YouTube fallback.',
+        );
+      }
+
+      const ytCandidates = await this.youtubeProvider.searchTracks(`${artistName} ${title}`, 8);
+      const filteredByDuration =
+        durationMs > 31_000
+          ? ytCandidates.filter(
+              (c) => !c.durationMs || Math.abs(c.durationMs - durationMs) <= 25_000,
+            )
+          : ytCandidates;
+
+      const match = selectBestYouTubeMatch(artistName, title, filteredByDuration);
+      if (!match) {
+        throw new BadRequestException(
+          `SoundCloud track "${title}" is unavailable/preview-only and no reliable YouTube match was found.`,
+        );
+      }
+
+      const ytResolved = await this.resolvePlayback('youtube', match.candidate.externalId, {
+        isFallback: true,
+      });
+      return {
+        actualProvider: 'youtube',
+        actualExternalId: match.candidate.externalId,
+        resolved: ytResolved,
+        fellBack: true,
+      };
+    }
+  }
+}

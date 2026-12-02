@@ -1,0 +1,413 @@
+/**
+ * Serialized MSE Buffer & FIFO Queue Manager
+ * Handles updateend synchronization, QuotaExceededError recovery,
+ * old range eviction (>10s behind playhead), and playback drift telemetry.
+ */
+
+export interface BufferManagerCallbacks {
+  onDriftUpdate?: (driftSec: number, bufferedEndSec: number, currentTimeSec: number) => void;
+  onBufferedChange?: () => void;
+  onQuotaExceeded?: () => void;
+  onError?: (error: Error) => void;
+}
+
+export interface QueueItem {
+  data: ArrayBuffer;
+  isInit: boolean;
+}
+
+export class BufferManager {
+  private queue: QueueItem[] = [];
+  private currentItem: QueueItem | null = null;
+  private isProcessing = false;
+  private isEvicting = false;
+  private isClearing = false;
+  private clearResolvers: Array<() => void> = [];
+  private pendingTimestampOffset: number | null = null;
+  private sb: SourceBuffer | null = null;
+  private audio: HTMLAudioElement | null = null;
+  private callbacks: BufferManagerCallbacks = {};
+
+  private successfulAppends = 0;
+  private initSegmentAppends = 0;
+  private mediaFragmentAppends = 0;
+  private errorCount = 0;
+
+  // Preserve at least 10 seconds behind playhead on routine or quota evictions
+  private static readonly PRESERVE_BEHIND_SEC = 10;
+  private static readonly EVICTION_INTERVAL_MS = 15000;
+  private lastEvictionTime = 0;
+
+  constructor(callbacks?: BufferManagerCallbacks) {
+    if (callbacks) {
+      this.callbacks = callbacks;
+    }
+  }
+
+  public setSourceBuffer(sb: SourceBuffer | null): void {
+    if (this.sb === sb) return;
+
+    if (this.sb) {
+      this.removeEventListeners(this.sb);
+    }
+
+    this.sb = sb;
+    this.isProcessing = false;
+    this.isEvicting = false;
+    this.isClearing = false;
+    this.resolveClearWaiters();
+
+    if (this.sb) {
+      if (this.pendingTimestampOffset !== null && !this.sb.updating) {
+        try {
+          this.sb.timestampOffset = this.pendingTimestampOffset;
+        } catch {
+          // Ignored
+        }
+        this.pendingTimestampOffset = null;
+      }
+      this.addEventListeners(this.sb);
+      if (this.queue.length > 0) {
+        this.processQueue();
+      }
+    }
+  }
+
+  public setAudioElement(audio: HTMLAudioElement | null): void {
+    this.audio = audio;
+  }
+
+  public setCallbacks(callbacks: BufferManagerCallbacks): void {
+    this.callbacks = callbacks;
+  }
+
+  private addEventListeners(sb: SourceBuffer): void {
+    sb.addEventListener('updateend', this.handleUpdateEnd);
+    sb.addEventListener('error', this.handleBufferError);
+  }
+
+  private removeEventListeners(sb: SourceBuffer): void {
+    sb.removeEventListener('updateend', this.handleUpdateEnd);
+    sb.removeEventListener('error', this.handleBufferError);
+  }
+
+  private handleUpdateEnd = (): void => {
+    const wasEvicting = this.isEvicting;
+    this.isProcessing = false;
+    this.isEvicting = false;
+
+    if (this.isClearing) {
+      this.continueAbortAndClear();
+      return;
+    }
+
+    if (!wasEvicting) {
+      this.successfulAppends++;
+      if (this.currentItem?.isInit) {
+        this.initSegmentAppends++;
+      } else {
+        this.mediaFragmentAppends++;
+      }
+      this.currentItem = null;
+    }
+
+    // Check drift and telemetry after every buffer update
+    this.evaluateDrift();
+    this.callbacks.onBufferedChange?.();
+
+    // Trigger routine eviction if enough time has passed
+    if (!wasEvicting) {
+      const now = Date.now();
+      if (now - this.lastEvictionTime > BufferManager.EVICTION_INTERVAL_MS) {
+        this.lastEvictionTime = now;
+        this.evictStaleRanges();
+      }
+    }
+
+    // Process next queued operation
+    this.processQueue();
+  };
+
+  private handleBufferError = (e: Event): void => {
+    this.isProcessing = false;
+    this.isEvicting = false;
+    this.errorCount++;
+    this.currentItem = null;
+    if (this.isClearing) {
+      this.isClearing = false;
+      this.resolveClearWaiters();
+    }
+    const err = new Error(`SourceBuffer error encountered: ${e.type}`);
+    this.callbacks.onError?.(err);
+  };
+
+  /**
+   * Enqueue a raw audio fragment (InitSegment or MediaFragment)
+   */
+  public enqueue(data: ArrayBuffer, isInit = false): void {
+    this.queue.push({ data, isInit });
+    this.processQueue();
+  }
+
+  public getStats() {
+    return {
+      successfulAppends: this.successfulAppends,
+      initSegmentAppends: this.initSegmentAppends,
+      mediaFragmentAppends: this.mediaFragmentAppends,
+      errorCount: this.errorCount,
+      queueLength: this.queue.length,
+      isProcessing: this.isProcessing,
+      isEvicting: this.isEvicting,
+    };
+  }
+
+  /**
+   * Process the FIFO queue sequentially
+   */
+  public processQueue(): void {
+    if (!this.sb || this.isProcessing || this.isEvicting || this.isClearing) {
+      return;
+    }
+
+    if (this.sb.updating) {
+      return;
+    }
+
+    if (this.queue.length === 0) {
+      return;
+    }
+
+    const nextItem = this.queue.shift();
+    if (!nextItem) return;
+
+    try {
+      this.isProcessing = true;
+      this.currentItem = nextItem;
+      this.sb.appendBuffer(nextItem.data);
+    } catch (err: unknown) {
+      this.isProcessing = false;
+      this.currentItem = null;
+      const error = err as Error;
+
+      // Handle browser buffer memory pressure
+      if (error.name === 'QuotaExceededError') {
+        this.callbacks.onQuotaExceeded?.();
+        // Re-insert segment at front of queue
+        this.queue.unshift(nextItem);
+        // Force aggressive eviction of past ranges > 10s behind playhead
+        this.evictStaleRanges(true);
+      } else {
+        this.callbacks.onError?.(error);
+      }
+    }
+  }
+
+  /**
+   * Evict buffered audio ranges that are >10 seconds behind current playhead.
+   */
+  public evictStaleRanges(aggressive = false): boolean {
+    if (!this.sb || this.sb.updating || this.isProcessing || this.isEvicting || this.isClearing) {
+      return false;
+    }
+
+    try {
+      if (this.sb.buffered.length === 0) {
+        return false;
+      }
+
+      const currentTime = this.audio?.currentTime ?? 0;
+      const preserveSec = aggressive ? 5 : BufferManager.PRESERVE_BEHIND_SEC;
+      const evictionThreshold = currentTime - preserveSec;
+
+      if (evictionThreshold <= 0) {
+        return false;
+      }
+
+      const start = this.sb.buffered.start(0);
+      if (start < evictionThreshold) {
+        this.isEvicting = true;
+        this.sb.remove(start, evictionThreshold);
+        return true;
+      }
+    } catch {
+      this.isEvicting = false;
+    }
+
+    return false;
+  }
+
+  /**
+   * Calculate drift between latest buffered range end and audio element currentTime
+   */
+  public evaluateDrift(): void {
+    if (!this.sb || !this.audio) return;
+
+    try {
+      if (this.sb.buffered.length > 0) {
+        const bufferedEnd = this.sb.buffered.end(this.sb.buffered.length - 1);
+        const currentTime = this.audio.currentTime;
+        const driftSec = Math.max(0, bufferedEnd - currentTime);
+        this.callbacks.onDriftUpdate?.(driftSec, bufferedEnd, currentTime);
+
+        // Reflect telemetry onto audio dataset for DOM observability
+        if (this.audio.dataset) {
+          this.audio.dataset.currentTime = currentTime.toFixed(3);
+          this.audio.dataset.paused = String(this.audio.paused);
+          this.audio.dataset.readyState = String(this.audio.readyState);
+          this.audio.dataset.updating = String(this.sb.updating);
+          this.audio.dataset.bufferedRanges = String(this.sb.buffered.length);
+          this.audio.dataset.bufferedStart = this.sb.buffered.start(0).toFixed(3);
+          this.audio.dataset.bufferedEnd = bufferedEnd.toFixed(3);
+          this.audio.dataset.successfulAppends = String(this.successfulAppends);
+          this.audio.dataset.initSegmentAppends = String(this.initSegmentAppends);
+          this.audio.dataset.mediaFragmentAppends = String(this.mediaFragmentAppends);
+          this.audio.dataset.errorCount = String(this.errorCount);
+        }
+      }
+    } catch {
+      // SourceBuffer or audio might be invalid
+    }
+  }
+
+  /**
+   * Safely sets SourceBuffer.timestampOffset only when not updating or clearing.
+   */
+  public setTimestampOffset(offsetSec: number): boolean {
+    const safeOffset = Math.max(0, offsetSec);
+    if (this.isClearing || !this.sb) {
+      this.pendingTimestampOffset = safeOffset;
+      return true;
+    }
+    if (!this.sb || this.sb.updating || this.isProcessing || this.isEvicting) {
+      return false;
+    }
+    try {
+      this.sb.timestampOffset = safeOffset;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public isResetting(): boolean {
+    return this.isClearing;
+  }
+
+  public getBufferedRanges(): Array<[number, number]> {
+    if (!this.sb) return [];
+    try {
+      const ranges: Array<[number, number]> = [];
+      for (let i = 0; i < this.sb.buffered.length; i++) {
+        ranges.push([this.sb.buffered.start(i), this.sb.buffered.end(i)]);
+      }
+      return ranges;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Aborts active operations and evicts all buffered ranges.
+   * Serializes clearing so no queued segments can append until eviction completes
+   * and targetTimestampOffsetSec is locked onto the SourceBuffer.
+   */
+  public async abortAndClear(targetTimestampOffsetSec?: number): Promise<void> {
+    this.queue = [];
+    this.isProcessing = false;
+    this.currentItem = null;
+    this.pendingTimestampOffset =
+      typeof targetTimestampOffsetSec === 'number' ? Math.max(0, targetTimestampOffsetSec) : null;
+
+    const sb = this.sb;
+    if (!sb) {
+      this.isClearing = false;
+      this.isEvicting = false;
+      this.resolveClearWaiters();
+      return;
+    }
+
+    try {
+      if (sb.updating) {
+        sb.abort();
+      }
+    } catch {
+      // Ignore abort errors on idle buffer
+    }
+
+    return new Promise<void>((resolve) => {
+      this.clearResolvers.push(resolve);
+      this.isClearing = true;
+      this.continueAbortAndClear();
+    });
+  }
+
+  private continueAbortAndClear(): void {
+    const sb = this.sb;
+    if (!sb) {
+      this.isClearing = false;
+      this.isEvicting = false;
+      this.resolveClearWaiters();
+      return;
+    }
+
+    if (sb.updating) {
+      // Wait for in-flight abort/remove updateend
+      return;
+    }
+
+    try {
+      if (sb.buffered && sb.buffered.length > 0) {
+        const start = sb.buffered.start(0);
+        const end = sb.buffered.end(sb.buffered.length - 1);
+        if (end > start) {
+          this.isEvicting = true;
+          sb.remove(start, end);
+          return;
+        }
+      }
+    } catch {
+      // Fall through and complete clear
+    }
+
+    // All buffered ranges are cleared and SourceBuffer is idle
+    this.isEvicting = false;
+    if (this.pendingTimestampOffset !== null) {
+      try {
+        sb.timestampOffset = this.pendingTimestampOffset;
+      } catch {
+        // Ignored
+      }
+      this.pendingTimestampOffset = null;
+    }
+    this.isClearing = false;
+    this.resolveClearWaiters();
+    this.processQueue();
+  }
+
+  private resolveClearWaiters(): void {
+    if (this.clearResolvers.length === 0) return;
+    const waiters = this.clearResolvers;
+    this.clearResolvers = [];
+    for (const resolve of waiters) {
+      resolve();
+    }
+  }
+
+  public clearQueue(): void {
+    this.queue = [];
+  }
+
+  public getQueueLength(): number {
+    return this.queue.length;
+  }
+
+  public destroy(): void {
+    this.queue = [];
+    if (this.sb) {
+      this.removeEventListeners(this.sb);
+      this.sb = null;
+    }
+    this.audio = null;
+    this.callbacks = {};
+  }
+}

@@ -1,0 +1,27 @@
+# Dependencies & build output
+node_modules/
+coverage/
+*.tsbuildinfo
+
+# Local environment & secrets
+.env
+.env.*
+secrets/
+.secrets/
+*.cookie
+*.cookie.txt
+*cookie*.txt
+*.cookies
+cookies/
+*.session
+*.pem
+*.key
+*.crt
+
+# Runtime data, test data, dumps & logs
+data/
+test-data/
+backups/
+*.sql
+*.dump
+*.log

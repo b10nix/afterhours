@@ -1,0 +1,44 @@
+# Git & VCS
+.git/
+.gitignore
+.github/
+
+# Node & build artifacts
+**/node_modules/
+**/dist/
+**/coverage/
+**/*.tsbuildinfo
+
+# Environment & secrets (never bake into Docker images)
+.env
+.env.*
+deploy/.env
+deploy/.env.vps
+server/.env
+client/.env*
+secrets/
+.secrets/
+deploy/secrets/
+**/*.cookie
+**/*.cookie.txt
+**/*cookie*.txt
+**/*.cookies
+**/*.session
+**/*.pem
+**/*.key
+**/*.crt
+**/*.sql
+**/*.dump
+
+# Runtime data & logs
+server/data/
+server/test-data/
+backups/
+**/*.log
+
+# Docs & local scratch
+docs/
+scratch/
+.agent/
+.agents/
+.claude/

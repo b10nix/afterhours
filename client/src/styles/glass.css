@@ -1,0 +1,161 @@
+/**
+ * Afterhours V2 — Theme-Aware Surface Materials & Editorial Typography Utilities
+ */
+
+@layer components {
+  /* Standard card / elevated panel */
+  .glass-regular,
+  .theme-card {
+    background-color: var(--bg-surface);
+    border: var(--border-width) solid var(--border-strong);
+    box-shadow: var(--card-shadow);
+    border-radius: var(--radius-card);
+  }
+
+  .theme-card-soft {
+    background-color: var(--bg-surface);
+    border: var(--border-width) solid var(--border-default);
+    box-shadow: var(--shadow-sm);
+    border-radius: var(--radius-card);
+  }
+
+  /* Secondary pill / chip */
+  .glass-clear,
+  .theme-pill {
+    background-color: var(--bg-elevated);
+    border: var(--border-width) solid var(--border-default);
+    color: var(--text-primary);
+  }
+
+  /* Sticky chrome / Header & Nav */
+  .glass-header,
+  .glass-nav {
+    background-color: var(--bg-header);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border-color: var(--border-default);
+  }
+
+  .glass-sidebar {
+    background-color: var(--bg-surface);
+    border: var(--border-width) solid var(--border-strong);
+    box-shadow: var(--card-shadow);
+  }
+
+  /* Modal dialog panel */
+  .glass-modal,
+  .theme-modal {
+    background-color: var(--bg-elevated);
+    border: var(--border-width) solid var(--border-strong);
+    box-shadow: var(--modal-shadow);
+    color: var(--text-primary);
+  }
+
+  /* Theme-aware inputs */
+  .glass-input,
+  .theme-input {
+    background-color: var(--bg-input);
+    color: var(--text-primary);
+    border: var(--border-width) solid var(--border-default);
+    outline: none;
+    transition: border-color 150ms ease, background-color 150ms ease;
+  }
+
+  .glass-input::placeholder,
+  .theme-input::placeholder {
+    color: var(--text-muted);
+  }
+
+  .glass-input:focus,
+  .theme-input:focus {
+    background-color: var(--bg-input-focus);
+    border-color: var(--border-strong);
+  }
+
+  /* Primary pill CTA */
+  .aurora-gradient-button,
+  .theme-btn-primary {
+    background-color: var(--button-primary-bg);
+    color: var(--button-primary-text);
+    border: var(--border-width) solid var(--border-strong);
+    box-shadow: var(--pill-shadow);
+    font-weight: 600;
+    transition: background-color 150ms ease, transform 150ms ease, box-shadow 150ms ease;
+  }
+
+  .aurora-gradient-button:hover:not(:disabled),
+  .theme-btn-primary:hover:not(:disabled) {
+    background-color: var(--button-primary-hover);
+  }
+
+  .aurora-gradient-button:active:not(:disabled),
+  .theme-btn-primary:active:not(:disabled) {
+    transform: translateY(1px);
+  }
+
+  /* Typography helpers */
+  .font-editorial-display {
+    font-family: var(--font-heading);
+    font-style: var(--font-heading-style);
+  }
+
+  .font-editorial-serif {
+    font-family: var(--font-serif);
+  }
+
+  .font-editorial-sans {
+    font-family: var(--font-sans);
+  }
+
+  /* Live playback pulse indicator */
+  .status-dot-pulse {
+    animation: afterhours-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  }
+}
+
+/* Lightweight paper grain overlay (0 opacity in minimal-dark) */
+.paper-grain-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+  opacity: var(--grain-opacity);
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-repeat: repeat;
+  background-size: 180px 180px;
+}
+
+@keyframes afterhours-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+/* Hide scrollbars cleanly in horizontal carousels */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Minimal Dark disables sketch-like decorative illustrations */
+[data-theme='minimal-dark'] .editorial-sketch-only {
+  display: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

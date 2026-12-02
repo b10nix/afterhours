@@ -1,0 +1,1124 @@
+/**
+ * MSE / MMS Audio Player Engine
+ * Implements IAudioFrameConsumer for binary WebSocket stream consumption.
+ * Supports MediaSource & ManagedMediaSource (Safari iOS 17+).
+ * Handles capability detection, AirPlay conflict prevention, serialized buffer appending,
+ * discontinuity recovery, buffer eviction, and drift synchronization.
+ */
+
+import type { AudioEngineType, PlaybackState } from '../types/player.types';
+import { AudioFrameFlags, type DecodedAudioFrame, type IAudioFrameConsumer } from '../types/ws.types';
+import { BufferManager } from './buffer-manager';
+import { DEFAULT_JAM_DRIFT_CONFIG } from './jam-sync-controller';
+
+export const CODEC_MIME_QUOTED = 'audio/mp4; codecs="mp4a.40.2"';
+export const CODEC_MIME_UNQUOTED = 'audio/mp4; codecs=mp4a.40.2';
+
+export interface MsePlayerCallbacks {
+  onPlaybackStateChange?: (state: PlaybackState) => void;
+  onDriftUpdate?: (driftSec: number, bufferedEndSec: number, currentTimeSec: number) => void;
+  onError?: (error: Error) => void;
+  onAutoplayBlocked?: (error: Error) => void;
+  onAutoplayUnlocked?: () => void;
+  onTransitionReady?: (info: { transitionId: string; generation: number; bufferedSec: number }) => void;
+  onScheduledStartExecuted?: (info: {
+    transitionId?: string;
+    generation: number;
+    startAtServerMs: number;
+    actualServerMs: number;
+    skewMs: number;
+  }) => void;
+}
+
+export class MsePlayer implements IAudioFrameConsumer {
+  private audio: HTMLAudioElement | null = null;
+  private ms: MediaSource | null = null;
+  private sb: SourceBuffer | null = null;
+  private bufferManager: BufferManager;
+
+  private engineType: AudioEngineType = 'unsupported';
+  private supportedMime: string = CODEC_MIME_QUOTED;
+
+  private activeGeneration = -1;
+  private minAcceptedGeneration = 0;
+  private hasInitSegment = false;
+  private hasAppendedMedia = false;
+  private wantPlay = false;
+  private isBuffering = false;
+  private autoplayBlocked = false;
+  private basePositionSec = 0;
+  private startupWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private static readonly STARTUP_TIMEOUT_MS = 50000; // 50s deadline allowing cold remote stream extraction (45s server limit + FFmpeg startup)
+  private initPromise: Promise<HTMLAudioElement> | null = null;
+  private eventsBound = false;
+
+  private jamModeSyncActive = false;
+  private pendingTransitionId: string | null = null;
+  private pendingTransitionGeneration = 0;
+  private reportedReadyKey: string | null = null;
+  private scheduledStartTimer: ReturnType<typeof setTimeout> | null = null;
+  private scheduledStartTarget: {
+    transitionId?: string;
+    generation: number;
+    startAtServerMs: number;
+  } | null = null;
+
+  private callbacks: MsePlayerCallbacks = {};
+
+  // Buffer thresholds (seconds)
+  private static readonly BUFFER_STARTUP_THRESHOLD = 1.0;
+  private static readonly SYNC_DRIFT_THRESHOLD = 5.0;
+
+  constructor(callbacks?: MsePlayerCallbacks) {
+    if (callbacks) {
+      this.callbacks = callbacks;
+    }
+
+    this.engineType = MsePlayer.detectEngineType();
+    this.supportedMime = MsePlayer.resolveSupportedMime();
+
+    this.bufferManager = new BufferManager({
+      onDriftUpdate: (driftSec, bufferedEnd, currentTime) => {
+        this.callbacks.onDriftUpdate?.(driftSec, bufferedEnd, currentTime);
+        this.checkPlaybackDrift(driftSec, bufferedEnd, currentTime);
+      },
+      onBufferedChange: () => {
+        this.attemptAutoPlay();
+        this.checkAndEmitTransitionReady();
+      },
+      onQuotaExceeded: () => {
+        // Handled inside BufferManager
+      },
+      onError: (err) => {
+        this.callbacks.onError?.(err);
+      },
+    });
+  }
+
+  /**
+   * Capability Detection: Independent checks for ManagedMediaSource and MediaSource
+   */
+  public static hasMMS(): boolean {
+    return typeof window !== 'undefined' && 'ManagedMediaSource' in window;
+  }
+
+  public static hasMSE(): boolean {
+    return typeof window !== 'undefined' && 'MediaSource' in window;
+  }
+
+  public static detectEngineType(): AudioEngineType {
+    if (typeof window === 'undefined') return 'unsupported';
+
+    // 1. Check ManagedMediaSource first (iOS 17+ Safari)
+    if (MsePlayer.hasMMS()) {
+      const MMS = (window as unknown as { ManagedMediaSource?: typeof MediaSource }).ManagedMediaSource;
+      if (MMS) {
+        if (
+          typeof MMS.isTypeSupported !== 'function' ||
+          MMS.isTypeSupported(CODEC_MIME_QUOTED) ||
+          MMS.isTypeSupported(CODEC_MIME_UNQUOTED)
+        ) {
+          return 'mms';
+        }
+      }
+    }
+
+    // 2. Check standard MediaSource
+    if (MsePlayer.hasMSE()) {
+      const MSE = window.MediaSource;
+      if (
+        typeof MSE.isTypeSupported !== 'function' ||
+        MSE.isTypeSupported(CODEC_MIME_QUOTED) ||
+        MSE.isTypeSupported(CODEC_MIME_UNQUOTED)
+      ) {
+        return 'mse';
+      }
+    }
+
+    return 'unsupported';
+  }
+
+  public static resolveSupportedMime(): string {
+    if (typeof window === 'undefined') return CODEC_MIME_QUOTED;
+
+    const MS = (window as unknown as { ManagedMediaSource?: typeof MediaSource }).ManagedMediaSource ?? window.MediaSource;
+    if (!MS || typeof MS.isTypeSupported !== 'function') {
+      return CODEC_MIME_QUOTED;
+    }
+
+    if (MS.isTypeSupported(CODEC_MIME_QUOTED)) {
+      return CODEC_MIME_QUOTED;
+    }
+    if (MS.isTypeSupported(CODEC_MIME_UNQUOTED)) {
+      return CODEC_MIME_UNQUOTED;
+    }
+    return CODEC_MIME_QUOTED;
+  }
+
+  public getEngineType(): AudioEngineType {
+    return this.engineType;
+  }
+
+  public getAudioElement(): HTMLAudioElement | null {
+    return this.audio;
+  }
+
+  public getSourceBuffer(): SourceBuffer | null {
+    return this.sb;
+  }
+
+  public getMediaSource(): MediaSource | null {
+    return this.ms;
+  }
+
+  public getBufferManager(): BufferManager {
+    return this.bufferManager;
+  }
+
+  public hasInit(): boolean {
+    return this.hasInitSegment;
+  }
+
+  public getActiveGeneration(): number {
+    return this.activeGeneration;
+  }
+
+  public getBufferedRanges(): Array<[number, number]> {
+    return this.bufferManager.getBufferedRanges();
+  }
+
+  public setJamModeSyncActive(enabled: boolean): void {
+    this.jamModeSyncActive = enabled;
+    if (!enabled) {
+      this.clearScheduledStart();
+      this.pendingTransitionId = null;
+      this.pendingTransitionGeneration = 0;
+      this.reportedReadyKey = null;
+      this.resetPlaybackRate();
+    }
+  }
+
+  public resetPlaybackRate(): void {
+    if (this.audio) {
+      try {
+        this.audio.playbackRate = 1.0;
+      } catch {
+        // Ignored
+      }
+    }
+  }
+
+  public clearScheduledStart(): void {
+    if (this.scheduledStartTimer) {
+      clearTimeout(this.scheduledStartTimer);
+      this.scheduledStartTimer = null;
+    }
+    this.scheduledStartTarget = null;
+  }
+
+  public setBasePosition(posSec: number): void {
+    const safePos = Math.max(0, posSec);
+    this.basePositionSec = safePos;
+    if (!this.hasAppendedMedia) {
+      this.bufferManager.setTimestampOffset(safePos);
+      if (this.audio && !this.bufferManager.isResetting() && (!this.sb || this.sb.buffered.length === 0)) {
+        try {
+          this.audio.currentTime = safePos;
+        } catch {
+          // Ignored
+        }
+      }
+    }
+  }
+
+  public getBasePosition(): number {
+    return this.basePositionSec;
+  }
+
+  public getDiagnostics() {
+    return {
+      wantPlay: this.wantPlay,
+      autoplayBlocked: this.autoplayBlocked,
+      activeGeneration: this.activeGeneration,
+      minAcceptedGeneration: this.minAcceptedGeneration,
+      hasInitSegment: this.hasInitSegment,
+      hasAppendedMedia: this.hasAppendedMedia,
+      basePositionSec: this.basePositionSec,
+      timestampOffset: this.sb ? this.sb.timestampOffset : null,
+      bufferedRanges: this.bufferManager.getBufferedRanges(),
+      isResetting: this.bufferManager.isResetting(),
+      currentTime: this.audio ? this.audio.currentTime : null,
+      paused: this.audio ? this.audio.paused : null,
+      readyState: this.audio ? this.audio.readyState : null,
+    };
+  }
+
+  public isAutoplayBlockedState(): boolean {
+    return this.autoplayBlocked;
+  }
+
+  /**
+   * Synchronously triggers HTMLAudioElement.play() inside a user gesture to recover from
+   * browser autoplay blocking without recreating the audio element or WebSocket session.
+   */
+  public async unlockPlayback(targetPositionSec?: number): Promise<boolean> {
+    this.autoplayBlocked = false;
+    this.wantPlay = true;
+
+    if (!this.audio) {
+      return false;
+    }
+
+    if (
+      this.sb &&
+      !this.bufferManager.isResetting() &&
+      this.hasInitSegment &&
+      this.sb.buffered.length > 0
+    ) {
+      const ranges = this.bufferManager.getBufferedRanges();
+      if (ranges.length > 0) {
+        const desired =
+          typeof targetPositionSec === 'number' && Number.isFinite(targetPositionSec)
+            ? targetPositionSec
+            : this.audio.currentTime;
+        const matchingRange = ranges.find(
+          ([start, end]) => desired >= Math.max(0, start - 0.05) && desired <= end,
+        );
+        const [fallbackStart, fallbackEnd] = ranges[ranges.length - 1];
+        const targetRange = matchingRange ?? [fallbackStart, fallbackEnd];
+        const clamped = Math.max(
+          targetRange[0],
+          Math.min(desired, Math.max(targetRange[0], targetRange[1] - 0.08)),
+        );
+        try {
+          if (Math.abs(this.audio.currentTime - clamped) > 0.08) {
+            this.audio.currentTime = clamped;
+          }
+          (this.audio as unknown as { preservesPitch?: boolean }).preservesPitch = true;
+          this.audio.playbackRate = 1.0;
+        } catch {
+          // Ignored if element metadata is not yet seekable
+        }
+      }
+    }
+
+    try {
+      const playPromise = this.audio.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        await playPromise;
+      }
+      this.autoplayBlocked = false;
+      this.isBuffering = false;
+      this.clearStartupWatchdog();
+      this.callbacks.onAutoplayUnlocked?.();
+      this.callbacks.onPlaybackStateChange?.('playing');
+      return true;
+    } catch (err: unknown) {
+      this.handlePlayRejection(err, 'unlockPlayback');
+      return false;
+    }
+  }
+
+  private safePlayAudio(context: string): void {
+    if (!this.audio) return;
+    try {
+      const playPromise = this.audio.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise
+          .then(() => {
+            if (this.autoplayBlocked) {
+              this.autoplayBlocked = false;
+              this.callbacks.onAutoplayUnlocked?.();
+            }
+          })
+          .catch((err: unknown) => {
+            this.handlePlayRejection(err, context);
+          });
+      }
+    } catch (err: unknown) {
+      this.handlePlayRejection(err, context);
+    }
+  }
+
+  private handlePlayRejection(err: unknown, context: string): void {
+    const errorObj = err instanceof Error ? err : new Error(String(err));
+    const name = (errorObj as { name?: string }).name || '';
+    const msg = errorObj.message || '';
+    const isNotAllowed =
+      name === 'NotAllowedError' ||
+      /notallowederror|didn't interact|user gesture|autoplay|play\(\) failed because/i.test(msg);
+
+    if (isNotAllowed) {
+      this.autoplayBlocked = true;
+      this.isBuffering = false;
+      this.clearStartupWatchdog();
+      this.callbacks.onAutoplayBlocked?.(errorObj);
+      this.callbacks.onPlaybackStateChange?.('paused');
+      return;
+    }
+
+    if (name === 'AbortError') {
+      return;
+    }
+
+    console.warn(`[MsePlayer] audio.play() failed during ${context}:`, errorObj);
+    if (name === 'NotSupportedError') {
+      this.isBuffering = false;
+      this.clearStartupWatchdog();
+      this.callbacks.onPlaybackStateChange?.('error');
+      this.callbacks.onError?.(errorObj);
+    }
+  }
+
+  /**
+   * Prepares the MSE pipeline for an imminent track switch, resume, or seek.
+   * Stops audio output immediately, invalidates older stream frames, and clears old buffered ranges
+   * while locking the target timestampOffset before new fragments can append.
+   */
+  public prepareTransition(targetPositionSec = 0, shouldPlay = true): void {
+    const safePos = Math.max(0, targetPositionSec);
+    this.clearScheduledStart();
+    this.pendingTransitionId = null;
+    this.pendingTransitionGeneration = 0;
+    this.reportedReadyKey = null;
+    this.resetPlaybackRate();
+    this.wantPlay = shouldPlay;
+    this.isBuffering = shouldPlay;
+    this.autoplayBlocked = false;
+    this.basePositionSec = safePos;
+    this.hasInitSegment = false;
+    this.hasAppendedMedia = false;
+    if (this.activeGeneration > 0) {
+      this.minAcceptedGeneration = this.activeGeneration + 1;
+    }
+    if (this.audio && !this.audio.paused) {
+      this.audio.pause();
+    }
+    if (shouldPlay) {
+      this.startStartupWatchdog();
+      this.callbacks.onPlaybackStateChange?.('buffering');
+    }
+    void this.bufferManager.abortAndClear(safePos).then(() => {
+      if (this.audio && !this.hasAppendedMedia) {
+        try {
+          this.audio.currentTime = this.basePositionSec;
+        } catch {
+          // Ignored
+        }
+      }
+    });
+  }
+
+  /**
+   * Stage A/B Jam transition preparation: clears stale buffers immediately, locks expected
+   * generation (rejecting older frames), and pauses audio until scheduled start arrives.
+   */
+  public prepareJamTransition(options: {
+    transitionId: string;
+    generation: number;
+    basePositionSec: number;
+  }): boolean {
+    if (options.generation < this.minAcceptedGeneration) {
+      return false;
+    }
+
+    const safePos = Math.max(0, options.basePositionSec);
+    this.jamModeSyncActive = true;
+    this.clearScheduledStart();
+    this.clearStartupWatchdog();
+    this.resetPlaybackRate();
+
+    this.pendingTransitionId = options.transitionId;
+    this.pendingTransitionGeneration = options.generation;
+    this.reportedReadyKey = null;
+
+    this.wantPlay = false;
+    this.isBuffering = true;
+    this.autoplayBlocked = false;
+    this.basePositionSec = safePos;
+    this.activeGeneration = options.generation;
+    this.minAcceptedGeneration = Math.max(this.minAcceptedGeneration, options.generation);
+    this.hasInitSegment = false;
+    this.hasAppendedMedia = false;
+
+    if (this.audio && !this.audio.paused) {
+      this.audio.pause();
+    }
+    this.callbacks.onPlaybackStateChange?.('buffering');
+
+    void this.bufferManager.abortAndClear(safePos).then(() => {
+      if (this.audio && !this.hasAppendedMedia) {
+        try {
+          this.audio.currentTime = this.basePositionSec;
+        } catch {
+          // Ignored
+        }
+      }
+    });
+    return true;
+  }
+
+  /**
+   * Coordinates synchronized audio start at a server timestamp using PingMeasure clock offset.
+   */
+  public scheduleJamStart(params: {
+    transitionId?: string | null;
+    generation: number;
+    basePositionSec: number;
+    expectedPositionSec?: number;
+    startAtServerMs: number;
+    getServerNowMs: () => number;
+  }): boolean {
+    if (
+      params.generation < this.minAcceptedGeneration ||
+      params.generation < this.activeGeneration
+    ) {
+      return false;
+    }
+
+    this.jamModeSyncActive = true;
+    this.clearScheduledStart();
+
+    if (!this.hasAppendedMedia) {
+      this.setBasePosition(params.basePositionSec);
+    }
+
+    if (params.generation > this.activeGeneration) {
+      this.activeGeneration = params.generation;
+      this.minAcceptedGeneration = Math.max(this.minAcceptedGeneration, params.generation);
+    }
+
+    const executeStart = () => {
+      this.scheduledStartTimer = null;
+      if (
+        !this.wantPlay ||
+        params.generation < this.minAcceptedGeneration ||
+        params.generation < this.activeGeneration
+      ) {
+        return;
+      }
+
+      this.scheduledStartTarget = null;
+      const nowServerMs = params.getServerNowMs();
+
+      if (
+        this.audio &&
+        this.sb &&
+        !this.bufferManager.isResetting() &&
+        this.hasInitSegment &&
+        this.sb.buffered.length > 0
+      ) {
+        const start = this.sb.buffered.start(0);
+        const end = this.sb.buffered.end(this.sb.buffered.length - 1);
+        const elapsedSec = Math.max(0, (nowServerMs - params.startAtServerMs) / 1000);
+        const desiredPos =
+          params.expectedPositionSec !== undefined && elapsedSec > 0.05
+            ? Math.max(params.expectedPositionSec, params.basePositionSec + elapsedSec)
+            : params.basePositionSec + elapsedSec;
+        const clampedPos = Math.max(start, Math.min(desiredPos, Math.max(start, end - 0.05)));
+        try {
+          if (Math.abs(this.audio.currentTime - clampedPos) > 0.05) {
+            this.audio.currentTime = clampedPos;
+          }
+          (this.audio as unknown as { preservesPitch?: boolean }).preservesPitch = true;
+          this.audio.playbackRate = 1.0;
+        } catch {
+          // Ignored
+        }
+        if (this.audio.paused && !this.autoplayBlocked) {
+          this.safePlayAudio('scheduleJamStart');
+        }
+        this.clearStartupWatchdog();
+        this.callbacks.onScheduledStartExecuted?.({
+          transitionId: params.transitionId ?? undefined,
+          generation: params.generation,
+          startAtServerMs: params.startAtServerMs,
+          actualServerMs: nowServerMs,
+          skewMs: Math.round(nowServerMs - params.startAtServerMs),
+        });
+      }
+    };
+
+    this.wantPlay = true;
+    const delayMs = params.startAtServerMs - params.getServerNowMs();
+
+    if (delayMs > 8) {
+      this.scheduledStartTarget = {
+        transitionId: params.transitionId ?? undefined,
+        generation: params.generation,
+        startAtServerMs: params.startAtServerMs,
+      };
+      if (this.audio && !this.audio.paused) {
+        this.audio.pause();
+      }
+      if (!this.autoplayBlocked) {
+        this.callbacks.onPlaybackStateChange?.('buffering');
+      }
+      this.scheduledStartTimer = setTimeout(executeStart, Math.max(0, Math.round(delayMs - 2)));
+      return true;
+    }
+
+    executeStart();
+    if (this.audio?.paused && !this.hasInitSegment && !this.autoplayBlocked) {
+      this.startStartupWatchdog();
+      this.callbacks.onPlaybackStateChange?.('buffering');
+    }
+    return true;
+  }
+
+  public applyJamPlaybackAdjustment(params: {
+    targetRate: number;
+    targetSeekSec?: number;
+  }): boolean {
+    if (!this.audio || !this.sb || this.bufferManager.isResetting() || !this.hasInitSegment) {
+      return false;
+    }
+    try {
+      (this.audio as unknown as { preservesPitch?: boolean }).preservesPitch = true;
+      if (typeof params.targetSeekSec === 'number' && this.sb.buffered.length > 0) {
+        const ranges = this.bufferManager.getBufferedRanges();
+        const matchingRange = ranges.find(
+          ([start, end]) =>
+            params.targetSeekSec! >= Math.max(0, start - 0.05) &&
+            params.targetSeekSec! <= end - 0.05,
+        );
+        if (matchingRange) {
+          this.audio.currentTime = Math.max(matchingRange[0], params.targetSeekSec);
+          this.audio.playbackRate = 1.0;
+          return true;
+        }
+      }
+      if (Math.abs(this.audio.playbackRate - params.targetRate) > 0.005) {
+        this.audio.playbackRate = params.targetRate;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Resets stream generation lower-bound gate cleanly before switching between
+   * independent stream sessions (e.g. Personal -> new Jam starting at gen=2).
+   */
+  public clearGenerationGate(): void {
+    this.activeGeneration = -1;
+    this.minAcceptedGeneration = 0;
+  }
+
+  /**
+   * Resets generation tracking when switching between Room and Personal sessions.
+   */
+  public resetSession(shouldPlay = false): void {
+    this.jamModeSyncActive = false;
+    this.activeGeneration = -1;
+    this.minAcceptedGeneration = 0;
+    this.prepareTransition(0, shouldPlay);
+  }
+
+  public setCallbacks(callbacks: MsePlayerCallbacks): void {
+    this.callbacks = callbacks;
+  }
+
+  /**
+   * Initialize or attach to an HTMLAudioElement using a single-flight promise
+   * so concurrent callers (e.g. RoomJoined + incoming InitSegment) never create
+   * duplicate Audio elements or MediaSource instances.
+   */
+  public async initialize(existingAudio?: HTMLAudioElement): Promise<HTMLAudioElement> {
+    if (this.audio && this.ms && this.ms.readyState === 'open') {
+      return this.audio;
+    }
+    if (this.initPromise) {
+      return this.initPromise;
+    }
+
+    const runInit = async (): Promise<HTMLAudioElement> => {
+      const existingDomAudio =
+        typeof document !== 'undefined'
+          ? (document.getElementById('afterhours-audio') as HTMLAudioElement | null)
+          : null;
+      const audio = this.audio ?? existingAudio ?? existingDomAudio ?? new Audio();
+      this.audio = audio;
+      audio.id = 'afterhours-audio';
+      if (audio.style) {
+        audio.style.display = 'none';
+      }
+      if (typeof document !== 'undefined' && document.body && !audio.isConnected) {
+        document.body.appendChild(audio);
+      }
+
+      // Safari iOS 17+: Set disableRemotePlayback before attaching to prevent AirPlay conflicts
+      audio.disableRemotePlayback = true;
+      audio.autoplay = false;
+
+      if (!this.eventsBound) {
+        this.bindAudioEvents(audio);
+        this.eventsBound = true;
+      }
+      this.bufferManager.setAudioElement(audio);
+
+      if (this.engineType === 'unsupported') {
+        this.callbacks.onPlaybackStateChange?.('error');
+        throw new Error('Neither MediaSource nor ManagedMediaSource is supported on this platform');
+      }
+
+      await this.setupMediaSource(audio);
+      return audio;
+    };
+
+    this.initPromise = runInit().finally(() => {
+      this.initPromise = null;
+    });
+    return this.initPromise;
+  }
+
+  private bindAudioEvents(audio: HTMLAudioElement): void {
+    audio.addEventListener('playing', () => {
+      this.clearStartupWatchdog();
+      this.isBuffering = false;
+      if (this.autoplayBlocked) {
+        this.autoplayBlocked = false;
+        this.callbacks.onAutoplayUnlocked?.();
+      }
+      this.callbacks.onPlaybackStateChange?.('playing');
+    });
+
+    audio.addEventListener('pause', () => {
+      if (
+        this.wantPlay &&
+        !this.autoplayBlocked &&
+        (this.isBuffering || this.bufferManager.isResetting() || this.scheduledStartTarget !== null)
+      ) {
+        this.callbacks.onPlaybackStateChange?.('buffering');
+      } else {
+        this.callbacks.onPlaybackStateChange?.('paused');
+      }
+    });
+
+    audio.addEventListener('waiting', () => {
+      this.isBuffering = true;
+      this.callbacks.onPlaybackStateChange?.('buffering');
+    });
+
+    audio.addEventListener('ended', () => {
+      this.isBuffering = false;
+      this.callbacks.onPlaybackStateChange?.('idle');
+    });
+
+    audio.addEventListener('error', () => {
+      this.callbacks.onPlaybackStateChange?.('error');
+      const err = audio.error ? new Error(`HTMLAudioElement error: ${audio.error.message}`) : new Error('Audio playback error');
+      this.callbacks.onError?.(err);
+    });
+
+    audio.addEventListener('timeupdate', () => {
+      this.bufferManager.evaluateDrift();
+    });
+  }
+
+  private setupMediaSource(audio: HTMLAudioElement): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const MSClass =
+        this.engineType === 'mms' && (window as unknown as { ManagedMediaSource?: typeof MediaSource }).ManagedMediaSource
+          ? (window as unknown as { ManagedMediaSource: typeof MediaSource }).ManagedMediaSource
+          : window.MediaSource;
+
+      const ms = new MSClass();
+      this.ms = ms;
+
+      // ManagedMediaSource streaming events
+      if (this.engineType === 'mms') {
+        (ms as EventTarget).addEventListener('startstreaming', () => {
+          if (this.audio?.paused && this.wantPlay && !this.autoplayBlocked) {
+            this.safePlayAudio('mms-startstreaming');
+          }
+        });
+      }
+
+      const onSourceOpen = () => {
+        try {
+          if (ms.readyState === 'open') {
+            const sb = ms.addSourceBuffer(this.supportedMime);
+            sb.mode = 'segments';
+            this.sb = sb;
+            this.bufferManager.setSourceBuffer(sb);
+            resolve();
+          }
+        } catch (err) {
+          reject(err);
+        }
+      };
+
+      if (ms.readyState === 'open') {
+        onSourceOpen();
+      } else {
+        ms.addEventListener('sourceopen', onSourceOpen, { once: true });
+      }
+
+      // Attach via handle if available (MMS), otherwise URL.createObjectURL
+      const msWithHandle = ms as MediaSource & { handle?: MediaSourceHandle };
+      if (msWithHandle.handle) {
+        (audio as unknown as { srcObject: MediaSourceHandle }).srcObject = msWithHandle.handle;
+      } else {
+        audio.src = URL.createObjectURL(ms);
+      }
+    });
+  }
+
+  /**
+   * Play the stream
+   */
+  public async play(): Promise<void> {
+    this.wantPlay = true;
+    this.startStartupWatchdog();
+    if (!this.audio) return;
+
+    this.callbacks.onPlaybackStateChange?.('loading');
+    if (
+      !this.bufferManager.isResetting() &&
+      this.hasInitSegment &&
+      this.sb &&
+      this.sb.buffered.length > 0
+    ) {
+      this.attemptAutoPlay();
+      if (this.audio.paused && this.wantPlay) {
+        this.callbacks.onPlaybackStateChange?.('buffering');
+      }
+    } else {
+      // Buffer empty or resetting: wait for new generation frames before starting HTMLAudioElement.
+      if (this.audio.paused && this.wantPlay) {
+        this.callbacks.onPlaybackStateChange?.('buffering');
+      }
+    }
+  }
+
+  /**
+   * Pause the stream without discarding buffered data or resetting generation
+   */
+  public pause(): void {
+    this.clearScheduledStart();
+    this.pendingTransitionId = null;
+    this.resetPlaybackRate();
+    this.wantPlay = false;
+    this.isBuffering = false;
+    this.autoplayBlocked = false;
+    this.clearStartupWatchdog();
+    if (this.audio) {
+      this.audio.pause();
+    }
+    this.callbacks.onPlaybackStateChange?.('paused');
+  }
+
+  /**
+   * Stop the stream
+   */
+  public stop(): void {
+    this.clearScheduledStart();
+    this.pendingTransitionId = null;
+    this.resetPlaybackRate();
+    this.wantPlay = false;
+    this.isBuffering = false;
+    this.autoplayBlocked = false;
+    this.clearStartupWatchdog();
+    if (this.audio) {
+      this.audio.pause();
+    }
+    this.callbacks.onPlaybackStateChange?.('idle');
+  }
+
+  /**
+   * Set volume
+   */
+  public setVolume(vol: number): void {
+    if (this.audio) {
+      this.audio.volume = Math.max(0, Math.min(1, vol));
+    }
+  }
+
+  /**
+   * Set muted
+   */
+  public setMuted(muted: boolean): void {
+    if (this.audio) {
+      this.audio.muted = muted;
+    }
+  }
+
+  // -------------------------------------------------------------
+  // IAudioFrameConsumer Implementation
+  // -------------------------------------------------------------
+
+  /**
+   * Push incoming audio frame from WebSocket
+   */
+  public pushAudioFrame(frame: DecodedAudioFrame): void {
+    // Discard stale frames from older generations or invalidated transitions
+    if (
+      frame.streamGeneration < this.activeGeneration ||
+      frame.streamGeneration < this.minAcceptedGeneration
+    ) {
+      return;
+    }
+
+    // If incoming generation is newer than active, transition cleanly while PRESERVING basePositionSec
+    if (frame.streamGeneration > this.activeGeneration) {
+      this.resetStream(frame.streamGeneration, this.basePositionSec);
+    }
+
+    const isInit =
+      frame.isInitSegment || (frame.flags & AudioFrameFlags.IsInitSegment) !== 0;
+
+    // Check discontinuity flag on media fragments
+    // (Initialization segments carry stream setup flags and must be enqueued, not dropped)
+    const isDiscontinuity =
+      frame.isDiscontinuity || (frame.flags & AudioFrameFlags.Discontinuity) !== 0;
+    if (isDiscontinuity && !isInit) {
+      this.handleDiscontinuity(frame.streamGeneration, this.basePositionSec);
+      return;
+    }
+
+    // Contract: InitSegment MUST be appended before media fragments
+    if (!this.hasInitSegment && !isInit) {
+      // Stale or out-of-order fragment before initSegment — drop
+      return;
+    }
+
+    if (isInit) {
+      if (this.hasInitSegment) {
+        // Ignore duplicate init segment within the same active generation
+        return;
+      }
+      this.hasInitSegment = true;
+      this.bufferManager.setTimestampOffset(this.basePositionSec);
+    } else {
+      this.hasAppendedMedia = true;
+    }
+
+    // Copy to isolated ArrayBuffer
+    const payloadBuffer = new ArrayBuffer(frame.payload.byteLength);
+    new Uint8Array(payloadBuffer).set(frame.payload);
+
+    this.bufferManager.enqueue(payloadBuffer, isInit);
+
+    // Auto-resume play if buffer threshold is reached and user wants play
+    this.attemptAutoPlay();
+    this.clearStartupWatchdog();
+  }
+
+  /**
+   * Handle stream discontinuity (e.g., track transition, track seek, packet drop)
+   */
+  public handleDiscontinuity(generation: number, basePositionSec?: number): void {
+    const targetPos =
+      typeof basePositionSec === 'number' ? Math.max(0, basePositionSec) : this.basePositionSec;
+    this.basePositionSec = targetPos;
+    this.callbacks.onPlaybackStateChange?.('resynchronizing');
+    if (this.audio && !this.audio.paused) {
+      this.audio.pause();
+    }
+
+    this.hasInitSegment = false;
+    this.hasAppendedMedia = false;
+    this.activeGeneration = generation;
+    this.minAcceptedGeneration = Math.max(this.minAcceptedGeneration, generation);
+
+    // Abort active buffer append and evict stale ranges atomically with targetPos
+    this.bufferManager.abortAndClear(targetPos).then(() => {
+      if (this.audio && !this.hasAppendedMedia) {
+        try {
+          this.audio.currentTime = this.basePositionSec;
+        } catch {
+          // Ignored
+        }
+      }
+      if (this.wantPlay) {
+        this.callbacks.onPlaybackStateChange?.('buffering');
+      }
+    });
+  }
+
+  /**
+   * Reset stream (e.g. room rejoin, new stream generation)
+   */
+  public resetStream(generation: number, basePositionSec?: number): void {
+    const targetPos =
+      typeof basePositionSec === 'number' ? Math.max(0, basePositionSec) : this.basePositionSec;
+    this.basePositionSec = targetPos;
+    this.activeGeneration = generation;
+    this.minAcceptedGeneration = Math.max(this.minAcceptedGeneration, generation);
+    this.hasInitSegment = false;
+    this.hasAppendedMedia = false;
+    if (this.wantPlay && !this.autoplayBlocked) {
+      this.isBuffering = true;
+    }
+    if (this.audio && !this.audio.paused) {
+      this.audio.pause();
+    }
+    void this.bufferManager.abortAndClear(targetPos).then(() => {
+      if (this.audio && !this.hasAppendedMedia) {
+        try {
+          this.audio.currentTime = this.basePositionSec;
+        } catch {
+          // Ignored
+        }
+      }
+    });
+  }
+
+  private checkAndEmitTransitionReady(): void {
+    if (
+      !this.pendingTransitionId ||
+      this.activeGeneration !== this.pendingTransitionGeneration ||
+      !this.hasInitSegment ||
+      !this.hasAppendedMedia ||
+      this.bufferManager.isResetting() ||
+      !this.sb ||
+      this.sb.buffered.length === 0
+    ) {
+      return;
+    }
+
+    try {
+      const start = this.sb.buffered.start(0);
+      const end = this.sb.buffered.end(this.sb.buffered.length - 1);
+      const bufferedSpan = Math.max(0, end - start);
+      if (bufferedSpan < DEFAULT_JAM_DRIFT_CONFIG.minReadyBufferedSec) {
+        return;
+      }
+
+      if (this.audio && (this.audio.currentTime < start - 0.05 || this.audio.currentTime > end)) {
+        const parked =
+          this.basePositionSec >= start && this.basePositionSec <= end
+            ? this.basePositionSec
+            : start;
+        try {
+          this.audio.currentTime = parked;
+        } catch {
+          // Ignored
+        }
+      }
+
+      const key = `${this.pendingTransitionId}:${this.pendingTransitionGeneration}`;
+      if (this.reportedReadyKey === key) {
+        return;
+      }
+      this.reportedReadyKey = key;
+      this.callbacks.onTransitionReady?.({
+        transitionId: this.pendingTransitionId,
+        generation: this.pendingTransitionGeneration,
+        bufferedSec: bufferedSpan,
+      });
+    } catch {
+      // Ignored
+    }
+  }
+
+  private attemptAutoPlay(): void {
+    if (!this.audio || !this.sb || this.bufferManager.isResetting() || !this.hasInitSegment) return;
+
+    try {
+      if (this.sb.buffered.length > 0) {
+        const start = this.sb.buffered.start(0);
+        const end = this.sb.buffered.end(this.sb.buffered.length - 1);
+
+        // Ensure current playhead is within valid buffered window (even when paused after a seek)
+        if (this.audio.currentTime < start - 0.05 || this.audio.currentTime > end) {
+          const target =
+            this.basePositionSec >= start && this.basePositionSec <= end
+              ? this.basePositionSec
+              : start;
+          this.audio.currentTime = target;
+        }
+
+        // Do not auto-play while holding for an active transition readiness or future scheduled start,
+        // or if waiting for explicit user gesture unlock after NotAllowedError.
+        if (this.scheduledStartTarget !== null || !this.wantPlay || this.autoplayBlocked) return;
+
+        const availableBuffer = end - this.audio.currentTime;
+        const startupThreshold = this.jamModeSyncActive
+          ? Math.min(0.3, MsePlayer.BUFFER_STARTUP_THRESHOLD)
+          : MsePlayer.BUFFER_STARTUP_THRESHOLD;
+        // Once minimum buffer startup threshold is satisfied, initiate playback
+        if (
+          availableBuffer >= startupThreshold ||
+          end - start >= startupThreshold
+        ) {
+          if (this.audio.paused) {
+            this.safePlayAudio('attemptAutoPlay');
+          }
+        }
+      }
+    } catch {
+      // Ignored
+    }
+  }
+
+  private checkPlaybackDrift(driftSec: number, bufferedEnd: number, currentTime: number): void {
+    if (this.jamModeSyncActive) {
+      // In Jam Mode, server-time drift controller manages playback rate & controlled seeking
+      return;
+    }
+
+    if (
+      !this.audio ||
+      !this.wantPlay ||
+      this.bufferManager.isResetting() ||
+      !this.hasInitSegment ||
+      this.audio.paused
+    ) {
+      return;
+    }
+
+    if (this.sb && this.sb.buffered.length > 0) {
+      const start = this.sb.buffered.start(0);
+      if (currentTime < start - 0.5) {
+        return;
+      }
+    }
+
+    // If drift exceeds threshold (> 5.0s), seek closer to live edge
+    if (driftSec > MsePlayer.SYNC_DRIFT_THRESHOLD) {
+      const targetTime = Math.max(0, bufferedEnd - MsePlayer.BUFFER_STARTUP_THRESHOLD);
+      try {
+        this.audio.currentTime = targetTime;
+      } catch {
+        // Ignored
+      }
+    }
+  }
+
+  private startStartupWatchdog(): void {
+    this.clearStartupWatchdog();
+    this.startupWatchdogTimer = setTimeout(() => {
+      if (this.wantPlay && (!this.hasInitSegment || (this.sb && this.sb.buffered.length === 0))) {
+        this.isBuffering = false;
+        this.callbacks.onPlaybackStateChange?.('error');
+        this.callbacks.onError?.(
+          new Error('Playback timed out waiting for audio data from server'),
+        );
+      }
+    }, MsePlayer.STARTUP_TIMEOUT_MS);
+  }
+
+  private clearStartupWatchdog(): void {
+    if (this.startupWatchdogTimer) {
+      clearTimeout(this.startupWatchdogTimer);
+      this.startupWatchdogTimer = null;
+    }
+  }
+
+  public destroy(): void {
+    this.clearStartupWatchdog();
+    this.clearScheduledStart();
+    this.stop();
+    this.bufferManager.destroy();
+    if (this.audio) {
+      this.audio.src = '';
+      this.audio = null;
+    }
+    this.ms = null;
+    this.sb = null;
+    this.callbacks = {};
+  }
+}

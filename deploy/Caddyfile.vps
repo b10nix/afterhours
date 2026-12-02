@@ -1,0 +1,54 @@
+{
+    email {$ACME_EMAIL}
+    auto_https disable_redirects
+}
+
+{$DOMAIN:afterhoursfm.app} {
+    tls {
+        dns cloudflare {env.CF_API_TOKEN}
+    }
+
+    log {
+        output stdout
+        format json
+    }
+
+    encode zstd gzip
+
+    # API endpoints -> NestJS Fastify backend
+    handle /api/* {
+        reverse_proxy server:3000 {
+            header_up Host {host}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+            header_up X-Forwarded-Port {$PUBLIC_HTTPS_PORT:8443}
+        }
+    }
+
+    # WebSocket connections for real-time room sync & MSE audio streaming
+    handle /ws* {
+        reverse_proxy server:3000 {
+            header_up Host {host}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+            header_up X-Forwarded-Port {$PUBLIC_HTTPS_PORT:8443}
+        }
+    }
+
+    # Static Vite assets (hashed filenames -> long-lived immutable cache)
+    handle /assets/* {
+        root * /srv/client/dist
+        header Cache-Control "public, max-age=31536000, immutable"
+        file_server
+    }
+
+    # Frontend SPA fallback
+    handle {
+        root * /srv/client/dist
+        try_files {path} /index.html
+        header /index.html Cache-Control "no-cache, no-store, must-revalidate"
+        file_server
+    }
+}

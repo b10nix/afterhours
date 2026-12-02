@@ -1,0 +1,40 @@
+/**
+ * Afterhours V2 — Centralized Design Tokens
+ * Base layout, radii, spacing, typography stacks, and z-index layers.
+ * Theme-specific colors and materials live in ./themes.css via [data-theme].
+ */
+
+:root {
+  /* Typography Families */
+  --font-display: 'Shantell Sans', 'Kalam', 'Comic Sans MS', cursive;
+  --font-serif: 'Lora', Georgia, 'Times New Roman', serif;
+  --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Radii & Geometry */
+  --radius-xs: 0.375rem;
+  --radius-sm: 0.625rem;
+  --radius-md: 0.875rem;
+  --radius-lg: 1.125rem;
+  --radius-xl: 1.25rem;
+  --radius-card: 20px;
+  --radius-control: 9999px;
+
+  /* Shell Metrics */
+  --player-height: 76px;
+  --nav-height: 62px;
+  --sidebar-width: 216px;
+
+  /* Layering Architecture */
+  --z-base: 0;
+  --z-nav: 30;
+  --z-mini-player: 40;
+  --z-sheet: 50;
+  --z-modal: 60;
+  --z-toast: 90;
+
+  /* Curated Atmospheric Gradients (Shared across editorial themes) */
+  --gradient-slate-mist: linear-gradient(135deg, #748897 0%, #BFC5C7 100%);
+  --gradient-dusty-rose: linear-gradient(135deg, #A98680 0%, #D2C0B1 100%);
+  --gradient-twilight-slate: linear-gradient(135deg, #3C4552 0%, #837F77 100%);
+}

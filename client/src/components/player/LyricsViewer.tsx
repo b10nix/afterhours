@@ -1,0 +1,536 @@
+/**
+ * LyricsViewer Component
+ * M6.7 — Enhanced LRC (Word-by-Word), Standard LRC (Line-by-Line), and Plain Lyrics
+ *
+ * Consumes authoritative AudioEngine playhead telemetry for both Solo and Private Jam playback.
+ * Never fabricates timestamps, cleanly handles track transitions without stale flashes,
+ * supports tap-to-seek, manual scroll pause + "Follow playback" resume, and retry recovery.
+ */
+
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlignLeft,
+  ArrowDownCircle,
+  Loader2,
+  Music2,
+  RefreshCw,
+  RotateCcw,
+} from 'lucide-react';
+import { lyricsApi } from '../../api/lyrics.api';
+import { playbackService } from '../../services/playback.service';
+import { usePlayerStore } from '../../stores/player.store';
+import { LyricsDto, LyricsFormat } from '../../types/api.types';
+import {
+  findActiveLineIndex,
+  findActiveWordIndex,
+  ResolvedLyrics,
+  resolveNormalizedLyrics,
+} from '../../utils/lyrics-sync';
+import { LyricsAvailabilityBadge } from '../common/LyricsAvailabilityBadge';
+
+export interface LyricsViewerProps {
+  trackId?: string;
+  trackTitle?: string;
+  artist?: string;
+  album?: string;
+  durationSec?: number;
+  provider?: string;
+  externalId?: string;
+  currentPlayheadSec: number;
+  onLyricsFormatDetected?: (format: LyricsFormat | null) => void;
+  /** Controlled preview mode (e.g. Admin preview) — renders without HTTP requests or interfering with playback */
+  previewDto?: LyricsDto | null;
+  previewPlaying?: boolean;
+  disableSeek?: boolean;
+  onLineSelect?: (timeSec: number) => void;
+  heightClassName?: string;
+}
+
+export const LyricsViewer: React.FC<LyricsViewerProps> = ({
+  trackId,
+  trackTitle,
+  artist,
+  album,
+  durationSec,
+  provider,
+  externalId,
+  currentPlayheadSec,
+  onLyricsFormatDetected,
+  previewDto,
+  previewPlaying,
+  disableSeek = false,
+  onLineSelect,
+  heightClassName = 'h-64 sm:h-72',
+}) => {
+  const storePlaybackState = usePlayerStore((s) => s.playbackState);
+  const isPreviewMode = previewDto !== undefined;
+  const effectiveIsPlaying = isPreviewMode
+    ? Boolean(previewPlaying)
+    : storePlaybackState === 'playing';
+  const [resolved, setResolved] = useState<ResolvedLyrics | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [isUserScrolled, setIsUserScrolled] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [smoothPlayheadSec, setSmoothPlayheadSec] = useState(currentPlayheadSec);
+
+  const containerRef = useRef<HTMLDivElement>(null);
+  const activeLineRef = useRef<HTMLButtonElement | null>(null);
+  const lookupSeqRef = useRef(0);
+  const syncAnchorRef = useRef<{ baseSec: number; updatedAtMs: number }>({
+    baseSec: currentPlayheadSec,
+    updatedAtMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+  });
+
+  // Track authoritative playhead anchor whenever telemetry updates or playback seeks
+  useEffect(() => {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    syncAnchorRef.current = { baseSec: currentPlayheadSec, updatedAtMs: now };
+    setSmoothPlayheadSec(currentPlayheadSec);
+  }, [currentPlayheadSec]);
+
+  // Smooth intra-tick interpolation exclusively for Enhanced LRC while actively playing
+  useEffect(() => {
+    const isEnhancedPlaying =
+      resolved?.format === 'enhanced' && effectiveIsPlaying;
+    if (!isEnhancedPlaying) {
+      setSmoothPlayheadSec(currentPlayheadSec);
+      return;
+    }
+
+    let rafId = 0;
+    const tick = () => {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const elapsedSec = Math.max(0, (now - syncAnchorRef.current.updatedAtMs) / 1000);
+      // Bound extrapolation to avoid drifting ahead if telemetry pauses momentarily
+      const clampedDelta = Math.min(elapsedSec, 0.35);
+      setSmoothPlayheadSec(syncAnchorRef.current.baseSec + clampedDelta);
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(rafId);
+    };
+  }, [resolved?.format, effectiveIsPlaying, currentPlayheadSec]);
+
+  const lookupIdentity = useMemo(
+    () =>
+      JSON.stringify({
+        trackId: trackId || '',
+        trackTitle: trackTitle || '',
+        artist: artist || '',
+        album: album || '',
+        durationSec: durationSec ? Math.round(durationSec) : 0,
+        provider: provider || '',
+        externalId: externalId || '',
+      }),
+    [trackId, trackTitle, artist, album, durationSec, provider, externalId],
+  );
+
+  useEffect(() => {
+    if (isPreviewMode) {
+      setErrorMessage(null);
+      setIsLoading(false);
+      setIsUserScrolled(false);
+      if (!previewDto) {
+        setResolved(null);
+        onLyricsFormatDetected?.(null);
+        return;
+      }
+      const normalized = resolveNormalizedLyrics(previewDto);
+      setResolved(normalized);
+      onLyricsFormatDetected?.(
+        normalized.format === 'unavailable' ? null : normalized.format,
+      );
+      return;
+    }
+
+    let cancelled = false;
+    const seq = ++lookupSeqRef.current;
+
+    // Immediately clear previous track lyrics to avoid stale display while fetching
+    setResolved(null);
+    setErrorMessage(null);
+    setIsUserScrolled(false);
+    onLyricsFormatDetected?.(null);
+
+    if (!trackId && !trackTitle) {
+      setIsLoading(false);
+      return;
+    }
+
+    setIsLoading(true);
+    const hints = {
+      trackId,
+      title: trackTitle,
+      artist,
+      album,
+      durationSec,
+      provider,
+      externalId,
+      retry: retryNonce > 0,
+    };
+
+    const requestPromise = trackId
+      ? lyricsApi.getLyrics(trackId, hints)
+      : lyricsApi.lookupLyrics(hints);
+
+    requestPromise
+      .then((dto) => {
+        if (cancelled || seq !== lookupSeqRef.current) return;
+        const normalized = resolveNormalizedLyrics(dto);
+        if (normalized.status === 'error') {
+          setErrorMessage(dto.errorMessage || 'Unable to load lyrics right now.');
+          setResolved(null);
+          onLyricsFormatDetected?.(null);
+          return;
+        }
+        setResolved(normalized);
+        onLyricsFormatDetected?.(
+          normalized.format === 'unavailable' ? null : normalized.format,
+        );
+      })
+      .catch((err: unknown) => {
+        if (cancelled || seq !== lookupSeqRef.current) return;
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Unable to load lyrics right now.';
+        setErrorMessage(msg);
+        setResolved(null);
+        onLyricsFormatDetected?.(null);
+      })
+      .finally(() => {
+        if (!cancelled && seq === lookupSeqRef.current) {
+          setIsLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [lookupIdentity, retryNonce, isPreviewMode, previewDto]);
+
+  const effectivePlayheadSec =
+    resolved?.format === 'enhanced' ? smoothPlayheadSec : currentPlayheadSec;
+
+  const isSynced =
+    resolved?.format === 'enhanced' || resolved?.format === 'standard';
+
+  const activeLineIdx = useMemo(() => {
+    if (!resolved || !isSynced) return -1;
+    return findActiveLineIndex(resolved.segments, effectivePlayheadSec);
+  }, [resolved, isSynced, effectivePlayheadSec]);
+
+  // Auto-scroll active line cleanly inside scroll container unless user manually scrolled
+  useEffect(() => {
+    if (!isSynced || isUserScrolled || activeLineIdx < 0) return;
+    const container = containerRef.current;
+    const lineEl = activeLineRef.current;
+    if (!container || !lineEl) return;
+
+    const targetTop =
+      lineEl.offsetTop - container.clientHeight / 2 + lineEl.clientHeight / 2;
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    container.scrollTo({
+      top: Math.max(0, targetTop),
+      behavior: prefersReducedMotion ? 'auto' : 'smooth',
+    });
+  }, [activeLineIdx, isSynced, isUserScrolled]);
+
+  const handleFollowPlayback = () => {
+    setIsUserScrolled(false);
+    const container = containerRef.current;
+    const lineEl = activeLineRef.current;
+    if (container && lineEl) {
+      const targetTop =
+        lineEl.offsetTop - container.clientHeight / 2 + lineEl.clientHeight / 2;
+      container.scrollTo({
+        top: Math.max(0, targetTop),
+        behavior: 'smooth',
+      });
+    }
+  };
+
+  const handleSeekLine = (timeSec?: number) => {
+    if (typeof timeSec !== 'number' || !Number.isFinite(timeSec)) return;
+    const targetSec = Math.max(0, timeSec);
+    setIsUserScrolled(false);
+    if (onLineSelect) {
+      onLineSelect(targetSec);
+      return;
+    }
+    if (disableSeek || isPreviewMode) return;
+    void playbackService.seekTo(targetSec);
+  };
+
+  const handleRetry = () => {
+    setRetryNonce((n) => n + 1);
+  };
+
+  if (isLoading) {
+    return (
+      <div
+        data-testid="lyrics-loading-state"
+        className="w-full h-64 sm:h-72 flex flex-col items-center justify-center gap-2.5 rounded-2xl border p-6"
+        style={{
+          backgroundColor: 'var(--bg-surface)',
+          borderColor: 'var(--border-default)',
+          color: 'var(--text-secondary)',
+        }}
+      >
+        <Loader2 className="w-6 h-6 animate-spin" style={{ color: 'var(--accent)' }} />
+        <p className="text-xs font-medium tracking-wide">Finding matching lyrics...</p>
+      </div>
+    );
+  }
+
+  if (errorMessage) {
+    return (
+      <div
+        data-testid="lyrics-error-state"
+        className="w-full h-64 sm:h-72 flex flex-col items-center justify-center gap-3 text-center rounded-2xl border p-6"
+        style={{
+          backgroundColor: 'var(--bg-surface)',
+          borderColor: 'var(--border-default)',
+          color: 'var(--text-secondary)',
+        }}
+      >
+        <Music2 className="w-8 h-8 opacity-65" style={{ color: 'var(--accent)' }} />
+        <div className="space-y-1 max-w-xs">
+          <p className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+            Lyrics temporarily unavailable
+          </p>
+          <p className="text-xs opacity-80">{errorMessage}</p>
+        </div>
+        <button
+          type="button"
+          data-testid="lyrics-retry-btn"
+          onClick={handleRetry}
+          className="px-4 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 transition-all active:scale-95 theme-btn-primary"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+          Retry Lyrics
+        </button>
+      </div>
+    );
+  }
+
+  if (!resolved || resolved.format === 'unavailable') {
+    const isInstrumental = Boolean(resolved?.instrumental);
+    return (
+      <div
+        data-testid="lyrics-unavailable-state"
+        className="w-full h-64 sm:h-72 flex flex-col items-center justify-center gap-3 text-center rounded-2xl border p-6"
+        style={{
+          backgroundColor: 'var(--bg-surface)',
+          borderColor: 'var(--border-default)',
+          color: 'var(--text-secondary)',
+        }}
+      >
+        <AlignLeft className="w-8 h-8 opacity-55" style={{ color: 'var(--text-muted)' }} />
+        <div className="space-y-1 max-w-xs">
+          <p
+            className="text-sm font-semibold font-editorial-display"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            {isInstrumental ? 'Instrumental Track' : 'No lyrics found for this track'}
+          </p>
+          <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+            {isInstrumental
+              ? 'This recording is marked instrumental with no vocal lyrics.'
+              : trackTitle
+                ? `We could not verify matching lyrics for "${trackTitle}".`
+                : 'Play a track to load synchronized or plain lyrics.'}
+          </p>
+        </div>
+        {trackTitle && !isInstrumental && (
+          <button
+            type="button"
+            data-testid="lyrics-retry-btn"
+            onClick={handleRetry}
+            className="px-3.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1.5 border transition-colors"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              color: 'var(--text-secondary)',
+              borderColor: 'var(--border-default)',
+            }}
+          >
+            <RotateCcw className="w-3 h-3" />
+            Check Again
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-testid="lyrics-viewer"
+      data-lyrics-format={resolved.format}
+      className={`relative w-full ${heightClassName} rounded-2xl border flex flex-col overflow-hidden`}
+      style={{
+        backgroundColor: 'var(--bg-surface)',
+        borderColor: 'var(--border-default)',
+        boxShadow: 'var(--card-shadow)',
+      }}
+    >
+      {/* Subtle Lyrics Format Header */}
+      <div
+        className="flex items-center justify-between px-4 py-2 border-b shrink-0"
+        style={{
+          backgroundColor: 'var(--bg-elevated)',
+          borderColor: 'var(--border-default)',
+        }}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <LyricsAvailabilityBadge format={resolved.format} compact />
+          {resolved.instrumental && (
+            <span
+              className="text-[10px] font-medium px-2 py-0.5 rounded-full"
+              style={{
+                backgroundColor: 'var(--bg-active)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              Instrumental
+            </span>
+          )}
+        </div>
+        <span
+          className="text-[10px] tracking-wide truncate"
+          style={{ color: 'var(--text-muted)' }}
+        >
+          {isSynced ? 'Tap any line to seek' : 'Static lyrics'}
+        </span>
+      </div>
+
+      {/* Scrollable Lyrics Canvas */}
+      <div
+        ref={containerRef}
+        onWheel={() => {
+          if (isSynced) setIsUserScrolled(true);
+        }}
+        onTouchMove={() => {
+          if (isSynced) setIsUserScrolled(true);
+        }}
+        className="relative flex-1 overflow-y-auto px-4 sm:px-5 py-6 space-y-2.5 text-center"
+      >
+        {isSynced ? (
+          resolved.segments.map((segment, lineIndex) => {
+            const isActiveLine = lineIndex === activeLineIdx;
+            const isPastLine = activeLineIdx >= 0 && lineIndex < activeLineIdx;
+            const hasWords =
+              resolved.format === 'enhanced' &&
+              Array.isArray(segment.words) &&
+              segment.words.length > 0;
+            const activeWordIdx =
+              isActiveLine && hasWords
+                ? findActiveWordIndex(segment.words, effectivePlayheadSec)
+                : -1;
+
+            return (
+              <button
+                key={`${segment.timeMs ?? lineIndex}-${lineIndex}`}
+                ref={isActiveLine ? activeLineRef : null}
+                type="button"
+                data-testid={`lyrics-line-${lineIndex}`}
+                data-active={isActiveLine ? 'true' : 'false'}
+                onClick={() => handleSeekLine(segment.timeSec)}
+                className="w-full block text-center px-3 py-2 rounded-xl transition-colors duration-200 cursor-pointer"
+                style={{
+                  backgroundColor: isActiveLine ? 'var(--bg-active)' : 'transparent',
+                }}
+              >
+                {hasWords ? (
+                  <p className="font-editorial-display text-base sm:text-lg font-semibold leading-relaxed tracking-tight break-words">
+                    {segment.words!.map((word, wordIndex) => {
+                      const isWordActive = isActiveLine && wordIndex === activeWordIdx;
+                      const isWordSpoken =
+                        isPastLine ||
+                        (isActiveLine && activeWordIdx >= 0 && wordIndex < activeWordIdx);
+
+                      const wordColor = isWordActive
+                        ? 'var(--accent)'
+                        : isWordSpoken
+                          ? 'var(--text-primary)'
+                          : isActiveLine
+                            ? 'var(--text-secondary)'
+                            : 'var(--text-muted)';
+
+                      return (
+                        <React.Fragment key={`${lineIndex}-w-${wordIndex}`}>
+                          {word.leadingSpace && wordIndex > 0 ? ' ' : ''}
+                          <span
+                            data-testid={
+                              isWordActive ? `lyrics-active-word-${wordIndex}` : undefined
+                            }
+                            data-word-active={isWordActive ? 'true' : 'false'}
+                            className="inline rounded px-0.5 transition-colors duration-150"
+                            style={{
+                              color: wordColor,
+                              backgroundColor: isWordActive
+                                ? 'var(--accent-soft)'
+                                : 'transparent',
+                            }}
+                          >
+                            {word.text}
+                          </span>
+                          {word.trailingSpace ? ' ' : ''}
+                        </React.Fragment>
+                      );
+                    })}
+                  </p>
+                ) : (
+                  <p
+                    className="font-editorial-display text-base sm:text-lg font-semibold leading-relaxed tracking-tight transition-colors duration-200 break-words"
+                    style={{
+                      color: isActiveLine
+                        ? 'var(--accent)'
+                        : isPastLine
+                          ? 'var(--text-secondary)'
+                          : 'var(--text-muted)',
+                    }}
+                  >
+                    {segment.text}
+                  </p>
+                )}
+              </button>
+            );
+          })
+        ) : (
+          <div className="space-y-3 py-1">
+            {resolved.plainLines.map((line, index) => (
+              <p
+                key={`plain-${index}`}
+                data-testid={`lyrics-plain-line-${index}`}
+                className="font-editorial-serif text-sm sm:text-base leading-relaxed break-words"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                {line}
+              </p>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Manual Scroll Resume Button */}
+      {isSynced && isUserScrolled && activeLineIdx >= 0 && (
+        <button
+          type="button"
+          data-testid="lyrics-follow-btn"
+          onClick={handleFollowPlayback}
+          className="absolute bottom-3 right-3 px-3 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 shadow-md transition-transform active:scale-95 theme-btn-primary"
+        >
+          <ArrowDownCircle className="w-3.5 h-3.5" />
+          Follow playback
+        </button>
+      )}
+    </div>
+  );
+};
