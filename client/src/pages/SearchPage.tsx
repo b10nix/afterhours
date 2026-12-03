@@ -13,12 +13,12 @@ import {
   Disc3,
   Music,
   Play,
+  Pause,
   Plus,
   Loader2,
   Sparkles,
   BadgeCheck,
   Info,
-  RefreshCw,
   Check,
   MoreHorizontal,
   AlertTriangle,
@@ -650,10 +650,8 @@ export const SearchPage: FC<SearchPageProps> = ({
                           className="absolute inset-0 flex items-center justify-center text-white"
                           style={{ backgroundColor: 'var(--bg-overlay)' }}
                         >
-                          {isLoadingThis ? (
-                            <RefreshCw className="w-4 h-4 animate-spin" />
-                          ) : isPlayingThis ? (
-                            <span className="w-2.5 h-2.5 rounded-sm animate-pulse" style={{ backgroundColor: 'var(--accent)' }} />
+                          {isLoadingThis || isPlayingThis ? (
+                            <Pause className="w-4 h-4 fill-current" />
                           ) : (
                             <Play className="w-4 h-4 fill-current ml-0.5" />
                           )}
@@ -806,10 +804,8 @@ export const SearchPage: FC<SearchPageProps> = ({
                           className="absolute inset-0 flex items-center justify-center text-white"
                           style={{ backgroundColor: 'var(--bg-overlay)' }}
                         >
-                          {isLoadingExt ? (
-                            <RefreshCw className="w-4 h-4 animate-spin" />
-                          ) : isPlayingExt ? (
-                            <span className="w-2.5 h-2.5 rounded-sm animate-pulse" style={{ backgroundColor: 'var(--accent)' }} />
+                          {isLoadingExt || isPlayingExt ? (
+                            <Pause className="w-4 h-4 fill-current" />
                           ) : (
                             <Play className="w-4 h-4 fill-current ml-0.5" />
                           )}

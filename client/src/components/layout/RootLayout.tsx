@@ -195,16 +195,26 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
         );
 
         // Route all Jam playback state through single authoritative revision-gated handler
-        if (!isPersonal) {
-          const activeRoomId = useRoomStore.getState().room?.id;
-          if (!activeRoomId || activeRoomId !== payload.roomId) {
+          if (!isPersonal) {
+            const activeRoomId = useRoomStore.getState().room?.id;
+            if (!activeRoomId || activeRoomId !== payload.roomId) {
+              return;
+            }
+            playbackService.applyAuthoritativeJamState(payload, {
+              source: 'ws_playback_state',
+            });
             return;
           }
-          playbackService.applyAuthoritativeJamState(payload, {
-            source: 'ws_playback_state',
-          });
-          return;
-        }
+
+          // Reject stale Personal Playback WS snapshots from superseded stream generations
+          const activeGen = audioEngine.getDiagnostics().activeGeneration;
+          if (
+            typeof payload.streamGeneration === 'number' &&
+            activeGen > 0 &&
+            payload.streamGeneration < activeGen
+          ) {
+            return;
+          }
 
         // Personal listening mode remains isolated from Jam state
         if (!payload.isPlaying) {
@@ -301,6 +311,12 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
           );
 
           if (isTrackChanged && nextTitle) {
+            usePlayerStore.getState().updateTelemetry({
+              currentPlayheadSec: 0,
+              bufferedEndSec: 0,
+              driftSec: 0,
+              bufferHealthRatio: 0,
+            });
             audioEngine.setTrackMetadata({
               id: payload.trackId || current?.id,
               trackId: payload.trackId || current?.trackId,

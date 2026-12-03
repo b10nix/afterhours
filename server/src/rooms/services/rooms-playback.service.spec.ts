@@ -1265,5 +1265,115 @@ describe('RoomsPlaybackService', () => {
       });
       expect(validDeezerResult.source.uri).toBe('https://e-cdns-proxy.dzcdn.net/full_track.mp3');
     });
+
+    it('falls back via fullTrackResolver for local Deezer-backed track UUIDs even when deezerEnabled policy is false or Deezer throws preview error', async () => {
+      const mockHotCache: any = {
+        isEnabled: jest.fn(() => true),
+        getReadyEntry: jest.fn().mockResolvedValue(null),
+        findReadyCanonicalEntry: jest.fn().mockResolvedValue(null),
+        cacheTrackSingleFlight: jest.fn().mockResolvedValue(null),
+      };
+      const mockSourceCfg: any = {
+        getPolicy: jest.fn(async () => ({
+          vaultEnabled: true,
+          deezerEnabled: false,
+          soundcloudEnabled: true,
+          youtubeMode: 'on',
+        })),
+        isVaultEnabled: jest.fn(async () => true),
+      };
+      const mockProviderMgr: any = {
+        getProvider: jest.fn((p: string) => ({
+          id: p,
+          getCapabilities: () => ({ canStream: p !== 'deezer' ? true : false }),
+        })),
+        resolvePlaybackWithFallback: jest.fn().mockResolvedValue({
+          actualProvider: 'youtube',
+          actualExternalId: 'yt-treat-you-better',
+          fellBack: false,
+          resolved: {
+            sourceType: 'url',
+            uri: 'https://rr1.googlevideo.com/videoplayback?full=1',
+            bitrateKbps: 128,
+            durationMs: 189000,
+            isPreviewOnly: false,
+          },
+        }),
+      };
+      const mockCanonicalCatalog: any = {
+        upsertProviderTrackAsset: jest.fn().mockResolvedValue({
+          canonicalTrack: { id: 'ct-tyb-disabled' },
+          asset: { id: 'ta-dz-disabled' },
+        }),
+        getAssetsForCanonical: jest.fn().mockResolvedValue([]),
+      };
+      const mockFullTrackResolver: any = {
+        resolveCanonicalTrack: jest.fn().mockResolvedValue({
+          canonicalTrackId: 'ct-tyb-disabled',
+          status: 'resolved',
+          playable: true,
+          isPreviewOnly: false,
+          preferredTrackId: null,
+          preferredProvider: 'youtube',
+          preferredExternalId: 'yt-treat-you-better',
+          sourceKind: 'provider',
+          reason: 'Resolved via YouTube fallback',
+          cached: false,
+          providerStatuses: { deezer: 'disabled', youtube: 'available' },
+        }),
+      };
+
+      const disabledDzService = new RoomsPlaybackService(
+        {} as any,
+        {} as any,
+        {
+          findOne: jest.fn().mockResolvedValue({
+            id: '2f89d51f-206d-4b18-a605-bc0c7467051f',
+            title: 'Treat You Better',
+            artistName: 'Shawn Mendes',
+            canonicalTrackId: 'ct-tyb-disabled',
+            sources: [
+              {
+                sourceType: 'external',
+                status: 'active',
+                provider: 'deezer',
+                externalId: '351594981',
+              },
+            ],
+          }),
+          create: jest.fn((x) => x),
+          save: jest.fn(async (x) => ({ id: 't-yt-fb', ...x })),
+        } as any,
+        {
+          findOne: jest.fn().mockResolvedValue(null),
+          create: jest.fn((x) => x),
+          save: jest.fn(async (x) => x),
+        } as any,
+        audioService,
+        wsBroadcaster,
+        mockProviderMgr,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        mockHotCache,
+        undefined,
+        undefined,
+        { isVaultOnlyMode: jest.fn().mockResolvedValue(false) } as any,
+        mockSourceCfg,
+        undefined,
+        mockCanonicalCatalog,
+        undefined,
+        mockFullTrackResolver,
+      );
+
+      const res = await disabledDzService.resolveTrackAudioSource({
+        trackId: '2f89d51f-206d-4b18-a605-bc0c7467051f',
+      });
+      expect(mockFullTrackResolver.resolveCanonicalTrack).toHaveBeenCalledWith('ct-tyb-disabled');
+      expect(res.source.uri).toBe('https://rr1.googlevideo.com/videoplayback?full=1');
+    });
   });
 });

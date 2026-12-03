@@ -97,7 +97,7 @@ describe('M8.2.4 Player & Lyrics Reliability', () => {
     );
 
     expect(collapsedHtml).toContain('data-lyrics-collapsed="true"');
-    expect(collapsedHtml).toContain('overflow-hidden py-4');
+    expect(collapsedHtml).toContain('overflow-hidden touch-pan-y overscroll-none py-4');
     expect(collapsedHtml).not.toContain('overflow-y-auto');
     expect(collapsedHtml).not.toContain('data-testid="lyrics-line-0"');
     expect(collapsedHtml).toContain('data-testid="lyrics-line-3" data-active="true"');
@@ -112,7 +112,7 @@ describe('M8.2.4 Player & Lyrics Reliability', () => {
     );
 
     expect(maxHtml).toContain('data-lyrics-collapsed="false"');
-    expect(maxHtml).toContain('overflow-y-auto py-6');
+    expect(maxHtml).toContain('overflow-y-auto overscroll-contain py-6');
     expect(maxHtml).toContain('data-testid="lyrics-line-0"');
     expect(maxHtml).toContain('data-testid="lyrics-line-6"');
   });

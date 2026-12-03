@@ -46,7 +46,6 @@ export const RoomPage: React.FC = () => {
     currentTrack,
     playbackState: playerPlaybackState,
     isPlaying,
-    isBuffering,
     isAutoplayBlocked,
     setFullPlayerOpen,
     resumeBlockedAudio,
@@ -570,13 +569,6 @@ export const RoomPage: React.FC = () => {
                 >
                   <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: 'var(--jam-indicator)' }} />
                   <span>Playing</span>
-                </span>
-              )}
-              {isBuffering && !activePlaying && !isAutoplayBlocked && !isErrorState && (
-                <span className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  {playerPlaybackState === 'loading' || playerPlaybackState === 'resolving'
-                    ? 'Loading...'
-                    : 'Buffering...'}
                 </span>
               )}
               {playerPlaybackState === 'paused' && !isAutoplayBlocked && !isErrorState && (

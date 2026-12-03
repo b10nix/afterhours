@@ -2110,17 +2110,24 @@ export const playbackService = {
       return;
     }
     const isPlaying = playbackState === 'playing';
+    const isActiveBuffering =
+      playbackState === 'buffering' ||
+      playbackState === 'loading' ||
+      playbackState === 'resolving' ||
+      playbackState === 'reconnecting' ||
+      playbackState === 'resynchronizing';
     const currentUser = useAuthStore.getState().user;
     const roomCtx = getActiveRoomContext();
 
     if (roomCtx) {
       const rev = getJamRevisionForMutation(roomCtx.room.id);
       try {
-        if (isPlaying) {
+        if (isPlaying || isActiveBuffering) {
+          activeRequestId += 1;
           stopJamDriftMonitor();
           audioEngine.pause();
           usePlayerStore.getState().setPlaybackState('paused');
-          await roomsApi.pausePlayback(roomCtx.room.id, rev);
+          await roomsApi.pausePlayback(roomCtx.room.id, rev).catch(() => {});
         } else if (playbackState === 'paused') {
           const resumePosSec = usePlayerStore.getState().telemetry.currentPlayheadSec || 0;
           audioEngine.setJamModeSyncActive(true);
@@ -2150,10 +2157,11 @@ export const playbackService = {
 
     if (currentUser) {
       try {
-        if (isPlaying) {
+        if (isPlaying || isActiveBuffering) {
+          activeRequestId += 1;
           audioEngine.pause();
           usePlayerStore.getState().setPlaybackState('paused');
-          await personalPlaybackApi.pausePlayback();
+          await personalPlaybackApi.pausePlayback().catch(() => {});
         } else if (playbackState === 'paused') {
           const resumePosSec = usePlayerStore.getState().telemetry.currentPlayheadSec || 0;
           void audioEngine.prepareTransition(resumePosSec, true);

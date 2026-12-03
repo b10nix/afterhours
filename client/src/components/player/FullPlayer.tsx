@@ -79,7 +79,6 @@ export const FullPlayer: React.FC = () => {
     currentTrack,
     playbackState,
     isAutoplayBlocked,
-    isBuffering,
     isPlaying,
     telemetry,
     currentRoom,
@@ -375,24 +374,6 @@ export const FullPlayer: React.FC = () => {
                   <Music className="w-14 h-14 opacity-70" />
                   <span className="text-[10px] uppercase tracking-wider font-mono">
                     Afterhours
-                  </span>
-                </div>
-              )}
-
-              {isBuffering && !isAutoplayBlocked && (
-                <div
-                  className="absolute inset-0 backdrop-blur-sm flex items-center justify-center"
-                  style={{ backgroundColor: 'var(--bg-overlay)' }}
-                >
-                  <span
-                    className="text-xs font-semibold tracking-wider px-3.5 py-1.5 rounded-full"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      color: 'var(--text-primary)',
-                      border: '1px solid var(--border-default)',
-                    }}
-                  >
-                    Buffering...
                   </span>
                 </div>
               )}
@@ -1038,13 +1019,13 @@ export const FullPlayer: React.FC = () => {
       {/* Equalizer Drawer (Portal z-[80]) */}
       <EqDrawerModal isOpen={activeSheet === 'eq'} onClose={closeSheet} />
 
-      {/* Fullscreen Lyrics Modal */}
+      {/* Fullscreen Lyrics Modal (single scroll container inside LyricsViewer) */}
       {activeSheet === 'lyrics_fullscreen' && (
         <div
-          className="fixed inset-0 z-sheet flex flex-col p-4 sm:p-6 overflow-y-auto"
+          className="fixed inset-0 z-sheet flex flex-col p-4 sm:p-6 overflow-hidden"
           style={{ backgroundColor: 'var(--bg-canvas)' }}
         >
-          <div className="max-w-lg w-full mx-auto flex items-center justify-between pb-3 border-b" style={{ borderColor: 'var(--border-default)' }}>
+          <div className="max-w-lg w-full mx-auto flex items-center justify-between pb-3 border-b shrink-0" style={{ borderColor: 'var(--border-default)' }}>
             <span className="font-editorial-display font-bold text-base">✦ Lyric Notes</span>
             <button
               type="button"
@@ -1055,7 +1036,7 @@ export const FullPlayer: React.FC = () => {
               <X className="w-5 h-5" />
             </button>
           </div>
-          <div className="max-w-lg w-full mx-auto flex-1 py-4">
+          <div className="max-w-lg w-full mx-auto flex-1 min-h-0 py-4 flex flex-col">
             <LyricsViewer
               trackId={trackId}
               trackTitle={currentTrack?.title}
@@ -1066,6 +1047,7 @@ export const FullPlayer: React.FC = () => {
               externalId={currentTrack?.externalId}
               currentPlayheadSec={telemetry.currentPlayheadSec}
               onLyricsFormatDetected={setDetectedLyricsFormat}
+              heightClassName="flex-1 min-h-0"
             />
           </div>
         </div>

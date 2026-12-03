@@ -441,8 +441,11 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
           if (!collapsed && isSynced) setIsUserScrolled(true);
         }}
         className={`relative flex-1 ${
-          collapsed ? 'overflow-hidden py-4 space-y-2' : 'overflow-y-auto py-6 space-y-2.5'
+          collapsed
+            ? 'overflow-hidden touch-pan-y overscroll-none py-4 space-y-2'
+            : 'overflow-y-auto overscroll-contain py-6 space-y-2.5'
         } px-4 sm:px-5 text-center`}
+        style={collapsed ? { overflow: 'hidden', touchAction: 'pan-y' } : undefined}
       >
         {isSynced ? (
           visibleSyncedEntries.map(({ segment, lineIndex }) => {

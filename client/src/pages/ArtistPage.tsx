@@ -2,13 +2,13 @@ import React, { useEffect, useState } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import {
   Play,
+  Pause,
   Shuffle,
   ArrowLeft,
   Disc3,
   Plus,
   BadgeCheck,
   Music,
-  RefreshCw,
   AlertTriangle,
 } from 'lucide-react';
 import { catalogApi, type FullTrackResolutionStatus } from '../api/catalog.api';
@@ -551,7 +551,7 @@ export const ArtistPage: React.FC<ArtistPageProps> = ({
                       style={{ color: isCurrent ? 'var(--accent)' : 'var(--text-muted)' }}
                     >
                       {isLoadingThis ? (
-                        <RefreshCw className="w-4 h-4 animate-spin mx-auto" style={{ color: 'var(--accent)' }} />
+                        <Pause className="w-3.5 h-3.5 mx-auto fill-current" style={{ color: 'var(--accent)' }} />
                       ) : isPlayingThis ? (
                         <span className="inline-block w-2.5 h-2.5 rounded-sm animate-pulse" style={{ backgroundColor: 'var(--accent)' }} />
                       ) : (

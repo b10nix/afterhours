@@ -36,12 +36,10 @@ function getMiniPlayerStatus(
   switch (playbackState) {
     case 'resolving':
     case 'loading':
-      return { label: 'Loading…', isError: false, isBlocked: false };
     case 'reconnecting':
-      return { label: 'Reconnecting…', isError: false, isBlocked: false };
     case 'buffering':
     case 'resynchronizing':
-      return { label: 'Buffering…', isError: false, isBlocked: false };
+      return { label: '', isError: false, isBlocked: false };
     case 'playing':
       return { label: 'Playing', isError: false, isBlocked: false };
     case 'paused':
@@ -158,13 +156,6 @@ export const MiniPlayer: React.FC = () => {
             ) : (
               <Music className="w-5 h-5 opacity-80" style={{ color: 'var(--accent)' }} />
             )}
-
-            {isBuffering && (
-              <div
-                className="absolute inset-0 animate-pulse"
-                style={{ backgroundColor: 'var(--accent-soft)' }}
-              />
-            )}
           </div>
 
           <div className="flex flex-col min-w-0 flex-1 text-left justify-center">
@@ -207,9 +198,11 @@ export const MiniPlayer: React.FC = () => {
               style={{ color: 'var(--text-secondary)' }}
             >
               <span className="truncate">{artist}</span>
-              <span className="text-[10px] shrink-0" style={{ color: 'var(--text-muted)' }}>
-                •
-              </span>
+              {(statusInfo.isBlocked || statusInfo.label) && (
+                <span className="text-[10px] shrink-0" style={{ color: 'var(--text-muted)' }}>
+                  •
+                </span>
+              )}
               {statusInfo.isBlocked ? (
                 <button
                   type="button"
@@ -223,7 +216,7 @@ export const MiniPlayer: React.FC = () => {
                 >
                   {statusInfo.label}
                 </button>
-              ) : (
+              ) : statusInfo.label ? (
                 <span
                   className="text-[11px] shrink-0 font-medium"
                   style={{ color: statusInfo.isError ? 'var(--danger)' : 'var(--text-muted)' }}
@@ -231,7 +224,7 @@ export const MiniPlayer: React.FC = () => {
                 >
                   {statusInfo.label}
                 </span>
-              )}
+              ) : null}
             </div>
           </div>
         </div>
@@ -269,14 +262,12 @@ export const MiniPlayer: React.FC = () => {
                       color: 'var(--button-primary-text)',
                     }
               }
-              title={playbackState === 'error' ? 'Retry Playback' : isPlaying ? 'Pause' : 'Play'}
-              aria-label={playbackState === 'error' ? 'Retry Playback' : isPlaying ? 'Pause' : 'Play'}
+              title={playbackState === 'error' ? 'Retry Playback' : isPlaying || isBuffering ? 'Pause' : 'Play'}
+              aria-label={playbackState === 'error' ? 'Retry Playback' : isPlaying || isBuffering ? 'Pause' : 'Play'}
             >
-              {isBuffering ? (
-                <RefreshCw className="w-4 h-4 animate-spin" />
-              ) : playbackState === 'error' ? (
+              {playbackState === 'error' ? (
                 <RefreshCw className="w-4 h-4" />
-              ) : isPlaying ? (
+              ) : isPlaying || isBuffering ? (
                 <Pause className="w-4 h-4 fill-current" />
               ) : (
                 <Play className="w-4 h-4 fill-current ml-0.5" />
@@ -363,14 +354,12 @@ export const MiniPlayer: React.FC = () => {
                       color: 'var(--button-primary-text)',
                     }
               }
-              title={playbackState === 'error' ? 'Retry Playback' : isPlaying ? 'Pause' : 'Play'}
-              aria-label={playbackState === 'error' ? 'Retry Playback' : isPlaying ? 'Pause' : 'Play'}
+              title={playbackState === 'error' ? 'Retry Playback' : isPlaying || isBuffering ? 'Pause' : 'Play'}
+              aria-label={playbackState === 'error' ? 'Retry Playback' : isPlaying || isBuffering ? 'Pause' : 'Play'}
             >
-              {isBuffering ? (
-                <RefreshCw className="w-4 h-4 animate-spin" />
-              ) : playbackState === 'error' ? (
+              {playbackState === 'error' ? (
                 <RefreshCw className="w-4 h-4" />
-              ) : isPlaying ? (
+              ) : isPlaying || isBuffering ? (
                 <Pause className="w-4 h-4 fill-current" />
               ) : (
                 <Play className="w-4 h-4 fill-current ml-0.5" />

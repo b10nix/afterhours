@@ -89,14 +89,12 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
                   color: 'var(--button-primary-text)',
                 }
           }
-          title={playbackState === 'error' ? 'Retry Playback' : isPlaying ? 'Pause' : 'Play'}
-          aria-label={playbackState === 'error' ? 'Retry Playback' : isPlaying ? 'Pause' : 'Play'}
+          title={playbackState === 'error' ? 'Retry Playback' : isPlaying || isBuffering ? 'Pause' : 'Play'}
+          aria-label={playbackState === 'error' ? 'Retry Playback' : isPlaying || isBuffering ? 'Pause' : 'Play'}
         >
-          {isBuffering ? (
-            <RefreshCw className="animate-spin w-4 h-4" />
-          ) : playbackState === 'error' ? (
+          {playbackState === 'error' ? (
             <RefreshCw className="w-4 h-4" />
-          ) : isPlaying ? (
+          ) : isPlaying || isBuffering ? (
             <Pause className="w-4 h-4 fill-current" />
           ) : (
             <Play className="w-4 h-4 fill-current ml-0.5" />
@@ -174,14 +172,12 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
                   boxShadow: 'var(--pill-shadow)',
                 }
           }
-          title={playbackState === 'error' ? 'Retry Playback' : isPlaying ? 'Pause' : 'Play'}
-          aria-label={playbackState === 'error' ? 'Retry Playback' : isPlaying ? 'Pause' : 'Play'}
+          title={playbackState === 'error' ? 'Retry Playback' : isPlaying || isBuffering ? 'Pause' : 'Play'}
+          aria-label={playbackState === 'error' ? 'Retry Playback' : isPlaying || isBuffering ? 'Pause' : 'Play'}
         >
-          {isBuffering ? (
-            <RefreshCw className="animate-spin w-6 h-6" />
-          ) : playbackState === 'error' ? (
+          {playbackState === 'error' ? (
             <RefreshCw className="w-6 h-6" />
-          ) : isPlaying ? (
+          ) : isPlaying || isBuffering ? (
             <Pause className="w-6 h-6 fill-current" />
           ) : (
             <Play className="w-6 h-6 fill-current ml-0.5" />

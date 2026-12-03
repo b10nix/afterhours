@@ -1018,6 +1018,40 @@ export class RoomsPlaybackService {
       return { track, source };
     }
 
+    // M8.2.5: If a catalog/canonical track has only metadata/preview assets (e.g. Deezer) or non-streaming sources,
+    // attempt canonical full-track resolution across enabled providers before failing.
+    if (track.canonicalTrackId && this.fullTrackResolver) {
+      const resolved = await this.fullTrackResolver
+        .resolveCanonicalTrack(track.canonicalTrackId)
+        .catch(() => null);
+      if (resolved?.playable) {
+        if (resolved.preferredTrackId && resolved.preferredTrackId !== track.id) {
+          return this.resolveTrackAudioSource({
+            ...params,
+            trackId: resolved.preferredTrackId,
+            provider: undefined,
+            externalId: undefined,
+          });
+        }
+        if (resolved.preferredProvider && resolved.preferredExternalId) {
+          return this.resolveTrackAudioSource({
+            ...params,
+            trackId: undefined,
+            provider: resolved.preferredProvider,
+            externalId: resolved.preferredExternalId,
+            title: params.title ?? track.title,
+            artistName: params.artistName ?? track.artistName ?? undefined,
+            albumTitle: params.albumTitle ?? track.albumTitle ?? undefined,
+            coverUrl: params.coverUrl ?? track.coverUrl ?? undefined,
+            durationMs: params.durationMs ?? track.durationMs ?? undefined,
+          });
+        }
+      }
+      if (resolved && !resolved.playable) {
+        throw new BadRequestException(resolved.reason);
+      }
+    }
+
     if (!vaultEnabled) {
       throw new ServiceUnavailableException(
         'Telegram Vault is currently disabled by administrator policy.',
@@ -2839,7 +2873,6 @@ export class RoomsPlaybackService {
         };
 
     if (
-      (cleanProvider === 'deezer' && !policy.deezerEnabled) ||
       (cleanProvider === 'soundcloud' && !policy.soundcloudEnabled) ||
       (cleanProvider === 'youtube' && policy.youtubeMode === 'off')
     ) {
@@ -2869,6 +2902,9 @@ export class RoomsPlaybackService {
         trackAssetId = mapped.asset.id;
       }
     }
+
+    // Defer blocking disabled Deezer until after canonical sibling & full-track fallback checks below
+    const deezerDisabledByPolicy = cleanProvider === 'deezer' && !policy.deezerEnabled;
 
     // 1. Check exact Hot Cache hit first (Local Disk or Cloudflare R2)
     // Never treat a Deezer preview-only or <32s entry as a valid full-track Hot Cache hit
@@ -2973,6 +3009,56 @@ export class RoomsPlaybackService {
       }
     }
 
+    // M8.2.5: If Deezer is disabled by Admin policy and no pre-linked sibling was selected above,
+    // attempt full-track resolution across enabled providers (Vault / SoundCloud / YouTube) before throwing 503.
+    const resolveDeezerCanonicalFallback = async (): Promise<AudioSourceDescriptor | null> => {
+      if (!canonicalTrackId || !this.fullTrackResolver) {
+        return null;
+      }
+      const fallbackRes = await this.fullTrackResolver
+        .resolveCanonicalTrack(canonicalTrackId)
+        .catch(() => null);
+      if (!fallbackRes?.playable) {
+        return null;
+      }
+      if (fallbackRes.preferredTrackId) {
+        this.logger.log(
+          `Deezer "${track.title}" resolved to Vault/local track ${fallbackRes.preferredTrackId}`,
+        );
+        const fallbackResolved = await this.resolveTrackAudioSource({
+          trackId: fallbackRes.preferredTrackId,
+          seekPositionMs,
+        });
+        return fallbackResolved.source;
+      }
+      if (
+        fallbackRes.preferredProvider &&
+        fallbackRes.preferredExternalId &&
+        fallbackRes.preferredProvider !== 'deezer'
+      ) {
+        this.logger.log(
+          `Deezer "${track.title}" resolved to full-track ${fallbackRes.preferredProvider}:${fallbackRes.preferredExternalId}`,
+        );
+        return this.resolveExternalSourceWithHotCache(
+          fallbackRes.preferredProvider,
+          fallbackRes.preferredExternalId,
+          track,
+          seekPositionMs,
+        );
+      }
+      return null;
+    };
+
+    if (targetProvider === 'deezer' && deezerDisabledByPolicy) {
+      const fallbackSource = await resolveDeezerCanonicalFallback();
+      if (fallbackSource) {
+        return fallbackSource;
+      }
+      throw new ServiceUnavailableException(
+        `Music source "deezer" is currently disabled by administrator policy.`,
+      );
+    }
+
     // 2. Resolve via ProviderManager (with policy-enforced fallback)
     const resolveStartedAt = Date.now();
     let actualProvider = targetProvider;
@@ -2980,22 +3066,32 @@ export class RoomsPlaybackService {
     let resolved: any;
     let fellBack = false;
 
-    if (typeof this.providerManager.resolvePlaybackWithFallback === 'function') {
-      const result = await this.providerManager.resolvePlaybackWithFallback(
-        targetProvider,
-        targetExternalId,
-        {
-          title: track.title,
-          artistName: track.artistName,
-          durationMs: track.durationMs,
-        },
-      );
-      actualProvider = result.actualProvider;
-      actualExternalId = result.actualExternalId;
-      resolved = result.resolved;
-      fellBack = result.fellBack;
-    } else {
-      resolved = await this.providerManager.resolvePlayback(targetProvider, targetExternalId);
+    try {
+      if (typeof this.providerManager.resolvePlaybackWithFallback === 'function') {
+        const result = await this.providerManager.resolvePlaybackWithFallback(
+          targetProvider,
+          targetExternalId,
+          {
+            title: track.title,
+            artistName: track.artistName,
+            durationMs: track.durationMs,
+          },
+        );
+        actualProvider = result.actualProvider;
+        actualExternalId = result.actualExternalId;
+        resolved = result.resolved;
+        fellBack = result.fellBack;
+      } else {
+        resolved = await this.providerManager.resolvePlayback(targetProvider, targetExternalId);
+      }
+    } catch (resolveErr: unknown) {
+      if (targetProvider === 'deezer') {
+        const fallbackSource = await resolveDeezerCanonicalFallback();
+        if (fallbackSource) {
+          return fallbackSource;
+        }
+      }
+      throw resolveErr;
     }
     this.perfMetrics?.recordTiming('providerResolveMs', Date.now() - resolveStartedAt);
 
@@ -3006,38 +3102,10 @@ export class RoomsPlaybackService {
     }
 
     if (resolved.isPreviewOnly === true) {
-      // M8.2.3: Automatically attempt cross-provider full-track fallback before failing on preview-only
-      if (canonicalTrackId && this.fullTrackResolver) {
-        const fallbackRes = await this.fullTrackResolver
-          .resolveCanonicalTrack(canonicalTrackId)
-          .catch(() => null);
-        if (fallbackRes?.playable) {
-          if (fallbackRes.preferredTrackId) {
-            this.logger.log(
-              `Preview-only ${actualProvider}:${actualExternalId} ("${track.title}") resolved to Vault/local track ${fallbackRes.preferredTrackId}`,
-            );
-            const fallbackResolved = await this.resolveTrackAudioSource({
-              trackId: fallbackRes.preferredTrackId,
-              seekPositionMs,
-            });
-            return fallbackResolved.source;
-          }
-          if (
-            fallbackRes.preferredProvider &&
-            fallbackRes.preferredExternalId &&
-            fallbackRes.preferredProvider !== actualProvider
-          ) {
-            this.logger.log(
-              `Preview-only ${actualProvider}:${actualExternalId} ("${track.title}") resolved to full-track ${fallbackRes.preferredProvider}:${fallbackRes.preferredExternalId}`,
-            );
-            return this.resolveExternalSourceWithHotCache(
-              fallbackRes.preferredProvider,
-              fallbackRes.preferredExternalId,
-              track,
-              seekPositionMs,
-            );
-          }
-        }
+      // M8.2.3/M8.2.5: Automatically attempt cross-provider full-track fallback before failing on preview-only
+      const fallbackSource = await resolveDeezerCanonicalFallback();
+      if (fallbackSource) {
+        return fallbackSource;
       }
       throw new BadRequestException(
         `Track "${track.title}" on ${actualProvider} only provides a 30-second preview and no full-track alternative was found on enabled providers.`,
