@@ -42,13 +42,66 @@ echo "[OK] Environment file present and placeholders replaced."
 # 3. Check host port availability (never kill processes or touch x-ui)
 echo ""
 echo "--- Checking host listening ports ---"
-if command -v ss >/dev/null 2>&1; then
-  if ss -lntp | grep -E ":${TARGET_PORT}\b" >/dev/null 2>&1; then
-    echo "ERROR: Host port ${TARGET_PORT}/tcp is already in use:"
-    ss -lntp | grep -E ":${TARGET_PORT}\b"
-    exit 1
+is_expected_gateway_port_owner() {
+  local port="$1"
+  local ss_matches="$2"
+
+  # Reject immediately if any listener on TARGET_PORT explicitly belongs to a non-Docker process
+  local non_docker_lines
+  non_docker_lines="$(printf '%s\n' "${ss_matches}" | grep -E 'users:\(\("' | grep -Ev 'users:\(\("(docker-proxy|dockerd|rootlesskit)"' || true)"
+  if [[ -n "${non_docker_lines}" ]]; then
+    return 1
   fi
-  echo "[OK] Host port ${TARGET_PORT}/tcp is free locally."
+
+  local expected_ids
+  expected_ids="$(docker ps \
+    --filter "status=running" \
+    --filter "label=com.docker.compose.project=${PROJECT_NAME}" \
+    --filter "label=com.docker.compose.service=gateway" \
+    --filter "publish=${port}" \
+    --format '{{.ID}}' 2>/dev/null || true)"
+
+  if [[ -z "${expected_ids}" ]]; then
+    return 1
+  fi
+
+  local all_publishing_ids
+  all_publishing_ids="$(docker ps \
+    --filter "status=running" \
+    --filter "publish=${port}" \
+    --format '{{.ID}}' 2>/dev/null || true)"
+
+  # Every running Docker container publishing TARGET_PORT must belong to expected gateway
+  local cid
+  while IFS= read -r cid; do
+    [[ -z "${cid}" ]] && continue
+    if ! printf '%s\n' "${expected_ids}" | grep -Fxq "${cid}"; then
+      return 1
+    fi
+  done <<< "${all_publishing_ids}"
+
+  return 0
+}
+
+if command -v ss >/dev/null 2>&1; then
+  SS_PORT_MATCHES="$(ss -lntp | grep -E ":${TARGET_PORT}\b" || true)"
+  if [[ -n "${SS_PORT_MATCHES}" ]]; then
+    if is_expected_gateway_port_owner "${TARGET_PORT}" "${SS_PORT_MATCHES}"; then
+      GATEWAY_NAMES="$(docker ps \
+        --filter "status=running" \
+        --filter "label=com.docker.compose.project=${PROJECT_NAME}" \
+        --filter "label=com.docker.compose.service=gateway" \
+        --filter "publish=${TARGET_PORT}" \
+        --format '{{.Names}}' 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')"
+      echo "[OK] Host port ${TARGET_PORT}/tcp is already published by expected ${PROJECT_NAME} gateway (${GATEWAY_NAMES}); keeping existing gateway for in-place update."
+    else
+      echo "ERROR: Host port ${TARGET_PORT}/tcp is already in use by an unexpected process or container:"
+      printf '%s\n' "${SS_PORT_MATCHES}"
+      exit 1
+    fi
+  else
+    echo "[OK] Host port ${TARGET_PORT}/tcp is free locally."
+  fi
   echo "Info: Existing x-ui / system ports (80, 443, 8080) will remain untouched:"
   ss -lntp | grep -E ":(80|443|8080)\b" || true
 else
