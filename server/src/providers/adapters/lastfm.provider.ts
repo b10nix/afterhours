@@ -54,12 +54,14 @@ const DEFAULT_TIMEOUT_MS = 8000;
 const SIMILAR_CACHE_TTL_SEC = 1800; // 30 minutes
 const CHART_CACHE_TTL_SEC = 3600; // 1 hour
 const MIN_REQUEST_INTERVAL_MS = 220; // <= ~4.5 req/s to stay well within Last.fm limits
+const INVALID_KEY_COOLDOWN_MS = 60 * 60 * 1000; // 1 hour circuit breaker for invalid/suspended keys
 
 @Injectable()
 export class LastFmProvider {
   private readonly logger = new Logger(LastFmProvider.name);
   private readonly localCache = new Map<string, LocalCacheEntry<unknown>>();
   private lastRequestAtMs = 0;
+  private invalidKeyUntilMs = 0;
 
   constructor(
     private readonly configService: ConfigService,
@@ -120,6 +122,13 @@ export class LastFmProvider {
       );
     }
 
+    if (Date.now() < this.invalidKeyUntilMs) {
+      throw new LastFmProviderError(
+        'Last.fm requests temporarily suppressed due to invalid or suspended API key.',
+        'INVALID_KEY',
+      );
+    }
+
     // Gentle pacing to respect Last.fm API rate limits
     const elapsed = Date.now() - this.lastRequestAtMs;
     if (elapsed < MIN_REQUEST_INTERVAL_MS) {
@@ -160,6 +169,8 @@ export class LastFmProvider {
       if (!res.ok) {
         const apiErrCode = Number(json?.error);
         if (apiErrCode === 10 || apiErrCode === 26 || res.status === 401 || res.status === 403) {
+          this.invalidKeyUntilMs = Date.now() + INVALID_KEY_COOLDOWN_MS;
+          this.logger.warn('Last.fm API key is invalid or suspended; suppressing Last.fm calls for 60 minutes.');
           throw new LastFmProviderError(
             'Last.fm API key is invalid or suspended.',
             'INVALID_KEY',
@@ -179,6 +190,8 @@ export class LastFmProvider {
 
       if (json && typeof json.error === 'number') {
         if (json.error === 10 || json.error === 26) {
+          this.invalidKeyUntilMs = Date.now() + INVALID_KEY_COOLDOWN_MS;
+          this.logger.warn('Last.fm API key is invalid or suspended; suppressing Last.fm calls for 60 minutes.');
           throw new LastFmProviderError(
             json.message || 'Last.fm API key is invalid.',
             'INVALID_KEY',

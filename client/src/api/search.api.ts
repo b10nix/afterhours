@@ -10,6 +10,7 @@ export const searchApi = {
     continuation?: string,
     category: SearchCategoryParam = 'all',
     page = 1,
+    signal?: AbortSignal,
   ): Promise<CatalogSearchResultDto> {
     const encoded = encodeURIComponent(query.trim());
     const contParam = continuation
@@ -17,7 +18,8 @@ export const searchApi = {
       : '';
     const catParam = category && category !== 'all' ? `&category=${encodeURIComponent(category)}` : '';
     const pageParam = page > 1 ? `&page=${page}` : '';
-    return apiClient.get(`/search?q=${encoded}&limit=${limit}${catParam}${pageParam}${contParam}`);
+    const url = `/search?q=${encoded}&limit=${limit}${catParam}${pageParam}${contParam}`;
+    return signal ? apiClient.get(url, { signal }) : apiClient.get(url);
   },
 
   async getRelated(

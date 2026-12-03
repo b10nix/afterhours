@@ -245,25 +245,51 @@ export class ProviderManagerService {
       return this.youtubeProvider.searchDiscovery(q, limit, continuation);
     }
 
+    const withTimeout = <T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> =>
+      new Promise<T>((resolve) => {
+        const timer = setTimeout(() => resolve(fallback), timeoutMs);
+        promise
+          .then((val) => {
+            clearTimeout(timer);
+            resolve(val);
+          })
+          .catch(() => {
+            clearTimeout(timer);
+            resolve(fallback);
+          });
+      });
+
     const scPromise =
       policy.soundcloudEnabled &&
       this.soundcloudProvider &&
       this.soundcloudProvider.isEnabled()
-        ? this.soundcloudProvider.searchTracks(q, Math.min(limit, 8))
+        ? withTimeout(
+            this.soundcloudProvider.searchTracks(q, Math.min(limit, 8)),
+            3500,
+            [],
+          )
         : Promise.resolve<NormalizedTrack[]>([]);
 
     const dzPromise =
       policy.deezerEnabled &&
       this.deezerProvider &&
       this.deezerProvider.isEnabled()
-        ? this.deezerProvider.searchTracks(q, Math.min(limit, 6))
+        ? withTimeout(
+            this.deezerProvider.searchTracks(q, Math.min(limit, 6)),
+            3500,
+            [],
+          )
         : Promise.resolve<NormalizedTrack[]>([]);
 
     const ytPromise =
       policy.youtubeMode === 'on' &&
       this.youtubeProvider &&
       this.youtubeProvider.isEnabled()
-        ? this.youtubeProvider.searchDiscovery(q, limit)
+        ? withTimeout(
+            this.youtubeProvider.searchDiscovery(q, limit),
+            4500,
+            { tracks: [], playlists: [] },
+          )
         : Promise.resolve<ExternalDiscoveryResponse>({ tracks: [], playlists: [] });
 
     const [scResult, dzResult, ytResult] = await Promise.allSettled([
@@ -430,11 +456,11 @@ export class ProviderManagerService {
     const cleanProviderId = providerId.toLowerCase();
     const cacheKey = RedisCacheService.getStreamKey(cleanProviderId, externalId);
 
-    // 1. Check Redis / memory stream cache for warm repeated playback
+    // 1. Check Redis / memory stream cache for warm repeated playback (never serve preview-only entries)
     if (this.cache) {
       try {
         const cached = await this.cache.get<ResolvedPlaybackSource>(cacheKey);
-        if (cached && cached.uri) {
+        if (cached && cached.uri && !cached.isPreviewOnly) {
           this.logger.log(
             `[ProviderManager] Stream cache hit for ${cleanProviderId}:${externalId} (warm startup)`,
           );
@@ -462,8 +488,8 @@ export class ProviderManagerService {
           );
         }
 
-        // Cache resolved stream URL with safe, bounded TTL
-        if (this.cache) {
+        // Cache full-track resolved stream URL with safe, bounded TTL (never cache preview-only results)
+        if (this.cache && !resolved.isPreviewOnly) {
           try {
             let ttlSec = cleanProviderId === 'youtube' ? 120 : 600; // 2 min max for YouTube, 10 min for Audius/Jamendo
             if (resolved.expiresAt) {

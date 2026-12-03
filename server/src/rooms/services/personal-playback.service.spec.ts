@@ -200,4 +200,52 @@ describe('PersonalPlaybackService', () => {
       expect(await service.isOwner(userId, 'other-user')).toBe(false);
     });
   });
+
+  describe('Deezer preview fallback delegation', () => {
+    it('delegates external deezer playback through RoomsPlaybackService.resolveTrackAudioSource so canonical fallback plays without 400', async () => {
+      const resolvedTrack = {
+        id: 't-tyb',
+        title: 'Treat You Better',
+        artistName: 'Shawn Mendes',
+        durationMs: 187000,
+      };
+      const resolvedSource = {
+        sourceType: 'url',
+        uri: 'https://rr1.googlevideo.com/videoplayback?full=1',
+        bitrateKbps: 128,
+        seekPositionMs: 0,
+      };
+      roomsPlaybackService.resolveTrackAudioSource.mockResolvedValueOnce({
+        track: resolvedTrack,
+        source: resolvedSource,
+      });
+      playbackRepo.findOne.mockResolvedValue(null);
+
+      const result = await service.startPlayback(
+        userId,
+        undefined,
+        'deezer',
+        '351594981',
+        0,
+        'Treat You Better',
+        'Shawn Mendes',
+      );
+
+      expect(roomsPlaybackService.resolveTrackAudioSource).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider: 'deezer',
+          externalId: '351594981',
+          seekPositionMs: 0,
+        }),
+      );
+      expect(audioService.startStream).toHaveBeenCalledWith(
+        userId,
+        resolvedSource,
+        expect.any(Function),
+        expect.any(Function),
+        expect.any(Function),
+      );
+      expect(result.isPlaying).toBe(true);
+    });
+  });
 });

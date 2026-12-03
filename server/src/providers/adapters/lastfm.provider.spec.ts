@@ -143,19 +143,21 @@ describe('LastFmProvider', () => {
       code: 'INVALID_KEY',
     });
 
+    const freshProvider = new LastFmProvider(configService);
+
     global.fetch = jest.fn().mockResolvedValueOnce({
       ok: false,
       status: 429,
       json: async () => ({}),
     }) as any;
-    await expect(provider.getGlobalTopTracks(5, { bypassCache: true })).rejects.toMatchObject({
+    await expect(freshProvider.getGlobalTopTracks(5, { bypassCache: true })).rejects.toMatchObject({
       code: 'RATE_LIMITED',
     });
 
     const abortErr = new Error('The operation was aborted');
     abortErr.name = 'AbortError';
     global.fetch = jest.fn().mockRejectedValueOnce(abortErr) as any;
-    await expect(provider.getGlobalTopTracks(5, { bypassCache: true })).rejects.toMatchObject({
+    await expect(freshProvider.getGlobalTopTracks(5, { bypassCache: true })).rejects.toMatchObject({
       code: 'TIMEOUT',
     });
 

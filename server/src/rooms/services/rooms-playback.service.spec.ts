@@ -1122,5 +1122,148 @@ describe('RoomsPlaybackService', () => {
       expect(prewarmDz).toEqual({ warmed: 0, skipped: 1 });
       expect(mockHotCache.cacheTrackSingleFlight).not.toHaveBeenCalled();
     });
+
+    it('falls back via fullTrackResolver when Deezer returns preview-only, and plays valid Deezer full tracks', async () => {
+      const mockHotCache: any = {
+        isEnabled: jest.fn(() => true),
+        getReadyEntry: jest.fn().mockResolvedValue(null),
+        findReadyCanonicalEntry: jest.fn().mockResolvedValue(null),
+        cacheTrackSingleFlight: jest.fn().mockResolvedValue(null),
+      };
+      const mockSourceCfg: any = {
+        getPolicy: jest.fn(async () => ({
+          vaultEnabled: true,
+          deezerEnabled: true,
+          soundcloudEnabled: true,
+          youtubeMode: 'on',
+        })),
+        isVaultEnabled: jest.fn(async () => true),
+      };
+      const mockProviderMgr: any = {
+        getProvider: jest.fn((p: string) => ({
+          id: p,
+          getCapabilities: () => ({ canStream: true }),
+        })),
+        getTrackDetails: jest.fn().mockResolvedValue({
+          id: 'dz-351594981',
+          provider: 'deezer',
+          externalId: '351594981',
+          title: 'Treat You Better',
+          artistName: 'Shawn Mendes',
+          durationMs: 187000,
+          isPlayable: true,
+          isPreviewOnly: true,
+        }),
+        resolvePlaybackWithFallback: jest
+          .fn()
+          .mockResolvedValueOnce({
+            actualProvider: 'deezer',
+            actualExternalId: '351594981',
+            fellBack: false,
+            resolved: {
+              sourceType: 'url',
+              uri: 'https://cdnt-preview.dzcdn.net/example.mp3',
+              durationMs: 30000,
+              isPreviewOnly: true,
+            },
+          })
+          .mockResolvedValueOnce({
+            actualProvider: 'youtube',
+            actualExternalId: 'yt-treat-you-better',
+            fellBack: false,
+            resolved: {
+              sourceType: 'url',
+              uri: 'https://rr1.googlevideo.com/videoplayback?full=1',
+              bitrateKbps: 128,
+              durationMs: 187000,
+              isPreviewOnly: false,
+            },
+          })
+          .mockResolvedValueOnce({
+            actualProvider: 'deezer',
+            actualExternalId: '999999',
+            fellBack: false,
+            resolved: {
+              sourceType: 'url',
+              uri: 'https://e-cdns-proxy.dzcdn.net/full_track.mp3',
+              bitrateKbps: 320,
+              durationMs: 200000,
+              isPreviewOnly: false,
+            },
+          }),
+      };
+      const mockCanonicalCatalog: any = {
+        upsertProviderTrackAsset: jest.fn().mockResolvedValue({
+          canonicalTrack: { id: 'ct-tyb-1' },
+          asset: { id: 'ta-dz-1' },
+        }),
+        getAssetsForCanonical: jest.fn().mockResolvedValue([]),
+      };
+      const mockFullTrackResolver: any = {
+        resolveCanonicalTrack: jest.fn().mockResolvedValue({
+          canonicalTrackId: 'ct-tyb-1',
+          status: 'resolved',
+          playable: true,
+          isPreviewOnly: false,
+          preferredTrackId: null,
+          preferredProvider: 'youtube',
+          preferredExternalId: 'yt-treat-you-better',
+          sourceKind: 'youtube',
+          reason: 'Resolved via YouTube fallback',
+          cached: false,
+          providerStatuses: { deezer: 'preview_only', youtube: 'available' },
+        }),
+      };
+
+      const fallbackService = new RoomsPlaybackService(
+        {} as any,
+        {} as any,
+        {
+          findOne: jest.fn().mockResolvedValue(null),
+          create: jest.fn((x) => x),
+          save: jest.fn(async (x) => ({ id: 't-dz-fb', ...x })),
+        } as any,
+        {
+          findOne: jest.fn().mockResolvedValue(null),
+          create: jest.fn((x) => x),
+          save: jest.fn(async (x) => x),
+        } as any,
+        audioService,
+        wsBroadcaster,
+        mockProviderMgr,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        mockHotCache,
+        undefined,
+        undefined,
+        { isVaultOnlyMode: jest.fn().mockResolvedValue(false) } as any,
+        mockSourceCfg,
+        undefined,
+        mockCanonicalCatalog,
+        undefined,
+        mockFullTrackResolver,
+      );
+
+      const fallbackResult = await fallbackService.resolveTrackAudioSource({
+        provider: 'deezer',
+        externalId: '351594981',
+        title: 'Treat You Better',
+        artistName: 'Shawn Mendes',
+      });
+      expect(mockFullTrackResolver.resolveCanonicalTrack).toHaveBeenCalledWith('ct-tyb-1');
+      expect(fallbackResult.source.uri).toBe('https://rr1.googlevideo.com/videoplayback?full=1');
+
+      const validDeezerResult = await fallbackService.resolveTrackAudioSource({
+        provider: 'deezer',
+        externalId: '999999',
+        title: 'Valid Full Track',
+        artistName: 'Artist',
+      });
+      expect(validDeezerResult.source.uri).toBe('https://e-cdns-proxy.dzcdn.net/full_track.mp3');
+    });
   });
 });

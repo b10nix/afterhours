@@ -2871,11 +2871,12 @@ export class RoomsPlaybackService {
     }
 
     // 1. Check exact Hot Cache hit first (Local Disk or Cloudflare R2)
-    if (this.hotCacheService) {
+    // Never treat a Deezer preview-only or <32s entry as a valid full-track Hot Cache hit
+    if (this.hotCacheService && cleanProvider !== 'deezer') {
       const cached = await this.hotCacheService
         .getReadyEntry(cleanProvider, externalId)
         .catch(() => null);
-      if (cached) {
+      if (cached && (!cached.entry.durationMs || cached.entry.durationMs >= 32_000)) {
         return {
           sourceType: cached.readableInput.type === 'path' ? 'file' : 'url',
           uri: cached.readableInput.target,
@@ -2890,33 +2891,32 @@ export class RoomsPlaybackService {
           ...(cached.readableInput.headers ? { headers: cached.readableInput.headers } : {}),
         };
       }
+    }
 
+    if (this.hotCacheService && canonicalTrackId) {
       // 1b. Canonical sibling Hot Cache hit across enabled providers (respects source policy)
-      if (canonicalTrackId) {
-        const eligibleProviders: string[] = [];
-        if (policy.soundcloudEnabled) eligibleProviders.push('soundcloud');
-        if (policy.deezerEnabled) eligibleProviders.push('deezer');
-        if (policy.youtubeMode === 'on') eligibleProviders.push('youtube');
-        const canonicalHit = await this.hotCacheService
-          .findReadyCanonicalEntry(canonicalTrackId, eligibleProviders)
-          .catch(() => null);
-        if (canonicalHit) {
-          return {
-            sourceType: canonicalHit.readableInput.type === 'path' ? 'file' : 'url',
-            uri: canonicalHit.readableInput.target,
-            bitrateKbps: canonicalHit.entry.bitrateKbps || 128,
-            seekPositionMs: seekPositionMs || 0,
-            storageBackend: canonicalHit.entry.storageBackend,
-            storageKey: canonicalHit.entry.storageKey,
-            hotCacheEntryId: canonicalHit.entry.id,
-            ...(canonicalHit.readableInput.expiresAtMs !== undefined
-              ? { expiresAtMs: canonicalHit.readableInput.expiresAtMs }
-              : {}),
-            ...(canonicalHit.readableInput.headers
-              ? { headers: canonicalHit.readableInput.headers }
-              : {}),
-          };
-        }
+      const eligibleProviders: string[] = [];
+      if (policy.soundcloudEnabled) eligibleProviders.push('soundcloud');
+      if (policy.youtubeMode !== 'off') eligibleProviders.push('youtube');
+      const canonicalHit = await this.hotCacheService
+        .findReadyCanonicalEntry(canonicalTrackId, eligibleProviders)
+        .catch(() => null);
+      if (canonicalHit) {
+        return {
+          sourceType: canonicalHit.readableInput.type === 'path' ? 'file' : 'url',
+          uri: canonicalHit.readableInput.target,
+          bitrateKbps: canonicalHit.entry.bitrateKbps || 128,
+          seekPositionMs: seekPositionMs || 0,
+          storageBackend: canonicalHit.entry.storageBackend,
+          storageKey: canonicalHit.entry.storageKey,
+          hotCacheEntryId: canonicalHit.entry.id,
+          ...(canonicalHit.readableInput.expiresAtMs !== undefined
+            ? { expiresAtMs: canonicalHit.readableInput.expiresAtMs }
+            : {}),
+          ...(canonicalHit.readableInput.headers
+            ? { headers: canonicalHit.readableInput.headers }
+            : {}),
+        };
       }
     }
 
@@ -3006,8 +3006,41 @@ export class RoomsPlaybackService {
     }
 
     if (resolved.isPreviewOnly === true) {
+      // M8.2.3: Automatically attempt cross-provider full-track fallback before failing on preview-only
+      if (canonicalTrackId && this.fullTrackResolver) {
+        const fallbackRes = await this.fullTrackResolver
+          .resolveCanonicalTrack(canonicalTrackId)
+          .catch(() => null);
+        if (fallbackRes?.playable) {
+          if (fallbackRes.preferredTrackId) {
+            this.logger.log(
+              `Preview-only ${actualProvider}:${actualExternalId} ("${track.title}") resolved to Vault/local track ${fallbackRes.preferredTrackId}`,
+            );
+            const fallbackResolved = await this.resolveTrackAudioSource({
+              trackId: fallbackRes.preferredTrackId,
+              seekPositionMs,
+            });
+            return fallbackResolved.source;
+          }
+          if (
+            fallbackRes.preferredProvider &&
+            fallbackRes.preferredExternalId &&
+            fallbackRes.preferredProvider !== actualProvider
+          ) {
+            this.logger.log(
+              `Preview-only ${actualProvider}:${actualExternalId} ("${track.title}") resolved to full-track ${fallbackRes.preferredProvider}:${fallbackRes.preferredExternalId}`,
+            );
+            return this.resolveExternalSourceWithHotCache(
+              fallbackRes.preferredProvider,
+              fallbackRes.preferredExternalId,
+              track,
+              seekPositionMs,
+            );
+          }
+        }
+      }
       throw new BadRequestException(
-        `Track "${track.title}" on ${actualProvider} only provides a 30-second preview and cannot be used for full-track playback.`,
+        `Track "${track.title}" on ${actualProvider} only provides a 30-second preview and no full-track alternative was found on enabled providers.`,
       );
     }
 

@@ -128,7 +128,10 @@ export class YouTubeProvider implements IMusicProvider {
         '--skip-download',
       ];
 
-      const stdout = await this.runner.execute(args, { timeoutMs: 45000 });
+      const stdout = await this.runner.execute(args, {
+        timeoutMs: 25000,
+        fallbackTimeoutMs: 20000,
+      });
       if (!stdout || !stdout.trim()) {
         await this.cache.set(cacheKey, [], this.searchCacheTtlSec);
         return [];
@@ -262,7 +265,10 @@ export class YouTubeProvider implements IMusicProvider {
         '--skip-download',
       ];
 
-      const stdout = await this.runner.execute(args, { timeoutMs: 45000 });
+      const stdout = await this.runner.execute(args, {
+        timeoutMs: 25000,
+        fallbackTimeoutMs: 20000,
+      });
       const entry = JSON.parse(stdout) as YtdlpJsonDump;
 
       const durationSec = entry.duration || 0;
@@ -409,7 +415,10 @@ export class YouTubeProvider implements IMusicProvider {
         '--skip-download',
       ];
 
-      const stdout = await this.runner.execute(args, { timeoutMs: 45000 });
+      const stdout = await this.runner.execute(args, {
+        timeoutMs: 25000,
+        fallbackTimeoutMs: 20000,
+      });
       const entry = JSON.parse(stdout) as YtdlpJsonDump;
 
       const rawStreamUrl = entry.url;

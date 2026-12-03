@@ -63,6 +63,7 @@ export const CatalogArtwork: React.FC<CatalogArtworkProps> = ({
           width={width}
           height={height}
           loading="lazy"
+          decoding="async"
           onError={() => setFailedSrc(sanitizedSrc)}
           className={imgClassName}
         />

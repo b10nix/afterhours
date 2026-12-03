@@ -152,7 +152,7 @@ export const SearchPage: FC<SearchPageProps> = ({
     setArtistsPage(1);
     setSearchError(null);
 
-    if (!trimmed) {
+    if (!trimmed || trimmed.length < 2) {
       searchSeqRef.current += 1;
       setResults({
         query: '',
@@ -174,17 +174,19 @@ export const SearchPage: FC<SearchPageProps> = ({
 
     const requestId = ++searchSeqRef.current;
     const categoryParam: SearchCategoryParam = activeTab === 'songs' ? 'songs' : activeTab;
+    const controller = new AbortController();
 
     const timer = setTimeout(() => {
       setIsLoading(true);
       searchApi
-        .search(trimmed, 20, undefined, categoryParam, 1)
+        .search(trimmed, 20, undefined, categoryParam, 1, controller.signal)
         .then((res) => {
           if (requestId === searchSeqRef.current) {
             setResults(res);
           }
         })
         .catch((err: unknown) => {
+          if (err instanceof DOMException && err.name === 'AbortError') return;
           if (requestId === searchSeqRef.current) {
             const msg = err instanceof Error ? err.message : 'Search request failed.';
             setSearchError(msg);
@@ -195,9 +197,12 @@ export const SearchPage: FC<SearchPageProps> = ({
             setIsLoading(false);
           }
         });
-    }, 280);
+    }, 450);
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [query, activeTab, retryCounter]);
 
   const handleSelectTab = (tab: SearchTab) => {
@@ -338,7 +343,7 @@ export const SearchPage: FC<SearchPageProps> = ({
   const handlePlayTrack = async (track: TrackDto) => {
     const isCurrent =
       activeTrack && (activeTrack.id === track.id || activeTrack.trackId === track.id);
-    if (isCurrent) {
+    if (isCurrent && playbackState !== 'error' && playbackState !== 'idle') {
       playbackService.togglePlayPause();
       return;
     }
@@ -359,13 +364,14 @@ export const SearchPage: FC<SearchPageProps> = ({
       (activeTrack.id === ext.id ||
         activeTrack.trackId === ext.id ||
         (activeTrack.provider === ext.provider && activeTrack.externalId === ext.externalId));
-    if (isCurrent) {
+    if (isCurrent && playbackState !== 'error' && playbackState !== 'idle') {
       playbackService.togglePlayPause();
       return;
     }
 
     const singleTrack: PlayableTrack = {
       id: ext.id,
+      canonicalTrackId: (ext as ExternalTrackDto & { canonicalTrackId?: string }).canonicalTrackId,
       title: ext.title,
       artistName: ext.artistName,
       albumTitle: ext.albumTitle,
