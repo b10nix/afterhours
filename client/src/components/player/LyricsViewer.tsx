@@ -44,6 +44,7 @@ export interface LyricsViewerProps {
   disableSeek?: boolean;
   onLineSelect?: (timeSec: number) => void;
   heightClassName?: string;
+  collapsed?: boolean;
 }
 
 export const LyricsViewer: React.FC<LyricsViewerProps> = ({
@@ -61,13 +62,16 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
   disableSeek = false,
   onLineSelect,
   heightClassName = 'h-64 sm:h-72',
+  collapsed = false,
 }) => {
   const storePlaybackState = usePlayerStore((s) => s.playbackState);
   const isPreviewMode = previewDto !== undefined;
   const effectiveIsPlaying = isPreviewMode
     ? Boolean(previewPlaying)
     : storePlaybackState === 'playing';
-  const [resolved, setResolved] = useState<ResolvedLyrics | null>(null);
+  const [resolved, setResolved] = useState<ResolvedLyrics | null>(() =>
+    previewDto ? resolveNormalizedLyrics(previewDto) : null,
+  );
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isUserScrolled, setIsUserScrolled] = useState(false);
@@ -223,9 +227,9 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
     return findActiveLineIndex(resolved.segments, effectivePlayheadSec);
   }, [resolved, isSynced, effectivePlayheadSec]);
 
-  // Auto-scroll active line cleanly inside scroll container unless user manually scrolled
+  // Auto-scroll active line cleanly inside scroll container unless user manually scrolled (disabled in collapsed mode)
   useEffect(() => {
-    if (!isSynced || isUserScrolled || activeLineIdx < 0) return;
+    if (collapsed || !isSynced || isUserScrolled || activeLineIdx < 0) return;
     const container = containerRef.current;
     const lineEl = activeLineRef.current;
     if (!container || !lineEl) return;
@@ -369,11 +373,27 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
     );
   }
 
+  const visibleSyncedEntries = useMemo(() => {
+    if (!resolved || !isSynced) return [];
+    const entries = resolved.segments.map((segment, lineIndex) => ({ segment, lineIndex }));
+    if (!collapsed) return entries;
+    const center = activeLineIdx >= 0 ? activeLineIdx : 0;
+    const start = Math.max(0, center - 2);
+    const end = Math.min(entries.length, start + 5);
+    return entries.slice(start, end);
+  }, [resolved, isSynced, collapsed, activeLineIdx]);
+
+  const visiblePlainLines = useMemo(() => {
+    if (!resolved) return [];
+    return collapsed ? resolved.plainLines.slice(0, 5) : resolved.plainLines;
+  }, [resolved, collapsed]);
+
   return (
     <div
       data-testid="lyrics-viewer"
       data-lyrics-format={resolved.format}
-      className={`relative w-full ${heightClassName} rounded-2xl border flex flex-col overflow-hidden`}
+      data-lyrics-collapsed={collapsed ? 'true' : 'false'}
+      className={`relative w-full ${collapsed ? 'h-auto' : heightClassName} rounded-2xl border flex flex-col overflow-hidden`}
       style={{
         backgroundColor: 'var(--bg-surface)',
         borderColor: 'var(--border-default)',
@@ -410,19 +430,22 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
         </span>
       </div>
 
-      {/* Scrollable Lyrics Canvas */}
+      {/* Lyrics Canvas: non-scrollable overflow-hidden in collapsed mode, vertically scrollable in maximized mode */}
       <div
         ref={containerRef}
+        data-testid="lyrics-scroll-container"
         onWheel={() => {
-          if (isSynced) setIsUserScrolled(true);
+          if (!collapsed && isSynced) setIsUserScrolled(true);
         }}
         onTouchMove={() => {
-          if (isSynced) setIsUserScrolled(true);
+          if (!collapsed && isSynced) setIsUserScrolled(true);
         }}
-        className="relative flex-1 overflow-y-auto px-4 sm:px-5 py-6 space-y-2.5 text-center"
+        className={`relative flex-1 ${
+          collapsed ? 'overflow-hidden py-4 space-y-2' : 'overflow-y-auto py-6 space-y-2.5'
+        } px-4 sm:px-5 text-center`}
       >
         {isSynced ? (
-          resolved.segments.map((segment, lineIndex) => {
+          visibleSyncedEntries.map(({ segment, lineIndex }) => {
             const isActiveLine = lineIndex === activeLineIdx;
             const isPastLine = activeLineIdx >= 0 && lineIndex < activeLineIdx;
             const hasWords =
@@ -505,7 +528,7 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
           })
         ) : (
           <div className="space-y-3 py-1">
-            {resolved.plainLines.map((line, index) => (
+            {visiblePlainLines.map((line, index) => (
               <p
                 key={`plain-${index}`}
                 data-testid={`lyrics-plain-line-${index}`}
@@ -519,8 +542,8 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
         )}
       </div>
 
-      {/* Manual Scroll Resume Button */}
-      {isSynced && isUserScrolled && activeLineIdx >= 0 && (
+      {/* Manual Scroll Resume Button (maximized mode only) */}
+      {!collapsed && isSynced && isUserScrolled && activeLineIdx >= 0 && (
         <button
           type="button"
           data-testid="lyrics-follow-btn"

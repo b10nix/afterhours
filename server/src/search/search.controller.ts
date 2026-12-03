@@ -26,6 +26,7 @@ export class SearchController {
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiQuery({ name: 'page', required: false, type: Number })
   @ApiQuery({ name: 'continuation', required: false, type: String })
+  @ApiQuery({ name: 'mode', required: false, enum: ['fast', 'full'] })
   @ApiResponse({ status: 200, description: 'Search results' })
   public async search(
     @Query('q') query?: string,
@@ -33,13 +34,16 @@ export class SearchController {
     @Query('limit') limit?: number,
     @Query('page') page?: number,
     @Query('continuation') continuation?: string,
+    @Query('mode') mode?: string,
   ): Promise<SearchResults> {
+    const searchMode = mode === 'fast' ? 'fast' : 'full';
     return this.searchService.search(
       query || '',
       category || 'all',
       limit ? Number(limit) : 20,
       continuation,
       page ? Number(page) : 1,
+      searchMode,
     );
   }
 

@@ -225,6 +225,7 @@ export class ProviderManagerService {
     query: string,
     limit = 20,
     continuation?: string,
+    options?: { mode?: 'fast' | 'full' },
   ): Promise<ExternalDiscoveryResponse> {
     const q = (query || '').trim();
     if (!q && !continuation) {
@@ -259,7 +260,10 @@ export class ProviderManagerService {
           });
       });
 
+    const isFastMode = options?.mode === 'fast';
+
     const scPromise =
+      !isFastMode &&
       policy.soundcloudEnabled &&
       this.soundcloudProvider &&
       this.soundcloudProvider.isEnabled()
@@ -276,12 +280,13 @@ export class ProviderManagerService {
       this.deezerProvider.isEnabled()
         ? withTimeout(
             this.deezerProvider.searchTracks(q, Math.min(limit, 6)),
-            3500,
+            isFastMode ? 2500 : 3500,
             [],
           )
         : Promise.resolve<NormalizedTrack[]>([]);
 
     const ytPromise =
+      !isFastMode &&
       policy.youtubeMode === 'on' &&
       this.youtubeProvider &&
       this.youtubeProvider.isEnabled()

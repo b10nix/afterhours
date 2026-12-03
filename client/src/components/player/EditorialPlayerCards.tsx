@@ -182,7 +182,7 @@ export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
           </div>
         </div>
 
-        <div className="relative py-2 max-h-72 overflow-y-auto font-editorial-serif">
+        <div className="relative py-2 overflow-hidden font-editorial-serif">
           <LyricsViewer
             trackId={trackId}
             trackTitle={currentTrack?.title}
@@ -193,6 +193,8 @@ export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
             externalId={currentTrack?.externalId}
             currentPlayheadSec={currentPlayheadSec}
             onLyricsFormatDetected={onLyricsFormatDetected}
+            collapsed
+            heightClassName="h-auto"
           />
         </div>
 

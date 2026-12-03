@@ -89,6 +89,9 @@ export class MsePlayer implements IAudioFrameConsumer {
 
     this.bufferManager = new BufferManager({
       onDriftUpdate: (driftSec, bufferedEnd, currentTime) => {
+        if (!this.hasInitSegment || !this.hasAppendedMedia || this.bufferManager.isResetting()) {
+          return;
+        }
         this.callbacks.onDriftUpdate?.(driftSec, bufferedEnd, currentTime);
         this.checkPlaybackDrift(driftSec, bufferedEnd, currentTime);
       },
@@ -401,8 +404,15 @@ export class MsePlayer implements IAudioFrameConsumer {
     if (this.activeGeneration > 0) {
       this.minAcceptedGeneration = this.activeGeneration + 1;
     }
-    if (this.audio && !this.audio.paused) {
-      this.audio.pause();
+    if (this.audio) {
+      if (!this.audio.paused) {
+        this.audio.pause();
+      }
+      try {
+        this.audio.currentTime = safePos;
+      } catch {
+        // Ignored when MediaSource has not opened or element is resetting
+      }
     }
     if (shouldPlay) {
       this.startStartupWatchdog();
@@ -451,8 +461,15 @@ export class MsePlayer implements IAudioFrameConsumer {
     this.hasInitSegment = false;
     this.hasAppendedMedia = false;
 
-    if (this.audio && !this.audio.paused) {
-      this.audio.pause();
+    if (this.audio) {
+      if (!this.audio.paused) {
+        this.audio.pause();
+      }
+      try {
+        this.audio.currentTime = safePos;
+      } catch {
+        // Ignored when MediaSource has not opened or element is resetting
+      }
     }
     this.callbacks.onPlaybackStateChange?.('buffering');
 

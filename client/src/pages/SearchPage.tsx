@@ -178,14 +178,32 @@ export const SearchPage: FC<SearchPageProps> = ({
 
     const timer = setTimeout(() => {
       setIsLoading(true);
+      let fullSettled = false;
+
+      if (categoryParam === 'all' || categoryParam === 'songs') {
+        searchApi
+          .search(trimmed, 20, undefined, categoryParam, 1, controller.signal, 'fast')
+          .then((fastRes) => {
+            if (requestId === searchSeqRef.current && !fullSettled) {
+              setResults(fastRes);
+              setIsLoading(false);
+            }
+          })
+          .catch(() => {
+            // Fast preview failure is non-fatal; full search handles final state/error
+          });
+      }
+
       searchApi
         .search(trimmed, 20, undefined, categoryParam, 1, controller.signal)
         .then((res) => {
+          fullSettled = true;
           if (requestId === searchSeqRef.current) {
             setResults(res);
           }
         })
         .catch((err: unknown) => {
+          fullSettled = true;
           if (err instanceof DOMException && err.name === 'AbortError') return;
           if (requestId === searchSeqRef.current) {
             const msg = err instanceof Error ? err.message : 'Search request failed.';

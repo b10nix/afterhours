@@ -11,6 +11,7 @@ export const searchApi = {
     category: SearchCategoryParam = 'all',
     page = 1,
     signal?: AbortSignal,
+    mode?: 'fast' | 'full',
   ): Promise<CatalogSearchResultDto> {
     const encoded = encodeURIComponent(query.trim());
     const contParam = continuation
@@ -18,7 +19,8 @@ export const searchApi = {
       : '';
     const catParam = category && category !== 'all' ? `&category=${encodeURIComponent(category)}` : '';
     const pageParam = page > 1 ? `&page=${page}` : '';
-    const url = `/search?q=${encoded}&limit=${limit}${catParam}${pageParam}${contParam}`;
+    const modeParam = mode === 'fast' ? '&mode=fast' : '';
+    const url = `/search?q=${encoded}&limit=${limit}${catParam}${pageParam}${contParam}${modeParam}`;
     return signal ? apiClient.get(url, { signal }) : apiClient.get(url);
   },
 

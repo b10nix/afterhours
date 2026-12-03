@@ -22,6 +22,7 @@ import {
   NormalizedTrack,
 } from '../providers/interfaces/music-provider.interface';
 import { ProviderManagerService } from '../providers/provider-manager.service';
+import { RedisCacheService } from '../providers/cache/redis-cache.service';
 
 export interface CatalogSearchSectionMeta {
   total: number;
@@ -50,6 +51,7 @@ export interface SearchResults {
 @Injectable()
 export class SearchService {
   private readonly logger = new Logger(SearchService.name);
+  private readonly inFlightSearches = new Map<string, Promise<SearchResults>>();
 
   constructor(
     @InjectRepository(Track)
@@ -67,6 +69,7 @@ export class SearchService {
     private readonly providerManager: ProviderManagerService,
     @Optional() private readonly canonicalCatalog?: CanonicalCatalogService,
     @Optional() private readonly catalogDiscovery?: CatalogDiscoveryService,
+    @Optional() private readonly cache?: RedisCacheService,
   ) {}
 
   public async search(
@@ -75,6 +78,7 @@ export class SearchService {
     limit: number = 20,
     continuation?: string,
     page: number = 1,
+    mode: 'fast' | 'full' = 'full',
   ): Promise<SearchResults> {
     const q = (rawQuery || '').trim();
     const cleanCont = (continuation || '').trim() || undefined;
@@ -111,8 +115,23 @@ export class SearchService {
     const likePattern = `%${q}%`;
     const normalized = q.toLowerCase().replace(/\s+/g, ' ');
     const normPattern = `%${normalized}%`;
+    const searchMode: 'fast' | 'full' = mode === 'fast' ? 'fast' : 'full';
+    const cacheKey = `search:v1:${normalized}:${category}:${safePage}:${take}:${cleanCont || ''}:${searchMode}`;
 
-    const results: SearchResults = {
+    if (this.cache) {
+      const cached = await this.cache.get<SearchResults>(cacheKey).catch(() => null);
+      if (cached) {
+        return cached;
+      }
+    }
+
+    const existingFlight = this.inFlightSearches.get(cacheKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+
+    const executeSearch = async (): Promise<SearchResults> => {
+      const results: SearchResults = {
       tracks: [],
       externalTracks: [],
       externalPlaylists: [],
@@ -175,7 +194,12 @@ export class SearchService {
           try {
             let externalResults: NormalizedTrack[] = [];
             if (typeof this.providerManager.searchDiscovery === 'function') {
-              const discovery = await this.providerManager.searchDiscovery(q, take, cleanCont);
+              const discovery =
+                searchMode === 'fast'
+                  ? await this.providerManager.searchDiscovery(q, take, cleanCont, {
+                      mode: 'fast',
+                    })
+                  : await this.providerManager.searchDiscovery(q, take, cleanCont);
               externalResults = discovery.tracks;
               results.externalPlaylists = discovery.playlists;
               results.continuation = discovery.continuation;
@@ -314,17 +338,29 @@ export class SearchService {
 
     await Promise.all(tasks);
 
-    results.total =
-      results.tracks.length +
-      results.externalTracks.length +
-      (results.externalPlaylists?.length ?? 0) +
-      results.artists.length +
-      results.albums.length +
-      results.rooms.length +
-      results.playlists.length +
-      results.people.length;
+      results.total =
+        results.tracks.length +
+        results.externalTracks.length +
+        (results.externalPlaylists?.length ?? 0) +
+        results.artists.length +
+        results.albums.length +
+        results.rooms.length +
+        results.playlists.length +
+        results.people.length;
 
-    return results;
+      if (this.cache && results.total > 0) {
+        const ttlSec = searchMode === 'fast' ? 30 : 60;
+        await this.cache.set(cacheKey, results, ttlSec).catch(() => {});
+      }
+
+      return results;
+    };
+
+    const flightPromise = executeSearch().finally(() => {
+      this.inFlightSearches.delete(cacheKey);
+    });
+    this.inFlightSearches.set(cacheKey, flightPromise);
+    return flightPromise;
   }
 
   /**

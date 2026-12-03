@@ -235,7 +235,11 @@ export class SoundCloudProvider implements IMusicProvider {
 
   public async searchTracks(query: string, limit = 10): Promise<NormalizedTrack[]> {
     if (!this.isEnabled()) return [];
-    const q = (query || '').trim();
+    const q = (query || '')
+      .replace(/[\u2018\u2019\u201C\u201D]/g, "'")
+      .replace(/[^\p{L}\p{N}\s'&-]/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
     if (!q) return [];
 
     const clampedLimit = Math.min(Math.max(limit, 1), 15);
@@ -253,18 +257,19 @@ export class SoundCloudProvider implements IMusicProvider {
 
     const searchPromise = (async () => {
       try {
-        // Fetch slightly more than clampedLimit so preview filtering doesn't starve results
-        const fetchCount = Math.min(clampedLimit + 3, 15);
+        // Fetch extra candidates so preview filtering & relevance ranking don't starve results
+        const fetchCount = Math.min(Math.max(clampedLimit + 5, 12), 15);
         const stdout = await this.runYtdlp(
           ['--dump-json', '--flat-playlist', '--ignore-errors', `scsearch${fetchCount}:${q}`],
           this.searchTimeoutMs,
         );
         const rawItems = parseSoundCloudJsonLines(stdout);
-        const normalized = rawItems
+        const candidates = rawItems
           .filter((item) => !isSoundCloudPreview(item))
           .map((item) => this.normalizeTrack(item))
-          .filter((t): t is NormalizedTrack => t !== null)
-          .slice(0, clampedLimit);
+          .filter((t): t is NormalizedTrack => t !== null);
+
+        const normalized = this.rankSearchResults(candidates, q).slice(0, clampedLimit);
 
         if (this.cache) {
           await this.cache.set(cacheKey, normalized, this.searchCacheTtlSec).catch(() => {});
@@ -280,6 +285,50 @@ export class SoundCloudProvider implements IMusicProvider {
 
     this.inFlightSearches.set(cacheKey, searchPromise);
     return searchPromise;
+  }
+
+  private rankSearchResults(tracks: NormalizedTrack[], query: string): NormalizedTrack[] {
+    const cleanQuery = query.toLowerCase().trim();
+    const queryTokens = cleanQuery.split(/\s+/).filter((t) => t.length > 1);
+    const queryWantsAlt = /\b(remix|cover|live|acoustic|slowed|reverb|nightcore|sped up|mashup|karaoke|instrumental)\b/i.test(
+      cleanQuery,
+    );
+
+    return [...tracks].sort((a, b) => {
+      const scoreA = this.scoreSearchCandidate(a, cleanQuery, queryTokens, queryWantsAlt);
+      const scoreB = this.scoreSearchCandidate(b, cleanQuery, queryTokens, queryWantsAlt);
+      return scoreB - scoreA;
+    });
+  }
+
+  private scoreSearchCandidate(
+    track: NormalizedTrack,
+    cleanQuery: string,
+    queryTokens: string[],
+    queryWantsAlt: boolean,
+  ): number {
+    const title = (track.title || '').toLowerCase();
+    const artist = (track.artistName || '').toLowerCase();
+    const combined = `${artist} ${title}`.trim();
+
+    let score = 0;
+    if (title === cleanQuery) score += 50;
+    else if (title.includes(cleanQuery)) score += 30;
+    else if (combined.includes(cleanQuery)) score += 25;
+
+    for (const token of queryTokens) {
+      if (title.includes(token)) score += 8;
+      else if (artist.includes(token)) score += 6;
+    }
+
+    if (
+      !queryWantsAlt &&
+      /\b(remix|cover|slowed|reverb|nightcore|sped up|mashup|karaoke)\b/i.test(title)
+    ) {
+      score -= 10;
+    }
+
+    return score;
   }
 
   public async getTrackDetails(externalId: string): Promise<NormalizedTrack | null> {

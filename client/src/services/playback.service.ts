@@ -1182,6 +1182,12 @@ export const playbackService = {
     // 4. OPTIMISTIC IMMEDIATE UI ACKNOWLEDGMENT [T1]
     // Acknowledge the track immediately in MiniPlayer, FullPlayer, and store without waiting for network
     usePlayerStore.getState().setPlaybackError(null);
+    usePlayerStore.getState().updateTelemetry({
+      currentPlayheadSec: 0,
+      bufferedEndSec: 0,
+      driftSec: 0,
+      bufferHealthRatio: 0,
+    });
     audioEngine.setIsDevStream(false);
     audioEngine.setTrackMetadata({
       id: track.id,
