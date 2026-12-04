@@ -11,6 +11,7 @@ import {
   IMusicProvider,
   NormalizedTrack,
   ProviderCapabilities,
+  ProviderSearchStatus,
   ResolvedPlaybackSource,
 } from '../interfaces/music-provider.interface';
 import {
@@ -63,7 +64,11 @@ export class SoundCloudProvider implements IMusicProvider {
     @Optional() private readonly cache?: RedisCacheService,
   ) {
     this.enabled = this.configService?.get<boolean>('soundcloud.enabled', true) ?? true;
-    this.ytdlpPath = this.configService?.get<string>('youtube.ytdlpPath', 'yt-dlp') || 'yt-dlp';
+    this.ytdlpPath =
+      this.configService?.get<string>('soundcloud.ytdlpPath') ||
+      this.configService?.get<string>('ytdlp.path') ||
+      this.configService?.get<string>('youtube.ytdlpPath') ||
+      'yt-dlp';
     const dataDir = this.configService?.get<string>('storage.dataDir', '/app/data') || '/app/data';
     const managedCookiePath = path.join(dataDir, 'secrets', 'sc_cookies.txt');
     const configuredCookiePath =
@@ -86,6 +91,10 @@ export class SoundCloudProvider implements IMusicProvider {
 
   public isEnabled(): boolean {
     return this.enabled;
+  }
+
+  public getSearchTimeoutMs(): number {
+    return this.searchTimeoutMs;
   }
 
   public getCapabilities(): ProviderCapabilities {
@@ -233,6 +242,88 @@ export class SoundCloudProvider implements IMusicProvider {
     }
   }
 
+  public async searchTracksWithTelemetry(
+    query: string,
+    limit = 10,
+  ): Promise<{
+    tracks: NormalizedTrack[];
+    rawCount: number;
+    normalizedCount: number;
+    status: ProviderSearchStatus;
+    errorReason?: string;
+  }> {
+    if (!this.isEnabled()) {
+      return { tracks: [], rawCount: 0, normalizedCount: 0, status: 'disabled' };
+    }
+    const q = (query || '')
+      .replace(/[\u2018\u2019\u201C\u201D]/g, "'")
+      .replace(/[^\p{L}\p{N}\s'&-]/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!q) {
+      return { tracks: [], rawCount: 0, normalizedCount: 0, status: 'zero_results' };
+    }
+
+    const clampedLimit = Math.min(Math.max(limit, 1), 15);
+    const cacheKey = `sc:search:${q.toLowerCase()}:${clampedLimit}`;
+
+    if (this.cache) {
+      try {
+        const cached = await this.cache.get<NormalizedTrack[]>(cacheKey);
+        if (Array.isArray(cached)) {
+          return {
+            tracks: cached,
+            rawCount: cached.length,
+            normalizedCount: cached.length,
+            status: cached.length > 0 ? 'ok' : 'zero_results',
+          };
+        }
+      } catch {}
+    }
+
+    try {
+      const fetchCount = Math.min(Math.max(clampedLimit + 5, 12), 15);
+      const stdout = await this.runYtdlp(
+        ['--dump-json', '--flat-playlist', '--ignore-errors', `scsearch${fetchCount}:${q}`],
+        this.searchTimeoutMs,
+      );
+      const rawItems = parseSoundCloudJsonLines(stdout);
+      const candidates = rawItems
+        .filter((item) => !isSoundCloudPreview(item))
+        .map((item) => this.normalizeTrack(item))
+        .filter((t): t is NormalizedTrack => t !== null);
+
+      const normalized = this.rankSearchResults(candidates, q).slice(0, clampedLimit);
+      if (this.cache && normalized.length > 0) {
+        await this.cache.set(cacheKey, normalized, this.searchCacheTtlSec).catch(() => {});
+      }
+      return {
+        tracks: normalized,
+        rawCount: rawItems.length,
+        normalizedCount: candidates.length,
+        status: normalized.length > 0 ? 'ok' : 'zero_results',
+      };
+    } catch (err: any) {
+      const sanitized = this.sanitizeOutput(err?.message || 'SoundCloud search failed');
+      const status: ProviderSearchStatus =
+        err instanceof SoundCloudRateLimitError || /429|rate.?limit/i.test(sanitized)
+          ? 'rate_limited'
+          : /cookie|401|403|auth|sign in|login/i.test(sanitized)
+            ? 'auth_error'
+            : /timed out|timeout|etimedout/i.test(sanitized)
+              ? 'timeout'
+              : 'error';
+      this.logger.warn(`SoundCloud search failed (${status}): ${sanitized}`);
+      return {
+        tracks: [],
+        rawCount: 0,
+        normalizedCount: 0,
+        status,
+        errorReason: sanitized.slice(0, 160),
+      };
+    }
+  }
+
   public async searchTracks(query: string, limit = 10): Promise<NormalizedTrack[]> {
     if (!this.isEnabled()) return [];
     const q = (query || '')
@@ -244,44 +335,14 @@ export class SoundCloudProvider implements IMusicProvider {
 
     const clampedLimit = Math.min(Math.max(limit, 1), 15);
     const cacheKey = `sc:search:${q.toLowerCase()}:${clampedLimit}`;
-
-    if (this.cache) {
-      try {
-        const cached = await this.cache.get<NormalizedTrack[]>(cacheKey);
-        if (Array.isArray(cached)) return cached;
-      } catch {}
-    }
-
     const existingFlight = this.inFlightSearches.get(cacheKey);
     if (existingFlight) return existingFlight;
 
-    const searchPromise = (async () => {
-      try {
-        // Fetch extra candidates so preview filtering & relevance ranking don't starve results
-        const fetchCount = Math.min(Math.max(clampedLimit + 5, 12), 15);
-        const stdout = await this.runYtdlp(
-          ['--dump-json', '--flat-playlist', '--ignore-errors', `scsearch${fetchCount}:${q}`],
-          this.searchTimeoutMs,
-        );
-        const rawItems = parseSoundCloudJsonLines(stdout);
-        const candidates = rawItems
-          .filter((item) => !isSoundCloudPreview(item))
-          .map((item) => this.normalizeTrack(item))
-          .filter((t): t is NormalizedTrack => t !== null);
-
-        const normalized = this.rankSearchResults(candidates, q).slice(0, clampedLimit);
-
-        if (this.cache) {
-          await this.cache.set(cacheKey, normalized, this.searchCacheTtlSec).catch(() => {});
-        }
-        return normalized;
-      } catch (err: any) {
-        this.logger.warn(`SoundCloud search failed: ${this.sanitizeOutput(err?.message)}`);
-        return [];
-      } finally {
+    const searchPromise = this.searchTracksWithTelemetry(q, clampedLimit)
+      .then((res) => res.tracks)
+      .finally(() => {
         this.inFlightSearches.delete(cacheKey);
-      }
-    })();
+      });
 
     this.inFlightSearches.set(cacheKey, searchPromise);
     return searchPromise;

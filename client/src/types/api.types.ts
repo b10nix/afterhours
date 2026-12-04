@@ -332,6 +332,7 @@ export interface ExternalTrackDto {
   artworkUrl?: string | null;
   releaseDate?: string;
   sourceAttribution: string; // e.g. "YouTube"
+  sourceProviders?: string[];
   isOfficialArtist?: boolean;
   isVerified?: boolean;
   views?: number;
@@ -366,6 +367,17 @@ export interface CatalogSearchResultDto {
   albumsMeta?: CatalogSearchMetaDto;
   rooms: RoomDto[];
   playlists: PlaylistDto[];
+  providerTelemetry?: Array<{
+    provider: string;
+    enabled: boolean;
+    status: string;
+    durationMs: number;
+    rawCount: number;
+    normalizedCount: number;
+    deduplicatedCount: number;
+    finalCount: number;
+    omittedReason?: string;
+  }>;
 }
 
 export interface RoomPlaybackDto {

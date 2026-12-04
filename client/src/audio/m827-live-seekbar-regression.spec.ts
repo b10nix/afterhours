@@ -230,6 +230,7 @@ describe('M8.2.7 Critical Live Seekbar Regression (MSE + Track Switch)', () => {
     useRoomStore.getState().reset();
     useQueueStore.getState().clearQueue();
     playbackService.resetPersonalServerGeneration();
+    audioEngine.getMsePlayer().clearGenerationGate();
     useAuthStore.setState({
       isAuthenticated: true,
       user: { id: 'user-1', username: 'listener', displayName: 'Listener' } as any,
@@ -742,5 +743,116 @@ describe('M8.2.7 Critical Live Seekbar Regression (MSE + Track Switch)', () => {
 
     expect(setBaseSpy).not.toHaveBeenCalledWith(10);
     expect(usePlayerStore.getState().playbackState).not.toBe('paused');
+  });
+
+  it('handles sequential backward/forward seeks (120s -> 40s -> 100s), seek->pause/resume, and seek<->track-switch with immediate ProgressBar sync', async () => {
+    vi.spyOn(useAuthStore.getState(), 'initializeAuth').mockResolvedValue(undefined);
+    const { audio, sb, emitSbUpdateEnd, setEvictedTrackARanges } = createChromiumMseHarnesses(2.0);
+    const mse = audioEngine.getMsePlayer();
+    (mse as any).audio = audio;
+    (mse as any).sb = sb;
+    (mse as any).ms = { readyState: 'open' };
+    (mse as any).initPromise = null;
+    (mse as any).bindAudioEvents(audio);
+    (audioEngine as any).isInitialized = true;
+
+    const bm = (mse as any).bufferManager as BufferManager;
+    bm.setAudioElement(audio);
+    bm.setSourceBuffer(sb);
+
+    vi.spyOn(personalPlaybackApi, 'startPlayback').mockResolvedValue({
+      trackId: 'track-a',
+      streamGeneration: 2,
+      isPlaying: true,
+    } as any);
+    vi.spyOn(personalPlaybackApi, 'seekPlayback')
+      .mockResolvedValueOnce({ trackId: 'track-a', streamGeneration: 3, basePositionMs: 40_000, isPlaying: true } as any)
+      .mockResolvedValueOnce({ trackId: 'track-a', streamGeneration: 4, basePositionMs: 100_000, isPlaying: true } as any);
+    vi.spyOn(personalPlaybackApi, 'pausePlayback').mockResolvedValue({ trackId: 'track-a', streamGeneration: 4, isPlaying: false } as any);
+    vi.spyOn(personalPlaybackApi, 'resumePlayback').mockResolvedValue({ trackId: 'track-a', streamGeneration: 5, basePositionMs: 100_000, isPlaying: true } as any);
+    vi.spyOn(roomSocket, 'joinPersonalSession').mockResolvedValue(undefined);
+
+    await act(async () => {
+      await playbackService.playTrack({ id: 'track-a', title: 'Track A', artistName: 'Art A', durationSec: 220 });
+    });
+
+    // Simulate playing at 120s with evicted buffer [110, 135]
+    act(() => {
+      mse.pushAudioFrame(makeInitFrame(2, 0));
+      emitSbUpdateEnd(true);
+      mse.pushAudioFrame(makeMediaFrame(2, 1));
+      emitSbUpdateEnd(false);
+      setEvictedTrackARanges(110, 135, 120);
+      audio.dispatch('timeupdate');
+      root.render(React.createElement(ProgressBar));
+    });
+    expect(container.textContent).toContain('02:00');
+
+    // 1. Seek backward 120s -> 40s: UI updates immediately to 00:40 before audio finishes clearing
+    await act(async () => {
+      await playbackService.seekTo(40);
+      root.render(React.createElement(ProgressBar));
+    });
+    expect(usePlayerStore.getState().telemetry.currentPlayheadSec).toBe(40);
+    expect(container.textContent).toContain('00:40');
+
+    // Deliver seeked stream gen=4 at 40s after remove(110,135) completes
+    await act(async () => {
+      mse.pushAudioFrame(makeInitFrame(4, 0));
+      mse.pushAudioFrame(makeMediaFrame(4, 1));
+      emitSbUpdateEnd(false);
+      await Promise.resolve();
+      emitSbUpdateEnd(true);
+      emitSbUpdateEnd(false);
+      audio.dispatch('playing');
+      audio.dispatch('timeupdate');
+      root.render(React.createElement(ProgressBar));
+    });
+    expect(mse.getBasePosition()).toBe(40);
+    expect(sb.timestampOffset).toBe(40);
+    expect(usePlayerStore.getState().telemetry.currentPlayheadSec).toBe(40);
+
+    // 2. Seek forward 40s -> 100s
+    await act(async () => {
+      await playbackService.seekTo(100);
+      mse.pushAudioFrame(makeInitFrame(6, 0));
+      mse.pushAudioFrame(makeMediaFrame(6, 1));
+      emitSbUpdateEnd(false);
+      await Promise.resolve();
+      emitSbUpdateEnd(true);
+      emitSbUpdateEnd(false);
+      audio.dispatch('playing');
+      audio.dispatch('timeupdate');
+      root.render(React.createElement(ProgressBar));
+    });
+    expect(mse.getBasePosition()).toBe(100);
+    expect(sb.timestampOffset).toBe(100);
+    expect(container.textContent).toContain('01:40');
+
+    // 3. Seek -> Pause -> Resume keeps 100s timeline
+    await act(async () => {
+      await playbackService.togglePlayPause();
+    });
+    expect(usePlayerStore.getState().playbackState).toBe('paused');
+    await act(async () => {
+      await playbackService.togglePlayPause();
+      mse.pushAudioFrame(makeInitFrame(8, 0));
+      mse.pushAudioFrame(makeMediaFrame(8, 1));
+      emitSbUpdateEnd(false);
+      await Promise.resolve();
+      emitSbUpdateEnd(true);
+      emitSbUpdateEnd(false);
+      audio.dispatch('playing');
+      audio.dispatch('timeupdate');
+    });
+    expect(mse.getBasePosition()).toBe(100);
+
+    // 4. Seek -> Track Switch resets cleanly to 00:00
+    await act(async () => {
+      await playbackService.playTrack({ id: 'track-b', title: 'Track B', artistName: 'Art B', durationSec: 180 });
+      root.render(React.createElement(ProgressBar));
+    });
+    expect(usePlayerStore.getState().telemetry.currentPlayheadSec).toBe(0);
+    expect(container.textContent).toContain('00:00');
   });
 });

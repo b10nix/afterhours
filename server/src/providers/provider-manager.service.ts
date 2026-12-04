@@ -27,7 +27,7 @@ import { AudiusProvider } from './adapters/audius.provider';
 import { DeezerProvider } from './adapters/deezer.provider';
 import { JamendoProvider } from './adapters/jamendo.provider';
 import { MusicBrainzProvider } from './adapters/musicbrainz.provider';
-import { SoundCloudProvider } from './adapters/soundcloud.provider';
+import { SoundCloudProvider, SoundCloudRateLimitError } from './adapters/soundcloud.provider';
 import { YouTubeProvider } from './adapters/youtube.provider';
 import { RedisCacheService } from './cache/redis-cache.service';
 import {
@@ -38,9 +38,12 @@ import {
 import { YtdlpClassifiedError, YtdlpErrorCategory } from './youtube/ytdlp-error.types';
 import {
   ExternalDiscoveryResponse,
+  ExternalSearchProviderFilter,
   IMusicProvider,
   NormalizedArtist,
   NormalizedTrack,
+  ProviderSearchStatus,
+  ProviderSearchTelemetry,
   ResolvedPlaybackSource,
 } from './interfaces/music-provider.interface';
 
@@ -225,11 +228,16 @@ export class ProviderManagerService {
     query: string,
     limit = 20,
     continuation?: string,
-    options?: { mode?: 'fast' | 'full' },
+    options?: { mode?: 'fast' | 'full'; provider?: ExternalSearchProviderFilter },
   ): Promise<ExternalDiscoveryResponse> {
     const q = (query || '').trim();
     if (!q && !continuation) {
-      return { tracks: [], playlists: [] };
+      return { tracks: [], playlists: [], providerTelemetry: [] };
+    }
+
+    const providerFilter: ExternalSearchProviderFilter = options?.provider || 'all';
+    if (providerFilter === 'local') {
+      return { tracks: [], playlists: [], providerTelemetry: [] };
     }
 
     const policy = await this.getSourcePolicy();
@@ -237,90 +245,275 @@ export class ProviderManagerService {
     // Continuation pages belong to YouTube InnerTube pagination
     if (continuation) {
       if (
+        (providerFilter !== 'all' && providerFilter !== 'youtube') ||
         policy.youtubeMode !== 'on' ||
         !this.youtubeProvider ||
         !this.youtubeProvider.isEnabled()
       ) {
-        return { tracks: [], playlists: [] };
+        return { tracks: [], playlists: [], providerTelemetry: [] };
       }
       return this.youtubeProvider.searchDiscovery(q, limit, continuation);
     }
 
-    const withTimeout = <T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> =>
-      new Promise<T>((resolve) => {
-        const timer = setTimeout(() => resolve(fallback), timeoutMs);
-        promise
-          .then((val) => {
-            clearTimeout(timer);
-            resolve(val);
-          })
-          .catch(() => {
-            clearTimeout(timer);
-            resolve(fallback);
-          });
-      });
-
     const isFastMode = options?.mode === 'fast';
+    const shouldRunSc =
+      (providerFilter === 'all' && !isFastMode) || providerFilter === 'soundcloud';
+    const shouldRunDz =
+      providerFilter === 'all' || providerFilter === 'deezer';
+    const shouldRunYt =
+      (providerFilter === 'all' && !isFastMode) || providerFilter === 'youtube';
 
-    const scPromise =
-      !isFastMode &&
-      policy.soundcloudEnabled &&
-      this.soundcloudProvider &&
-      this.soundcloudProvider.isEnabled()
-        ? withTimeout(
-            this.soundcloudProvider.searchTracks(q, Math.min(limit, 8)),
-            3500,
-            [],
+    const sanitizeReason = (raw: unknown): string =>
+      String(raw || 'unknown error')
+        .replace(/(arl|token|cookie|password|secret)=[^&\s]+/gi, '$1=***')
+        .replace(/--cookies\s+\S+/gi, '--cookies ***')
+        .replace(/\/run\/secrets\/\S+/gi, '/run/secrets/***')
+        .slice(0, 140);
+
+    const classifyError = (err: unknown): { status: ProviderSearchStatus; reason: string } => {
+      const msg = sanitizeReason(err instanceof Error ? err.message : String(err));
+      const statusCode = (err as { statusCode?: number })?.statusCode;
+      const reasonProp = (err as { reason?: string })?.reason;
+      if (
+        err instanceof SoundCloudRateLimitError ||
+        reasonProp === 'rate_limited' ||
+        statusCode === 429 ||
+        /429|rate.?limit/i.test(msg)
+      ) {
+        return { status: 'rate_limited', reason: msg };
+      }
+      if (
+        statusCode === 401 ||
+        statusCode === 403 ||
+        /401|403|cookie|arl|auth|login|sign in|unauthorized/i.test(msg)
+      ) {
+        return { status: 'auth_error', reason: msg };
+      }
+      if (
+        reasonProp === 'timeout' ||
+        /timed out|timeout|aborted|etimedout/i.test(msg)
+      ) {
+        return { status: 'timeout', reason: msg };
+      }
+      return { status: 'error', reason: msg };
+    };
+
+    const runTimedSearch = async <T extends { tracks: NormalizedTrack[]; rawCount?: number; normalizedCount?: number; status?: ProviderSearchStatus; errorReason?: string }>(
+      providerName: string,
+      enabled: boolean,
+      timeoutMs: number,
+      disabledReason: string | undefined,
+      fn: () => Promise<T>,
+      emptyFallback: T,
+    ): Promise<{ data: T; telemetry: ProviderSearchTelemetry }> => {
+      const startedAt = Date.now();
+      if (!enabled) {
+        return {
+          data: emptyFallback,
+          telemetry: {
+            provider: providerName,
+            enabled: false,
+            status: 'disabled',
+            durationMs: 0,
+            rawCount: 0,
+            normalizedCount: 0,
+            deduplicatedCount: 0,
+            finalCount: 0,
+            omittedReason: disabledReason || 'disabled_by_policy',
+          },
+        };
+      }
+
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const timeoutPromise = new Promise<T>((resolve) => {
+          timer = setTimeout(
+            () =>
+              resolve({
+                ...emptyFallback,
+                status: 'timeout',
+                errorReason: `Timed out after ${timeoutMs}ms`,
+              }),
+            timeoutMs,
+          );
+        });
+        const result = await Promise.race([fn(), timeoutPromise]);
+        if (timer) clearTimeout(timer);
+        const durationMs = Date.now() - startedAt;
+        const rawCount = result.rawCount ?? result.tracks.length;
+        const normalizedCount = result.normalizedCount ?? result.tracks.length;
+        const status: ProviderSearchStatus =
+          result.status ?? (result.tracks.length > 0 ? 'ok' : 'zero_results');
+        return {
+          data: result,
+          telemetry: {
+            provider: providerName,
+            enabled: true,
+            status,
+            durationMs,
+            rawCount,
+            normalizedCount,
+            deduplicatedCount: result.tracks.length,
+            finalCount: result.tracks.length,
+            ...(result.errorReason ? { omittedReason: sanitizeReason(result.errorReason) } : {}),
+          },
+        };
+      } catch (err: unknown) {
+        if (timer) clearTimeout(timer);
+        const durationMs = Date.now() - startedAt;
+        const { status, reason } = classifyError(err);
+        return {
+          data: emptyFallback,
+          telemetry: {
+            provider: providerName,
+            enabled: true,
+            status,
+            durationMs,
+            rawCount: 0,
+            normalizedCount: 0,
+            deduplicatedCount: 0,
+            finalCount: 0,
+            omittedReason: reason,
+          },
+        };
+      }
+    };
+
+    const scEnabled = Boolean(
+      shouldRunSc &&
+        policy.soundcloudEnabled &&
+        this.soundcloudProvider &&
+        this.soundcloudProvider.isEnabled(),
+    );
+    const dzEnabled = Boolean(
+      shouldRunDz &&
+        policy.deezerEnabled &&
+        this.deezerProvider &&
+        this.deezerProvider.isEnabled(),
+    );
+    const ytEnabled = Boolean(
+      shouldRunYt &&
+        policy.youtubeMode === 'on' &&
+        this.youtubeProvider &&
+        this.youtubeProvider.isEnabled(),
+    );
+
+    const scTimeoutMs = Math.min(
+      8500,
+      Math.max(8000, this.soundcloudProvider?.getSearchTimeoutMs?.() ?? 8000),
+    );
+    const dzLimit = Math.min(Math.max(1, limit), 15);
+    const scLimit = Math.min(Math.max(1, limit), 12);
+
+    const [scOutcome, dzOutcome, ytOutcome] = await Promise.all([
+      shouldRunSc
+        ? runTimedSearch(
+            'soundcloud',
+            scEnabled,
+            scTimeoutMs,
+            !policy.soundcloudEnabled ? 'disabled_by_policy' : 'provider_disabled',
+            async () => {
+              if (typeof this.soundcloudProvider!.searchTracksWithTelemetry === 'function') {
+                return this.soundcloudProvider!.searchTracksWithTelemetry(q, scLimit);
+              }
+              const tracks = await this.soundcloudProvider!.searchTracks(q, scLimit);
+              return { tracks };
+            },
+            { tracks: [] },
           )
-        : Promise.resolve<NormalizedTrack[]>([]);
-
-    const dzPromise =
-      policy.deezerEnabled &&
-      this.deezerProvider &&
-      this.deezerProvider.isEnabled()
-        ? withTimeout(
-            this.deezerProvider.searchTracks(q, Math.min(limit, 6)),
-            isFastMode ? 2500 : 3500,
-            [],
+        : Promise.resolve(null),
+      shouldRunDz
+        ? runTimedSearch(
+            'deezer',
+            dzEnabled,
+            5000,
+            !policy.deezerEnabled ? 'disabled_by_policy' : 'provider_disabled',
+            async () => {
+              const tracks = await this.deezerProvider!.searchTracks(q, dzLimit);
+              return { tracks };
+            },
+            { tracks: [] },
           )
-        : Promise.resolve<NormalizedTrack[]>([]);
-
-    const ytPromise =
-      !isFastMode &&
-      policy.youtubeMode === 'on' &&
-      this.youtubeProvider &&
-      this.youtubeProvider.isEnabled()
-        ? withTimeout(
-            this.youtubeProvider.searchDiscovery(q, limit),
-            4500,
+        : Promise.resolve(null),
+      shouldRunYt
+        ? runTimedSearch(
+            'youtube',
+            ytEnabled,
+            5500,
+            policy.youtubeMode !== 'on' ? `youtube_${policy.youtubeMode}` : 'provider_disabled',
+            async () => this.youtubeProvider!.searchDiscovery(q, limit),
             { tracks: [], playlists: [] },
           )
-        : Promise.resolve<ExternalDiscoveryResponse>({ tracks: [], playlists: [] });
-
-    const [scResult, dzResult, ytResult] = await Promise.allSettled([
-      scPromise,
-      dzPromise,
-      ytPromise,
+        : Promise.resolve(null),
     ]);
-    const scTracks = scResult.status === 'fulfilled' ? scResult.value : [];
-    const dzTracks = dzResult.status === 'fulfilled' ? dzResult.value : [];
-    const ytDiscovery: ExternalDiscoveryResponse =
-      ytResult.status === 'fulfilled' ? ytResult.value : { tracks: [], playlists: [] };
 
-    const dedupedDzTracks = dzTracks.filter(
-      (dz) => !scTracks.some((sc) => this.isSameRecording(sc, dz)),
-    );
-    const primaryPlusDz = [...scTracks, ...dedupedDzTracks];
+    const scTracks = (scOutcome?.data.tracks ?? []).map((t) => ({
+      ...t,
+      sourceProviders: t.sourceProviders?.length ? t.sourceProviders : [t.provider],
+    }));
+    const dzTracksRaw = dzOutcome?.data.tracks ?? [];
+    const ytDiscovery: ExternalDiscoveryResponse = ytOutcome?.data ?? {
+      tracks: [],
+      playlists: [],
+    };
 
-    // Deduplicate YouTube tracks that represent the exact same recording as SoundCloud or Deezer
-    const dedupedYtTracks = ytDiscovery.tracks.filter(
-      (yt) => !primaryPlusDz.some((p) => this.isSameRecording(p, yt)),
+    const mergeWithDedup = (
+      existing: NormalizedTrack[],
+      incoming: NormalizedTrack[],
+    ): NormalizedTrack[] => {
+      const merged = [...existing];
+      for (const item of incoming) {
+        const dup = merged.find((p) => this.isSameRecording(p, item));
+        if (dup) {
+          const prevProviders = dup.sourceProviders ?? [dup.provider];
+          if (!prevProviders.includes(item.provider)) {
+            dup.sourceProviders = [...prevProviders, item.provider];
+          }
+        } else {
+          merged.push({
+            ...item,
+            sourceProviders: item.sourceProviders?.length ? item.sourceProviders : [item.provider],
+          });
+        }
+      }
+      return merged;
+    };
+
+    const primaryPlusDz = mergeWithDedup(scTracks, dzTracksRaw);
+    const mergedAll = mergeWithDedup(primaryPlusDz, ytDiscovery.tracks);
+    const finalTracks = mergedAll.slice(0, limit);
+
+    const providerTelemetry: ProviderSearchTelemetry[] = [];
+    for (const outcome of [scOutcome, dzOutcome, ytOutcome]) {
+      if (!outcome) continue;
+      const tel = { ...outcome.telemetry };
+      const keptForProvider = finalTracks.filter((t) => t.provider === tel.provider).length;
+      const dedupedForProvider = mergedAll.filter((t) => t.provider === tel.provider).length;
+      tel.deduplicatedCount = dedupedForProvider;
+      tel.finalCount = keptForProvider;
+      if (tel.status === 'ok' && tel.rawCount > 0 && tel.finalCount === 0 && !tel.omittedReason) {
+        tel.omittedReason = 'deduplicated_or_sliced';
+      }
+      providerTelemetry.push(tel);
+    }
+
+    this.logger.debug(
+      `[SearchTelemetry] q="${q.slice(0, 48)}" filter=${providerFilter} mode=${options?.mode || 'full'} stats=${JSON.stringify(
+        providerTelemetry.map((p) => ({
+          p: p.provider,
+          s: p.status,
+          ms: p.durationMs,
+          raw: p.rawCount,
+          out: p.finalCount,
+        })),
+      )}`,
     );
 
     return {
-      tracks: [...primaryPlusDz, ...dedupedYtTracks].slice(0, limit),
+      tracks: finalTracks,
       playlists: ytDiscovery.playlists || [],
       continuation: ytDiscovery.continuation,
+      providerTelemetry,
     };
   }
 

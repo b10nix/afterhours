@@ -29,6 +29,7 @@ export interface NormalizedTrack {
   isrc?: string;
   explicit?: boolean;
   sourceAttribution: string; // e.g. "YouTube"
+  sourceProviders?: string[]; // Merged provider attributions when deduplicated
   isOfficialArtist?: boolean;
   isVerified?: boolean;
   views?: number;
@@ -52,10 +53,39 @@ export interface ExternalPlaylistResult {
   sourceAttribution: string;
 }
 
+export type ExternalSearchProviderFilter =
+  | 'all'
+  | 'local'
+  | 'deezer'
+  | 'soundcloud'
+  | 'youtube';
+
+export type ProviderSearchStatus =
+  | 'ok'
+  | 'disabled'
+  | 'auth_error'
+  | 'rate_limited'
+  | 'timeout'
+  | 'zero_results'
+  | 'error';
+
+export interface ProviderSearchTelemetry {
+  provider: string;
+  enabled: boolean;
+  status: ProviderSearchStatus;
+  durationMs: number;
+  rawCount: number;
+  normalizedCount: number;
+  deduplicatedCount: number;
+  finalCount: number;
+  omittedReason?: string;
+}
+
 export interface ExternalDiscoveryResponse {
   tracks: NormalizedTrack[];
   playlists: ExternalPlaylistResult[];
   continuation?: string;
+  providerTelemetry?: ProviderSearchTelemetry[];
 }
 
 export interface NormalizedArtist {

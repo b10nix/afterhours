@@ -129,4 +129,56 @@ describe('M8.2.4 Search Deduplication, Progressive Mode & SoundCloud Ranking', (
     expect(ranked[0].externalId).toBe('exact');
     expect(ranked[1].externalId).toBe('remix');
   });
+
+  it('returns local tracks when Deezer/SoundCloud report auth_error on provider=all without caching partial result in Redis', async () => {
+    const localTrack = {
+      id: 'local-1',
+      title: 'Midnight Signal',
+      artistName: 'Afterhours Artist',
+      sources: [],
+    };
+    const trackRepo = { find: jest.fn().mockResolvedValue([localTrack]) } as any;
+    const emptyRepo = { find: jest.fn().mockResolvedValue([]) } as any;
+    const providerManager = {
+      searchDiscovery: jest.fn().mockResolvedValue({
+        tracks: [],
+        playlists: [],
+        providerTelemetry: [
+          {
+            provider: 'deezer',
+            enabled: true,
+            status: 'auth_error',
+            durationMs: 12,
+            rawCount: 0,
+            normalizedCount: 0,
+            deduplicatedCount: 0,
+            finalCount: 0,
+            omittedReason: 'Deezer ARL rejected (401)',
+          },
+        ],
+      }),
+    } as any;
+    const cache = {
+      get: jest.fn().mockResolvedValue(null),
+      set: jest.fn().mockResolvedValue(undefined),
+    } as any;
+
+    const service = new SearchService(
+      trackRepo,
+      emptyRepo,
+      emptyRepo,
+      emptyRepo,
+      emptyRepo,
+      emptyRepo,
+      providerManager,
+      undefined,
+      undefined,
+      cache,
+    );
+
+    const res = await service.search('midnight', 'tracks', 20, undefined, 1, 'full', 'all');
+    expect(res.tracks).toHaveLength(1);
+    expect(res.tracks[0].id).toBe('local-1');
+    expect(cache.set).not.toHaveBeenCalled();
+  });
 });

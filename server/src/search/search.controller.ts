@@ -6,6 +6,7 @@ import {
   Query,
 } from '@nestjs/common';
 import { ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { ExternalSearchProviderFilter } from '../providers/interfaces/music-provider.interface';
 import { SearchResults, SearchService } from './search.service';
 
 @ApiTags('Search')
@@ -27,6 +28,11 @@ export class SearchController {
   @ApiQuery({ name: 'page', required: false, type: Number })
   @ApiQuery({ name: 'continuation', required: false, type: String })
   @ApiQuery({ name: 'mode', required: false, enum: ['fast', 'full'] })
+  @ApiQuery({
+    name: 'provider',
+    required: false,
+    enum: ['all', 'local', 'deezer', 'soundcloud', 'youtube'],
+  })
   @ApiResponse({ status: 200, description: 'Search results' })
   public async search(
     @Query('q') query?: string,
@@ -35,8 +41,16 @@ export class SearchController {
     @Query('page') page?: number,
     @Query('continuation') continuation?: string,
     @Query('mode') mode?: string,
+    @Query('provider') provider?: string,
   ): Promise<SearchResults> {
     const searchMode = mode === 'fast' ? 'fast' : 'full';
+    const providerFilter: ExternalSearchProviderFilter =
+      provider === 'local' ||
+      provider === 'deezer' ||
+      provider === 'soundcloud' ||
+      provider === 'youtube'
+        ? provider
+        : 'all';
     return this.searchService.search(
       query || '',
       category || 'all',
@@ -44,6 +58,7 @@ export class SearchController {
       continuation,
       page ? Number(page) : 1,
       searchMode,
+      providerFilter,
     );
   }
 

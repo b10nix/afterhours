@@ -1787,6 +1787,8 @@ export const playbackService = {
     if (!currentTrack) return false;
 
     const currentGen = usePlayerStore.getState().playbackGeneration;
+    const preSeekPlayheadSec = usePlayerStore.getState().telemetry.currentPlayheadSec;
+    const safeTargetSec = Math.max(0, targetSec);
     const roomCtx = getActiveRoomContext();
 
     if (roomCtx) {
@@ -1794,7 +1796,17 @@ export const playbackService = {
         stopJamDriftMonitor();
         audioEngine.setJamModeSyncActive(true);
         usePlayerStore.getState().setSeeking(true, currentGen);
-        void audioEngine.prepareTransition(targetSec, false, currentGen);
+        usePlayerStore.getState().updateTelemetry(
+          {
+            currentPlayheadSec: safeTargetSec,
+            bufferedEndSec: 0,
+            bufferedRanges: [],
+            driftSec: 0,
+            bufferHealthRatio: 0,
+          },
+          currentGen,
+        );
+        void audioEngine.prepareTransition(safeTargetSec, false, currentGen);
         usePlayerStore.getState().setPlaybackState('buffering', currentGen);
         await roomsApi.seekPlayback(
           roomCtx.room.id,
@@ -1805,6 +1817,7 @@ export const playbackService = {
       } catch (err: any) {
         usePlayerStore.getState().setSeeking(false, currentGen);
         if (currentGen !== usePlayerStore.getState().playbackGeneration) return false;
+        usePlayerStore.getState().updateTelemetry({ currentPlayheadSec: preSeekPlayheadSec }, currentGen);
         if (isConflictError(err)) {
           const fresh = await roomsApi.getJamState(roomCtx.room.id).catch(() => null);
           if (currentGen !== usePlayerStore.getState().playbackGeneration) return false;
@@ -1832,7 +1845,17 @@ export const playbackService = {
     }
     try {
       usePlayerStore.getState().setSeeking(true, currentGen);
-      void audioEngine.prepareTransition(targetSec, true, currentGen);
+      usePlayerStore.getState().updateTelemetry(
+        {
+          currentPlayheadSec: safeTargetSec,
+          bufferedEndSec: 0,
+          bufferedRanges: [],
+          driftSec: 0,
+          bufferHealthRatio: 0,
+        },
+        currentGen,
+      );
+      void audioEngine.prepareTransition(safeTargetSec, true, currentGen);
       usePlayerStore.getState().setPlaybackState('buffering', currentGen);
       const seeked = await personalPlaybackApi.seekPlayback(targetMs);
       if (currentGen === usePlayerStore.getState().playbackGeneration) {
@@ -1843,6 +1866,7 @@ export const playbackService = {
       usePlayerStore.getState().setSeeking(false, currentGen);
       if (currentGen === usePlayerStore.getState().playbackGeneration) {
         minPersonalServerGen = Math.min(minPersonalServerGen, preSeekDbGen);
+        usePlayerStore.getState().updateTelemetry({ currentPlayheadSec: preSeekPlayheadSec }, currentGen);
         const msg = extractApiErrorMessage(err, 'Failed to seek playback.');
         usePlayerStore.getState().setPlaybackError(msg, currentGen);
         usePlayerStore.getState().setPlaybackState('error', currentGen);

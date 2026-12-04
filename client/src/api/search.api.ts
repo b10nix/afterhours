@@ -2,6 +2,7 @@ import { apiClient } from './client';
 import { CatalogSearchResultDto, ExternalTrackDto } from '../types/api.types';
 
 export type SearchCategoryParam = 'all' | 'songs' | 'tracks' | 'albums' | 'artists';
+export type SearchProviderFilter = 'all' | 'local' | 'deezer' | 'soundcloud' | 'youtube';
 
 export const searchApi = {
   async search(
@@ -12,6 +13,7 @@ export const searchApi = {
     page = 1,
     signal?: AbortSignal,
     mode?: 'fast' | 'full',
+    provider?: SearchProviderFilter,
   ): Promise<CatalogSearchResultDto> {
     const encoded = encodeURIComponent(query.trim());
     const contParam = continuation
@@ -20,7 +22,9 @@ export const searchApi = {
     const catParam = category && category !== 'all' ? `&category=${encodeURIComponent(category)}` : '';
     const pageParam = page > 1 ? `&page=${page}` : '';
     const modeParam = mode === 'fast' ? '&mode=fast' : '';
-    const url = `/search?q=${encoded}&limit=${limit}${catParam}${pageParam}${contParam}${modeParam}`;
+    const providerParam =
+      provider && provider !== 'all' ? `&provider=${encodeURIComponent(provider)}` : '';
+    const url = `/search?q=${encoded}&limit=${limit}${catParam}${pageParam}${contParam}${modeParam}${providerParam}`;
     return signal ? apiClient.get(url, { signal }) : apiClient.get(url);
   },
 

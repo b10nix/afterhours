@@ -47,6 +47,9 @@ export interface AppConfig {
     enabled: boolean;
     url: string;
   };
+  ytdlp: {
+    path: string;
+  };
   youtube: {
     enabled: boolean;
     ytdlpPath: string;
@@ -169,6 +172,9 @@ export default (): AppConfig => {
     redis: {
       enabled: process.env.REDIS_ENABLED === 'true' || process.env.REDIS_ENABLED === undefined,
       url: process.env.REDIS_URL || 'redis://localhost:6379',
+    },
+    ytdlp: {
+      path: process.env.YTDLP_PATH || 'yt-dlp',
     },
     youtube: {
       enabled: process.env.YTDLP_ENABLED === 'true' || process.env.YTDLP_ENABLED === undefined,

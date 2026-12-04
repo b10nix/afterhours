@@ -23,7 +23,7 @@ import {
   MoreHorizontal,
   AlertTriangle,
 } from 'lucide-react';
-import { searchApi, SearchCategoryParam } from '../api/search.api';
+import { searchApi, SearchCategoryParam, SearchProviderFilter } from '../api/search.api';
 import { catalogApi } from '../api/catalog.api';
 import { playbackService, PlayableTrack } from '../services/playback.service';
 import { useFavoritesStore } from '../stores/favorites.store';
@@ -70,6 +70,77 @@ export interface SearchPageProps {
   initialResults?: CatalogSearchResultDto;
   initialLoading?: boolean;
   initialError?: string | null;
+}
+
+function normalizeTrackSignature(title?: string | null, artist?: string | null): string {
+  const cleanTitle = (title || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const cleanArtist = (artist || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  return `${cleanTitle}|${cleanArtist}`;
+}
+
+function mergeProgressiveSearchResults(
+  prev: CatalogSearchResultDto,
+  incoming: CatalogSearchResultDto,
+  queryStr: string,
+): CatalogSearchResultDto {
+  const mergedExternal = [...(prev.externalTracks || [])];
+  const seenIds = new Set(mergedExternal.map((t) => t.id));
+  const sigIndex = new Map<string, number>();
+  mergedExternal.forEach((t, idx) => {
+    const sig = normalizeTrackSignature(t.title, t.artistName);
+    if (sig !== '|') sigIndex.set(sig, idx);
+  });
+
+  for (const item of incoming.externalTracks || []) {
+    if (seenIds.has(item.id)) continue;
+    const sig = normalizeTrackSignature(item.title, item.artistName);
+    const existingIdx = sig !== '|' ? sigIndex.get(sig) : undefined;
+    if (existingIdx !== undefined) {
+      const existing = mergedExternal[existingIdx];
+      const existingProviders = existing.sourceProviders ?? [existing.provider];
+      const incomingProviders = item.sourceProviders ?? [item.provider];
+      const combined = Array.from(new Set([...existingProviders, ...incomingProviders]));
+      mergedExternal[existingIdx] = { ...existing, sourceProviders: combined };
+      continue;
+    }
+    seenIds.add(item.id);
+    if (sig !== '|') sigIndex.set(sig, mergedExternal.length);
+    mergedExternal.push({
+      ...item,
+      sourceProviders: item.sourceProviders?.length ? item.sourceProviders : [item.provider],
+    });
+  }
+
+  const mergedPlaylists = [...(prev.externalPlaylists || [])];
+  const seenPl = new Set(mergedPlaylists.map((p) => p.id));
+  for (const pl of incoming.externalPlaylists || []) {
+    if (!seenPl.has(pl.id)) {
+      seenPl.add(pl.id);
+      mergedPlaylists.push(pl);
+    }
+  }
+
+  const telemetryMap = new Map(
+    (prev.providerTelemetry || []).map((t) => [t.provider, t] as const),
+  );
+  for (const t of incoming.providerTelemetry || []) {
+    telemetryMap.set(t.provider, t);
+  }
+
+  return {
+    query: queryStr,
+    tracks: incoming.tracks?.length ? incoming.tracks : prev.tracks,
+    externalTracks: mergedExternal,
+    externalPlaylists: mergedPlaylists,
+    continuation: incoming.continuation ?? prev.continuation,
+    artists: incoming.artists?.length ? incoming.artists : prev.artists,
+    albums: incoming.albums?.length ? incoming.albums : prev.albums,
+    artistsMeta: incoming.artistsMeta ?? prev.artistsMeta,
+    albumsMeta: incoming.albumsMeta ?? prev.albumsMeta,
+    rooms: incoming.rooms?.length ? incoming.rooms : prev.rooms,
+    playlists: incoming.playlists?.length ? incoming.playlists : prev.playlists,
+    providerTelemetry: Array.from(telemetryMap.values()),
+  };
 }
 
 export const SearchPage: FC<SearchPageProps> = ({
@@ -178,32 +249,81 @@ export const SearchPage: FC<SearchPageProps> = ({
 
     const timer = setTimeout(() => {
       setIsLoading(true);
-      let fullSettled = false;
 
       if (categoryParam === 'all' || categoryParam === 'songs') {
-        searchApi
-          .search(trimmed, 20, undefined, categoryParam, 1, controller.signal, 'fast')
-          .then((fastRes) => {
-            if (requestId === searchSeqRef.current && !fullSettled) {
-              setResults(fastRes);
-              setIsLoading(false);
-            }
-          })
-          .catch(() => {
-            // Fast preview failure is non-fatal; full search handles final state/error
-          });
+        setResults({
+          query: trimmed,
+          tracks: [],
+          externalTracks: [],
+          externalPlaylists: [],
+          continuation: undefined,
+          artists: [],
+          albums: [],
+          artistsMeta: undefined,
+          albumsMeta: undefined,
+          rooms: [],
+          playlists: [],
+          providerTelemetry: [],
+        });
+
+        const slices: SearchProviderFilter[] = ['local', 'deezer', 'soundcloud', 'youtube'];
+        let remaining = slices.length;
+        let successCount = 0;
+        let firstErrorMsg: string | null = null;
+
+        slices.forEach((providerSlice) => {
+          searchApi
+            .search(
+              trimmed,
+              20,
+              undefined,
+              categoryParam,
+              1,
+              controller.signal,
+              providerSlice === 'deezer' || providerSlice === 'local' ? 'fast' : 'full',
+              providerSlice,
+            )
+            .then((sliceRes) => {
+              if (requestId !== searchSeqRef.current) return;
+              successCount += 1;
+              setResults((prev) => mergeProgressiveSearchResults(prev, sliceRes, trimmed));
+              const hasSliceItems =
+                (sliceRes.tracks?.length || 0) +
+                  (sliceRes.externalTracks?.length || 0) +
+                  (sliceRes.artists?.length || 0) +
+                  (sliceRes.albums?.length || 0) >
+                0;
+              if (hasSliceItems) {
+                setIsLoading(false);
+              }
+            })
+            .catch((err: unknown) => {
+              if (err instanceof DOMException && err.name === 'AbortError') return;
+              if (!firstErrorMsg) {
+                firstErrorMsg = err instanceof Error ? err.message : 'Search request failed.';
+              }
+            })
+            .finally(() => {
+              remaining -= 1;
+              if (requestId === searchSeqRef.current && remaining <= 0) {
+                setIsLoading(false);
+                if (successCount === 0 && firstErrorMsg) {
+                  setSearchError(firstErrorMsg);
+                }
+              }
+            });
+        });
+        return;
       }
 
       searchApi
         .search(trimmed, 20, undefined, categoryParam, 1, controller.signal)
         .then((res) => {
-          fullSettled = true;
           if (requestId === searchSeqRef.current) {
             setResults(res);
           }
         })
         .catch((err: unknown) => {
-          fullSettled = true;
           if (err instanceof DOMException && err.name === 'AbortError') return;
           if (requestId === searchSeqRef.current) {
             const msg = err instanceof Error ? err.message : 'Search request failed.';

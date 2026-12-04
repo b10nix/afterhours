@@ -19,7 +19,9 @@ import {
 } from '../database/entities';
 import {
   ExternalPlaylistResult,
+  ExternalSearchProviderFilter,
   NormalizedTrack,
+  ProviderSearchTelemetry,
 } from '../providers/interfaces/music-provider.interface';
 import { ProviderManagerService } from '../providers/provider-manager.service';
 import { RedisCacheService } from '../providers/cache/redis-cache.service';
@@ -45,6 +47,7 @@ export interface SearchResults {
   rooms: Room[];
   playlists: Playlist[];
   people: Profile[];
+  providerTelemetry?: ProviderSearchTelemetry[];
   total: number;
 }
 
@@ -79,6 +82,7 @@ export class SearchService {
     continuation?: string,
     page: number = 1,
     mode: 'fast' | 'full' = 'full',
+    provider: ExternalSearchProviderFilter = 'all',
   ): Promise<SearchResults> {
     const q = (rawQuery || '').trim();
     const cleanCont = (continuation || '').trim() || undefined;
@@ -116,7 +120,8 @@ export class SearchService {
     const normalized = q.toLowerCase().replace(/\s+/g, ' ');
     const normPattern = `%${normalized}%`;
     const searchMode: 'fast' | 'full' = mode === 'fast' ? 'fast' : 'full';
-    const cacheKey = `search:v1:${normalized}:${category}:${safePage}:${take}:${cleanCont || ''}:${searchMode}`;
+    const providerFilter: ExternalSearchProviderFilter = provider || 'all';
+    const cacheKey = `search:v1:${normalized}:${category}:${safePage}:${take}:${cleanCont || ''}:${searchMode}:${providerFilter}`;
 
     if (this.cache) {
       const cached = await this.cache.get<SearchResults>(cacheKey).catch(() => null);
@@ -143,12 +148,16 @@ export class SearchService {
       total: 0,
     };
 
+    const isExternalOnlySlice =
+      providerFilter === 'deezer' ||
+      providerFilter === 'soundcloud' ||
+      providerFilter === 'youtube';
     const searchTracks =
       Boolean(cleanCont) || category === 'all' || category === 'tracks' || category === 'songs';
-    const searchArtists = !cleanCont && (category === 'all' || category === 'artists');
-    const searchAlbums = !cleanCont && (category === 'all' || category === 'albums');
-    const searchPlaylists = !cleanCont && (category === 'all' || category === 'playlists');
-    const searchPeople = !cleanCont && (category === 'all' || category === 'people');
+    const searchArtists = !cleanCont && !isExternalOnlySlice && (category === 'all' || category === 'artists');
+    const searchAlbums = !cleanCont && !isExternalOnlySlice && (category === 'all' || category === 'albums');
+    const searchPlaylists = !cleanCont && !isExternalOnlySlice && (category === 'all' || category === 'playlists');
+    const searchPeople = !cleanCont && !isExternalOnlySlice && (category === 'all' || category === 'people');
 
     // Dispatched in parallel: local catalog search and external YouTube InnerTube discovery
     const tasks: Promise<void>[] = [];
@@ -156,8 +165,8 @@ export class SearchService {
     if (searchTracks) {
       tasks.push(
         (async () => {
-          // 1. Local PostgreSQL catalog search (skip on continuation pages)
-          const rawLocalTracks = cleanCont || !q
+          // 1. Local PostgreSQL catalog search (skip on continuation pages or external-only provider slices)
+          const rawLocalTracks = cleanCont || !q || isExternalOnlySlice
             ? []
             : await this.trackRepo.find({
                 where: [
@@ -190,19 +199,23 @@ export class SearchService {
           });
           results.tracks = localTracks;
 
-          // 2. External discovery via YouTube InnerTube (never Audius)
-          try {
+          // 2. External discovery (skip when requesting local-only slice)
+          if (providerFilter !== 'local') try {
             let externalResults: NormalizedTrack[] = [];
             if (typeof this.providerManager.searchDiscovery === 'function') {
               const discovery =
-                searchMode === 'fast'
+                searchMode === 'fast' || providerFilter !== 'all'
                   ? await this.providerManager.searchDiscovery(q, take, cleanCont, {
-                      mode: 'fast',
+                      mode: searchMode,
+                      ...(providerFilter !== 'all' ? { provider: providerFilter } : {}),
                     })
                   : await this.providerManager.searchDiscovery(q, take, cleanCont);
               externalResults = discovery.tracks;
               results.externalPlaylists = discovery.playlists;
               results.continuation = discovery.continuation;
+              if (discovery.providerTelemetry) {
+                results.providerTelemetry = discovery.providerTelemetry;
+              }
             } else {
               externalResults = await this.providerManager.searchTracks(q, take);
             }
@@ -348,7 +361,16 @@ export class SearchService {
         results.playlists.length +
         results.people.length;
 
-      if (this.cache && results.total > 0) {
+      const hasTransientProviderFailure = Boolean(
+        results.providerTelemetry?.some(
+          (p) =>
+            p.status === 'timeout' ||
+            p.status === 'error' ||
+            p.status === 'rate_limited' ||
+            p.status === 'auth_error',
+        ),
+      );
+      if (this.cache && results.total > 0 && !hasTransientProviderFailure) {
         const ttlSec = searchMode === 'fast' ? 30 : 60;
         await this.cache.set(cacheKey, results, ttlSec).catch(() => {});
       }
