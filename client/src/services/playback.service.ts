@@ -90,6 +90,9 @@ let pendingTrackSelection: {
 } | null = null;
 let jamSyncBindingsInitialized = false;
 let lastPreparedTransitionKey: string | null = null;
+// Personal Playback DB streamGeneration tracker (independent of AudioService binary frame counter)
+let lastPersonalServerGen = 0;
+let minPersonalServerGen = 0;
 let jamDriftInterval: ReturnType<typeof setInterval> | null = null;
 let lastJamDriftSeekAtMs = 0;
 let lastJamResyncAtMs = 0;
@@ -361,6 +364,35 @@ export const playbackService = {
     }
   },
 
+  getMinPersonalServerGeneration(): number {
+    return minPersonalServerGen;
+  },
+
+  getLastPersonalServerGeneration(): number {
+    return lastPersonalServerGen;
+  },
+
+  recordPersonalServerGeneration(
+    generation?: number | null,
+    options?: { syncFloor?: boolean },
+  ): void {
+    if (typeof generation !== 'number' || !Number.isFinite(generation) || generation <= 0) {
+      return;
+    }
+    if (options?.syncFloor) {
+      lastPersonalServerGen = generation;
+      minPersonalServerGen = generation;
+      return;
+    }
+    lastPersonalServerGen = Math.max(lastPersonalServerGen, generation);
+    minPersonalServerGen = Math.max(minPersonalServerGen, generation);
+  },
+
+  resetPersonalServerGeneration(): void {
+    lastPersonalServerGen = 0;
+    minPersonalServerGen = 0;
+  },
+
   /**
    * Leaves the active collaborative room cleanly without closing it for others
    * and restores Solo Listening Mode.
@@ -371,6 +403,8 @@ export const playbackService = {
     activeSelectionIntentId += 1;
     pendingTrackSelection = null;
     lastPreparedTransitionKey = null;
+    lastPersonalServerGen = 0;
+    minPersonalServerGen = 0;
     stopJamDriftMonitor();
     audioEngine.setJamModeSyncActive(false);
 
@@ -402,6 +436,8 @@ export const playbackService = {
     activeSelectionIntentId += 1;
     pendingTrackSelection = null;
     lastPreparedTransitionKey = null;
+    lastPersonalServerGen = 0;
+    minPersonalServerGen = 0;
     stopJamDriftMonitor();
     audioEngine.setJamModeSyncActive(false);
     roomSocket.leaveRoom();
@@ -1409,15 +1445,17 @@ export const playbackService = {
     // Case B: Default Personal / Solo Listening Mode (only when not in a Room)
     stopJamDriftMonitor();
     audioEngine.setJamModeSyncActive(false);
+    const prePlayPersonalDbGen = lastPersonalServerGen;
+    if (prePlayPersonalDbGen > 0) {
+      minPersonalServerGen = Math.max(minPersonalServerGen, prePlayPersonalDbGen + 1);
+    }
     try {
       console.log(`[PlaybackService] [T2] Personal startPlayback at +${Math.round(performance.now() - t0)}ms`);
       useRoomStore.getState().setRoom(null);
 
-      if (isExternal) {
-        await personalPlaybackApi.startPlayback(playbackPayload);
-      } else {
-        await personalPlaybackApi.startPlayback(track.id);
-      }
+      const started = isExternal
+        ? await personalPlaybackApi.startPlayback(playbackPayload)
+        : await personalPlaybackApi.startPlayback(track.id);
 
       if (
         requestId !== activeRequestId ||
@@ -1426,6 +1464,8 @@ export const playbackService = {
         console.log(`[PlaybackService] Stale personal playback request discarded (reqId=${requestId})`);
         return false;
       }
+
+      this.recordPersonalServerGeneration(started?.streamGeneration, { syncFloor: true });
 
       await roomSocket.joinPersonalSession(currentUser.id);
 
@@ -1455,6 +1495,9 @@ export const playbackService = {
         playbackGen !== usePlayerStore.getState().playbackGeneration
       ) {
         return false;
+      }
+      if (prePlayPersonalDbGen >= 0) {
+        minPersonalServerGen = Math.min(minPersonalServerGen, prePlayPersonalDbGen);
       }
       if (pendingTrackSelection?.playbackGeneration === playbackGen) {
         pendingTrackSelection.inFlight = false;
@@ -1783,15 +1826,23 @@ export const playbackService = {
     }
 
     // In personal listening mode, use dedicated seek endpoint
+    const preSeekDbGen = lastPersonalServerGen;
+    if (preSeekDbGen > 0) {
+      minPersonalServerGen = Math.max(minPersonalServerGen, preSeekDbGen + 1);
+    }
     try {
       usePlayerStore.getState().setSeeking(true, currentGen);
       void audioEngine.prepareTransition(targetSec, true, currentGen);
       usePlayerStore.getState().setPlaybackState('buffering', currentGen);
-      await personalPlaybackApi.seekPlayback(targetMs);
+      const seeked = await personalPlaybackApi.seekPlayback(targetMs);
+      if (currentGen === usePlayerStore.getState().playbackGeneration) {
+        this.recordPersonalServerGeneration(seeked?.streamGeneration, { syncFloor: true });
+      }
       return true;
     } catch (err: any) {
       usePlayerStore.getState().setSeeking(false, currentGen);
       if (currentGen === usePlayerStore.getState().playbackGeneration) {
+        minPersonalServerGen = Math.min(minPersonalServerGen, preSeekDbGen);
         const msg = extractApiErrorMessage(err, 'Failed to seek playback.');
         usePlayerStore.getState().setPlaybackError(msg, currentGen);
         usePlayerStore.getState().setPlaybackState('error', currentGen);
@@ -2314,31 +2365,49 @@ export const playbackService = {
     }
 
     if (currentUser) {
+      const preResumeDbGen = lastPersonalServerGen;
       try {
         if (isPlaying || isActiveBuffering) {
           activeRequestId += 1;
           audioEngine.pause();
           usePlayerStore.getState().setPlaybackState('paused', currentGen);
-          await personalPlaybackApi.pausePlayback().catch(() => {});
+          const paused = await personalPlaybackApi.pausePlayback().catch(() => null);
+          if (currentGen === usePlayerStore.getState().playbackGeneration) {
+            this.recordPersonalServerGeneration(paused?.streamGeneration);
+          }
         } else if (playbackState === 'paused') {
+          if (preResumeDbGen > 0) {
+            minPersonalServerGen = Math.max(minPersonalServerGen, preResumeDbGen + 1);
+          }
           const resumePosSec = usePlayerStore.getState().telemetry.currentPlayheadSec || 0;
           void audioEngine.prepareTransition(resumePosSec, true, currentGen);
           usePlayerStore.getState().setPlaybackState('buffering', currentGen);
-          await personalPlaybackApi.resumePlayback();
+          const resumed = await personalPlaybackApi.resumePlayback();
+          if (currentGen === usePlayerStore.getState().playbackGeneration) {
+            this.recordPersonalServerGeneration(resumed?.streamGeneration, { syncFloor: true });
+          }
         } else if (currentTrack) {
           const targetId = currentTrack.trackId || currentTrack.id;
+          if (preResumeDbGen > 0) {
+            minPersonalServerGen = Math.max(minPersonalServerGen, preResumeDbGen + 1);
+          }
           const resumePosSec = usePlayerStore.getState().telemetry.currentPlayheadSec || 0;
           void audioEngine.prepareTransition(resumePosSec, true, currentGen);
-          await personalPlaybackApi.resumePlayback().catch(async () => {
-            if (currentGen !== usePlayerStore.getState().playbackGeneration) return;
+          const resumed = await personalPlaybackApi.resumePlayback().catch(async () => {
+            if (currentGen !== usePlayerStore.getState().playbackGeneration) return null;
             if (targetId) {
               void audioEngine.prepareTransition(0, true, currentGen);
-              await personalPlaybackApi.startPlayback(targetId);
+              return personalPlaybackApi.startPlayback(targetId);
             }
+            return null;
           });
+          if (currentGen === usePlayerStore.getState().playbackGeneration) {
+            this.recordPersonalServerGeneration(resumed?.streamGeneration, { syncFloor: true });
+          }
         }
       } catch (err: any) {
         if (currentGen !== usePlayerStore.getState().playbackGeneration) return;
+        minPersonalServerGen = Math.min(minPersonalServerGen, preResumeDbGen);
         const msg = extractApiErrorMessage(err, 'Playback action failed.');
         usePlayerStore.getState().setPlaybackError(msg, currentGen);
         usePlayerStore.getState().setPlaybackState('error', currentGen);

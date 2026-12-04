@@ -213,17 +213,36 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
             return;
           }
 
-          // Reject stale Personal Playback WS snapshots from superseded stream generations or prior tracks
-          const activeGen = audioEngine.getDiagnostics().activeGeneration;
-          if (
-            typeof payload.streamGeneration === 'number' &&
-            activeGen > 0 &&
-            payload.streamGeneration < activeGen
-          ) {
-            return;
-          }
-
+          // Reject stale Personal Playback WS snapshots using the server's authoritative DB
+          // streamGeneration counter (independent from AudioService's in-memory binary counter).
+          const minPersonalDbGen = playbackService.getMinPersonalServerGeneration();
           const pendingSelection = playbackService.getPendingTrackSelection();
+          const currentTrackSnapshot = usePlayerStore.getState().currentTrack;
+          const matchesActiveOrPendingTrack = Boolean(
+            payload.trackId &&
+              ((currentTrackSnapshot &&
+                (payload.trackId === currentTrackSnapshot.trackId ||
+                  payload.trackId === currentTrackSnapshot.canonicalTrackId)) ||
+                (pendingSelection &&
+                  (payload.trackId === pendingSelection.trackId ||
+                    payload.trackId === pendingSelection.canonicalTrackId))),
+          );
+          if (typeof payload.streamGeneration === 'number') {
+            if (minPersonalDbGen > 0) {
+              if (payload.streamGeneration < minPersonalDbGen) {
+                return;
+              }
+            } else {
+              const activeGen = audioEngine.getDiagnostics().activeGeneration;
+              if (
+                activeGen > 0 &&
+                !matchesActiveOrPendingTrack &&
+                payload.streamGeneration < activeGen
+              ) {
+                return;
+              }
+            }
+          }
           if (
             pendingSelection &&
             !pendingSelection.isRoom &&
@@ -268,6 +287,7 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
           ) {
             return;
           }
+          playbackService.recordPersonalServerGeneration(payload.streamGeneration);
           if (payload.reason === 'error' || payload.state === 'error') {
             usePlayerStore.getState().setPlaybackError(payload.error || 'Playback failed', activeClientGen);
             usePlayerStore.getState().setPlaybackState('error', activeClientGen);
@@ -349,6 +369,7 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
           // Fallback inactive state without advancing queue
           usePlayerStore.getState().setPlaybackState('idle', activeClientGen);
         } else {
+          playbackService.recordPersonalServerGeneration(payload.streamGeneration);
           const current = usePlayerStore.getState().currentTrack;
           const activeRoom = useRoomStore.getState().room;
           const nextTitle = payload.title || current?.title;
@@ -390,7 +411,7 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
               void playbackService.fetchAndSyncRoomQueue(activeRoom.id);
             }
           } else {
-            if (typeof payload.basePositionMs === 'number') {
+            if (!usePlayerStore.getState().isSeeking && typeof payload.basePositionMs === 'number') {
               audioEngine.setBasePosition(payload.basePositionMs / 1000);
             }
             if (!audioEngine.getDiagnostics().wantPlay) {

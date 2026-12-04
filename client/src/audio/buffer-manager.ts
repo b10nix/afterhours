@@ -402,10 +402,20 @@ export class BufferManager {
     // All buffered ranges are cleared and SourceBuffer is idle
     this.isEvicting = false;
     if (this.pendingTimestampOffset !== null) {
+      const targetOffset = this.pendingTimestampOffset;
       try {
-        sb.timestampOffset = this.pendingTimestampOffset;
+        sb.timestampOffset = targetOffset;
       } catch {
         // Ignored
+      }
+      // Align audio.currentTime immediately once sb.buffered is empty and before
+      // processQueue appends new fragments (avoids prior-track clamping or microtask lag).
+      if (this.audio) {
+        try {
+          this.audio.currentTime = targetOffset;
+        } catch {
+          // Ignored
+        }
       }
       this.pendingTimestampOffset = null;
     }

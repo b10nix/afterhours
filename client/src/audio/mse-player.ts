@@ -52,6 +52,7 @@ export class MsePlayer implements IAudioFrameConsumer {
   private isBuffering = false;
   private autoplayBlocked = false;
   private basePositionSec = 0;
+  private hasExplicitTransitionTarget = false;
   private startupWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private static readonly STARTUP_TIMEOUT_MS = 50000; // 50s deadline allowing cold remote stream extraction (45s server limit + FFmpeg startup)
   private initPromise: Promise<HTMLAudioElement> | null = null;
@@ -436,11 +437,13 @@ export class MsePlayer implements IAudioFrameConsumer {
     this.autoplayBlocked = false;
     this.suppressPauseEvent = true;
     this.basePositionSec = safePos;
+    this.hasExplicitTransitionTarget = true;
     this.hasInitSegment = false;
     this.hasAppendedMedia = false;
     if (this.activeGeneration >= 0) {
       this.minAcceptedGeneration = Math.max(this.minAcceptedGeneration, this.activeGeneration + 1);
     }
+    this.activeGeneration = -1;
     if (this.audio) {
       if (!this.audio.paused) {
         this.audio.pause();
@@ -500,6 +503,7 @@ export class MsePlayer implements IAudioFrameConsumer {
     this.autoplayBlocked = false;
     this.suppressPauseEvent = true;
     this.basePositionSec = safePos;
+    this.hasExplicitTransitionTarget = true;
     this.activeGeneration = options.generation;
     this.minAcceptedGeneration = Math.max(this.minAcceptedGeneration, options.generation);
     this.hasInitSegment = false;
@@ -678,6 +682,7 @@ export class MsePlayer implements IAudioFrameConsumer {
   public clearGenerationGate(): void {
     this.activeGeneration = -1;
     this.minAcceptedGeneration = 0;
+    this.hasExplicitTransitionTarget = false;
   }
 
   /**
@@ -687,6 +692,7 @@ export class MsePlayer implements IAudioFrameConsumer {
     this.jamModeSyncActive = false;
     this.activeGeneration = -1;
     this.minAcceptedGeneration = 0;
+    this.hasExplicitTransitionTarget = false;
     this.prepareTransition(0, shouldPlay, clientGeneration);
   }
 
@@ -995,10 +1001,14 @@ export class MsePlayer implements IAudioFrameConsumer {
       return;
     }
 
-    // If incoming generation is newer than active, transition cleanly while PRESERVING live playhead
+    // If incoming generation is newer than active, preserve live playhead ONLY for
+    // unplanned mid-track stream recoveries; planned transitions/seeks must honor basePositionSec.
     if (frame.streamGeneration > this.activeGeneration) {
       const preservedPosSec =
-        this.activeGeneration > 0 && this.audio && Number.isFinite(this.audio.currentTime)
+        !this.hasExplicitTransitionTarget &&
+        this.activeGeneration > 0 &&
+        this.audio &&
+        Number.isFinite(this.audio.currentTime)
           ? Math.max(this.basePositionSec, this.audio.currentTime)
           : this.basePositionSec;
       this.resetStream(frame.streamGeneration, preservedPosSec);
@@ -1026,7 +1036,10 @@ export class MsePlayer implements IAudioFrameConsumer {
       frame.isDiscontinuity || (frame.flags & AudioFrameFlags.Discontinuity) !== 0;
     if (isDiscontinuity && !isInit) {
       const preservedPosSec =
-        this.audio && Number.isFinite(this.audio.currentTime)
+        !this.hasExplicitTransitionTarget &&
+        this.hasAppendedMedia &&
+        this.audio &&
+        Number.isFinite(this.audio.currentTime)
           ? Math.max(this.basePositionSec, this.audio.currentTime)
           : this.basePositionSec;
       this.handleDiscontinuity(frame.streamGeneration, preservedPosSec);
@@ -1048,6 +1061,7 @@ export class MsePlayer implements IAudioFrameConsumer {
       this.bufferManager.setTimestampOffset(this.basePositionSec);
     } else {
       this.hasAppendedMedia = true;
+      this.hasExplicitTransitionTarget = false;
     }
 
     // Copy to isolated ArrayBuffer
