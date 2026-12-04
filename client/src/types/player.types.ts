@@ -21,6 +21,7 @@ export type AudioEngineType = 'mse' | 'mms' | 'native-experimental' | 'unsupport
 export interface AudioMetadata {
   id?: string;
   trackId?: string;
+  canonicalTrackId?: string;
   title: string;
   artist: string;
   album?: string;
@@ -33,6 +34,7 @@ export interface AudioMetadata {
 
 export interface PlayerTelemetry {
   bufferedEndSec: number;
+  bufferedRanges?: Array<[number, number]>;
   currentPlayheadSec: number;
   driftSec: number;
   bufferHealthRatio: number;

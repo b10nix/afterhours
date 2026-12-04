@@ -74,6 +74,7 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
       return;
     }
 
+    const selectionIntent = mode === 'play' ? playbackService.beginSelectionIntent() : null;
     setResolvingId(song.id);
     try {
       const resolvedTrack = await discoveryApi.resolveTrack({
@@ -83,6 +84,9 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
       });
 
       if (mode === 'play') {
+        if (selectionIntent !== null && !playbackService.isSelectionIntentCurrent(selectionIntent)) {
+          return;
+        }
         const isCurrent =
           activeTrack &&
           (activeTrack.id === resolvedTrack.id ||
@@ -98,6 +102,9 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
         });
       }
     } catch (err: any) {
+      if (selectionIntent !== null && !playbackService.isSelectionIntentCurrent(selectionIntent)) {
+        return;
+      }
       setUnavailableIds((prev) => ({ ...prev, [song.id]: true }));
       addToast({
         type: 'error',
@@ -106,7 +113,9 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
           `No reliable playable recording found for "${song.title}".`,
       });
     } finally {
-      setResolvingId(null);
+      if (selectionIntent === null || playbackService.isSelectionIntentCurrent(selectionIntent)) {
+        setResolvingId(null);
+      }
     }
   };
 

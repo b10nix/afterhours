@@ -78,6 +78,16 @@ function isCanonicalUuid(id?: string | null): boolean {
 }
 
 let activeRequestId = 0;
+let activeSelectionIntentId = 0;
+let pendingTrackSelection: {
+  playbackGeneration: number;
+  trackId: string;
+  canonicalTrackId?: string;
+  isRoom: boolean;
+  preSelectionStreamGen: number;
+  inFlight: boolean;
+  awaitingStreamConfirmation: boolean;
+} | null = null;
 let jamSyncBindingsInitialized = false;
 let lastPreparedTransitionKey: string | null = null;
 let jamDriftInterval: ReturnType<typeof setInterval> | null = null;
@@ -329,6 +339,28 @@ export const playbackService = {
     return Boolean(getActiveRoomContext());
   },
 
+  beginSelectionIntent(): number {
+    activeSelectionIntentId += 1;
+    return activeSelectionIntentId;
+  },
+
+  isSelectionIntentCurrent(intentId: number): boolean {
+    return intentId === activeSelectionIntentId;
+  },
+
+  getPendingTrackSelection() {
+    return pendingTrackSelection;
+  },
+
+  confirmPendingTrackSelection(playbackGeneration: number): void {
+    if (
+      pendingTrackSelection &&
+      pendingTrackSelection.playbackGeneration === playbackGeneration
+    ) {
+      pendingTrackSelection.awaitingStreamConfirmation = false;
+    }
+  },
+
   /**
    * Leaves the active collaborative room cleanly without closing it for others
    * and restores Solo Listening Mode.
@@ -336,6 +368,8 @@ export const playbackService = {
   async leaveRoom(): Promise<void> {
     const activeRoom = useRoomStore.getState().room;
     activeRequestId += 1;
+    activeSelectionIntentId += 1;
+    pendingTrackSelection = null;
     lastPreparedTransitionKey = null;
     stopJamDriftMonitor();
     audioEngine.setJamModeSyncActive(false);
@@ -352,6 +386,7 @@ export const playbackService = {
     useUiStore.getState().setActiveRoom(null);
     useQueueStore.getState().clearQueue();
     usePlayerStore.getState().reset();
+    audioEngine.setClientPlaybackGeneration(usePlayerStore.getState().playbackGeneration);
 
     useUiStore.getState().addToast({
       type: 'info',
@@ -364,6 +399,8 @@ export const playbackService = {
    */
   handleJamTerminated(reasonMessage: string): void {
     activeRequestId += 1;
+    activeSelectionIntentId += 1;
+    pendingTrackSelection = null;
     lastPreparedTransitionKey = null;
     stopJamDriftMonitor();
     audioEngine.setJamModeSyncActive(false);
@@ -375,6 +412,7 @@ export const playbackService = {
     useUiStore.getState().setActiveRoom(null);
     useQueueStore.getState().clearQueue();
     usePlayerStore.getState().reset();
+    audioEngine.setClientPlaybackGeneration(usePlayerStore.getState().playbackGeneration);
     useUiStore.getState().addToast({
       type: 'info',
       message: reasonMessage,
@@ -519,6 +557,17 @@ export const playbackService = {
       typeof normalizedPayload.revision === 'number' ? normalizedPayload.revision : undefined;
     const isStrictlyOlder =
       incomingRev !== undefined && prevLastRev > 0 && incomingRev < prevLastRev;
+    const hasInFlightDifferentTrack = Boolean(
+      pendingTrackSelection?.inFlight &&
+        pendingTrackSelection.isRoom &&
+        normalizedPayload.trackId &&
+        normalizedPayload.trackId !== pendingTrackSelection.trackId &&
+        normalizedPayload.trackId !== pendingTrackSelection.canonicalTrackId &&
+        (incomingRev === undefined || incomingRev <= prevLastRev),
+    );
+    if (hasInFlightDifferentTrack) {
+      return false;
+    }
     const needsHydration =
       !isStrictlyOlder &&
       Boolean(normalizedPayload.trackId) &&
@@ -533,13 +582,23 @@ export const playbackService = {
 
     const effectiveStatus = normalizedPayload.status ?? normalizedPayload.state;
     const effectiveReason = normalizedPayload.reason;
+    const isTrackChanged = Boolean(
+      (!normalizedPayload.trackId && !normalizedPayload.title)
+        ? false
+        : !current ||
+            (normalizedPayload.trackId && current.trackId !== normalizedPayload.trackId) ||
+            (normalizedPayload.title && normalizedPayload.title !== current.title),
+    );
     const nextTitle = normalizedPayload.title || current?.title;
     const nextArtist = normalizedPayload.artist || current?.artist || 'Room DJ';
     const nextAlbum = normalizedPayload.album || current?.album || activeRoom?.title;
     const nextArtwork = normalizedPayload.coverUrl || current?.artworkUrl || undefined;
+    // Never inherit the previous track's duration onto a newly switched track
     const durationSec = normalizedPayload.durationMs
       ? Math.round(normalizedPayload.durationMs / 1000)
-      : current?.durationSec;
+      : isTrackChanged
+        ? undefined
+        : current?.durationSec;
 
     if (typeof normalizedPayload.diagnostics?.announcementLatencyMs === 'number') {
       usePlayerStore.getState().updateTelemetry({
@@ -569,24 +628,22 @@ export const playbackService = {
     const syncTrackMetadataIfChanged = () => {
       if (!normalizedPayload.trackId && !normalizedPayload.title) {
         if (!normalizedPayload.isPlaying && (effectiveStatus === 'idle' || effectiveStatus === 'stopped' || effectiveStatus === 'ended')) {
+          const resetGen = usePlayerStore.getState().beginTrackSelection(null, {
+            playbackState: 'idle',
+          });
+          audioEngine.setClientPlaybackGeneration(resetGen);
           audioEngine.setTrackMetadata(null);
           const remainingQueued = useQueueStore.getState().items.filter((q) => Boolean(q.queueItemId));
           useQueueStore.getState().setQueue(remainingQueued, -1);
-          usePlayerStore.getState().updateTelemetry({ currentPlayheadSec: 0, bufferedEndSec: 0, driftSec: 0 });
         }
         return;
       }
 
-      const isTrackChanged = Boolean(
-        !current ||
-          (normalizedPayload.trackId && current.trackId !== normalizedPayload.trackId) ||
-          (normalizedPayload.title && normalizedPayload.title !== current.title),
-      );
-
       if (isTrackChanged && nextTitle) {
-        audioEngine.setTrackMetadata({
+        const nextMeta = {
           id: normalizedPayload.trackId || normalizedPayload.track?.id || current?.id,
           trackId: normalizedPayload.trackId || normalizedPayload.track?.id || current?.trackId,
+          canonicalTrackId: current?.canonicalTrackId,
           title: nextTitle,
           artist: nextArtist,
           album: nextAlbum,
@@ -595,7 +652,23 @@ export const playbackService = {
           isLiveStream: false,
           provider: normalizedPayload.track?.externalProvider || current?.provider,
           externalId: normalizedPayload.track?.externalId || current?.externalId,
+        };
+        const isSameCanonicalPending = Boolean(
+          pendingTrackSelection &&
+            (pendingTrackSelection.inFlight || pendingTrackSelection.awaitingStreamConfirmation) &&
+            pendingTrackSelection.canonicalTrackId &&
+            (normalizedPayload.trackId === pendingTrackSelection.trackId ||
+              normalizedPayload.track?.id === pendingTrackSelection.trackId ||
+              current?.canonicalTrackId === pendingTrackSelection.canonicalTrackId),
+        );
+        if (pendingTrackSelection && (normalizedPayload.trackId === pendingTrackSelection.trackId || isSameCanonicalPending)) {
+          pendingTrackSelection.awaitingStreamConfirmation = false;
+        }
+        const nextGen = usePlayerStore.getState().beginTrackSelection(nextMeta, {
+          canonicalFallback: isSameCanonicalPending,
         });
+        audioEngine.setClientPlaybackGeneration(nextGen);
+        audioEngine.setTrackMetadata(nextMeta);
         if (!Array.isArray(payload.queue) && activeRoom?.id) {
           void this.fetchAndSyncRoomQueue(activeRoom.id);
         }
@@ -679,6 +752,7 @@ export const playbackService = {
           .getState()
           .setPlaybackState(
             normalizedPayload.transitionPhase === 'preparing' ? 'buffering' : 'loading',
+            usePlayerStore.getState().playbackGeneration,
           );
         return true;
       }
@@ -936,9 +1010,11 @@ export const playbackService = {
         provider: pbTrack?.externalProvider || current?.provider,
         externalId: pbTrack?.externalId || current?.externalId,
       });
-      playerState.updateTelemetry({ currentPlayheadSec: targetSec });
+      const handoffGen = usePlayerStore.getState().playbackGeneration;
+      audioEngine.setClientPlaybackGeneration(handoffGen);
+      playerState.updateTelemetry({ currentPlayheadSec: targetSec }, handoffGen);
       void audioEngine.prepareTransition(targetSec, true);
-      playerState.setPlaybackState('buffering');
+      playerState.setPlaybackState('buffering', handoffGen);
       await roomSocket.joinRoom(newRoom.id, { autoPlay: true, preserveTransition: true });
     } else if (handoffStatus === 'paused') {
       const targetSec = (newRoom.handoffResult?.basePositionMs ?? 0) / 1000;
@@ -973,8 +1049,8 @@ export const playbackService = {
       });
     } else {
       // Empty / idle personal player -> room starts cleanly idle with zero buffering spinner
-      audioEngine.resetSession(false);
       playerState.reset();
+      audioEngine.resetSession(false, usePlayerStore.getState().playbackGeneration);
       useQueueStore.getState().clearQueue();
       await roomSocket.joinRoom(newRoom.id, { autoPlay: false, preserveTransition: true });
     }
@@ -1014,8 +1090,8 @@ export const playbackService = {
       }
       this.applyAuthoritativeJamState(snapshot, { force: true, source: 'join_hydrate' });
     } else if (!hasActiveTrack) {
-      audioEngine.resetSession(false);
       playerStore.reset();
+      audioEngine.resetSession(false, usePlayerStore.getState().playbackGeneration);
       useQueueStore.getState().clearQueue();
     }
 
@@ -1085,6 +1161,7 @@ export const playbackService = {
   ): Promise<boolean> {
     const t0 = performance.now();
     const requestId = ++activeRequestId;
+    activeSelectionIntentId += 1;
     console.log(`[PlaybackService] [T0] User clicked play for "${track.title}" (reqId=${requestId})`);
 
     const { isAuthenticated, user, loginWithDev } = useAuthStore.getState();
@@ -1145,7 +1222,7 @@ export const playbackService = {
     }
 
     const currentUser = useAuthStore.getState().user;
-    if (!currentUser) {
+    if (!currentUser || requestId !== activeRequestId) {
       return false;
     }
 
@@ -1173,25 +1250,11 @@ export const playbackService = {
       return this.addToQueue(track, roomCtx.room.id);
     }
 
-    // 4. Stop any previous audio immediately, clear buffer, and unlock AudioContext during user gesture
-    // In Jam Mode stay paused until coordinated startAtServerMs is received; in Personal Mode play on ready.
-    stopJamDriftMonitor();
-    audioEngine.setJamModeSyncActive(Boolean(roomCtx));
-    void audioEngine.prepareTransition(0, !roomCtx);
-
-    // 4. OPTIMISTIC IMMEDIATE UI ACKNOWLEDGMENT [T1]
-    // Acknowledge the track immediately in MiniPlayer, FullPlayer, and store without waiting for network
-    usePlayerStore.getState().setPlaybackError(null);
-    usePlayerStore.getState().updateTelemetry({
-      currentPlayheadSec: 0,
-      bufferedEndSec: 0,
-      driftSec: 0,
-      bufferHealthRatio: 0,
-    });
-    audioEngine.setIsDevStream(false);
-    audioEngine.setTrackMetadata({
+    // 4. Create new client track-selection generation & reset UI progress/buffer/seeking atomically [T1]
+    const trackMeta = {
       id: track.id,
       trackId: track.id,
+      canonicalTrackId: track.canonicalTrackId,
       title: track.title,
       artist: artistName,
       album: albumTitle || (roomCtx ? roomCtx.room.title : 'Personal Library'),
@@ -1200,8 +1263,28 @@ export const playbackService = {
       isLiveStream: false,
       provider: track.provider || undefined,
       externalId: track.externalId || undefined,
+    };
+    const preSelectionStreamGen = Math.max(0, audioEngine.getDiagnostics().activeGeneration ?? 0);
+    const playbackGen = usePlayerStore.getState().beginTrackSelection(trackMeta, {
+      playbackState: 'loading',
     });
-    usePlayerStore.getState().setPlaybackState('loading');
+    pendingTrackSelection = {
+      playbackGeneration: playbackGen,
+      trackId: track.id,
+      canonicalTrackId: track.canonicalTrackId,
+      isRoom: Boolean(roomCtx),
+      preSelectionStreamGen,
+      inFlight: true,
+      awaitingStreamConfirmation: true,
+    };
+
+    // Stop previous audio immediately, clear buffers, and bind client generation to audio engine
+    stopJamDriftMonitor();
+    audioEngine.setClientPlaybackGeneration(playbackGen);
+    audioEngine.setJamModeSyncActive(Boolean(roomCtx));
+    void audioEngine.prepareTransition(0, !roomCtx, playbackGen);
+    audioEngine.setIsDevStream(false);
+    audioEngine.setTrackMetadata(trackMeta);
     console.log(`[PlaybackService] [T1] Selection acknowledged in UI at +${Math.round(performance.now() - t0)}ms`);
 
     // 5. Queue Context Synchronization (Solo Mode sets context; Room Mode preserves collaborative queue)
@@ -1273,9 +1356,15 @@ export const playbackService = {
         console.log(`[PlaybackService] [T2] Room startPlayback at +${Math.round(performance.now() - t0)}ms`);
         await roomsApi.startPlayback(roomCtx.room.id, playbackPayload);
 
-        if (requestId !== activeRequestId) {
+        if (
+          requestId !== activeRequestId ||
+          playbackGen !== usePlayerStore.getState().playbackGeneration
+        ) {
           console.log(`[PlaybackService] Stale room playback request discarded (reqId=${requestId})`);
           return false;
+        }
+        if (pendingTrackSelection?.playbackGeneration === playbackGen) {
+          pendingTrackSelection.inFlight = false;
         }
 
         addToast({
@@ -1285,9 +1374,19 @@ export const playbackService = {
 
         return true;
       } catch (err: any) {
-        if (requestId !== activeRequestId) return false;
+        if (
+          requestId !== activeRequestId ||
+          playbackGen !== usePlayerStore.getState().playbackGeneration
+        ) {
+          return false;
+        }
+        if (pendingTrackSelection?.playbackGeneration === playbackGen) {
+          pendingTrackSelection.inFlight = false;
+          pendingTrackSelection.awaitingStreamConfirmation = false;
+        }
         if (isConflictError(err)) {
           const fresh = await roomsApi.getJamState(roomCtx.room.id).catch(() => null);
+          if (playbackGen !== usePlayerStore.getState().playbackGeneration) return false;
           if (fresh) {
             this.applyAuthoritativeJamState(fresh, { force: true, source: 'conflict_resync' });
           }
@@ -1297,8 +1396,8 @@ export const playbackService = {
         console.error('[PlaybackService] Room playback request failed:', err);
         audioEngine.stop();
         const errorMessage = extractApiErrorMessage(err, 'Failed to start room playback.');
-        usePlayerStore.getState().setPlaybackError(errorMessage);
-        usePlayerStore.getState().setPlaybackState('error');
+        usePlayerStore.getState().setPlaybackError(errorMessage, playbackGen);
+        usePlayerStore.getState().setPlaybackState('error', playbackGen);
         addToast({
           type: 'error',
           message: errorMessage,
@@ -1320,15 +1419,24 @@ export const playbackService = {
         await personalPlaybackApi.startPlayback(track.id);
       }
 
-      if (requestId !== activeRequestId) {
+      if (
+        requestId !== activeRequestId ||
+        playbackGen !== usePlayerStore.getState().playbackGeneration
+      ) {
         console.log(`[PlaybackService] Stale personal playback request discarded (reqId=${requestId})`);
         return false;
       }
 
       await roomSocket.joinPersonalSession(currentUser.id);
 
-      if (requestId !== activeRequestId) {
+      if (
+        requestId !== activeRequestId ||
+        playbackGen !== usePlayerStore.getState().playbackGeneration
+      ) {
         return false;
+      }
+      if (pendingTrackSelection?.playbackGeneration === playbackGen) {
+        pendingTrackSelection.inFlight = false;
       }
 
       console.log(`[PlaybackService] Personal playback connected at +${Math.round(performance.now() - t0)}ms`);
@@ -1342,12 +1450,21 @@ export const playbackService = {
 
       return true;
     } catch (err: any) {
-      if (requestId !== activeRequestId) return false;
+      if (
+        requestId !== activeRequestId ||
+        playbackGen !== usePlayerStore.getState().playbackGeneration
+      ) {
+        return false;
+      }
+      if (pendingTrackSelection?.playbackGeneration === playbackGen) {
+        pendingTrackSelection.inFlight = false;
+        pendingTrackSelection.awaitingStreamConfirmation = false;
+      }
       console.error('[PlaybackService] Personal playback request failed:', err);
       audioEngine.stop();
       const errorMessage = extractApiErrorMessage(err, 'Failed to start personal playback.');
-      usePlayerStore.getState().setPlaybackError(errorMessage);
-      usePlayerStore.getState().setPlaybackState('error');
+      usePlayerStore.getState().setPlaybackError(errorMessage, playbackGen);
+      usePlayerStore.getState().setPlaybackState('error', playbackGen);
       addToast({
         type: 'error',
         message: errorMessage,
@@ -1413,6 +1530,7 @@ export const playbackService = {
     navigate?: (path: string) => void,
     options?: { shuffle?: boolean },
   ): Promise<boolean> {
+    const selectionIntent = this.beginSelectionIntent();
     const { addToast } = useUiStore.getState();
     const mapped = (rawTracks || []).map(toPlayableTrackFromCatalog);
 
@@ -1435,9 +1553,15 @@ export const playbackService = {
     >();
     if (unresolvedIds.length > 0) {
       for (let i = 0; i < unresolvedIds.length; i += 20) {
+        if (!this.isSelectionIntentCurrent(selectionIntent)) {
+          return false;
+        }
         const chunk = unresolvedIds.slice(i, i + 20);
         try {
           const batch = await catalogApi.resolveCanonicalBatch(chunk);
+          if (!this.isSelectionIntentCurrent(selectionIntent)) {
+            return false;
+          }
           for (const item of batch.results || []) {
             resolutionMap.set(item.canonicalTrackId, item);
           }
@@ -1445,6 +1569,10 @@ export const playbackService = {
           // Best-effort batch resolution; already-playable tracks still proceed
         }
       }
+    }
+
+    if (!this.isSelectionIntentCurrent(selectionIntent)) {
+      return false;
     }
 
     const enriched = mapped.map((t) => {
@@ -1513,6 +1641,9 @@ export const playbackService = {
 
     if (started && roomCtx && ordered.length > 1) {
       for (const nextItem of ordered.slice(1, 20)) {
+        if (!this.isSelectionIntentCurrent(selectionIntent)) {
+          break;
+        }
         await this.addToQueue(nextItem, roomCtx.room.id, { position: 'end' });
       }
     }
@@ -1523,6 +1654,7 @@ export const playbackService = {
    * Play next track in queue or Jam (atomic single-endpoint skip in Jam mode)
    */
   async playNext(): Promise<boolean> {
+    this.beginSelectionIntent();
     const roomCtx = getActiveRoomContext();
 
     if (roomCtx) {
@@ -1557,6 +1689,7 @@ export const playbackService = {
    * Play previous track (atomic server navigation in Jam mode; personal history/restart otherwise)
    */
   async playPrevious(): Promise<boolean> {
+    this.beginSelectionIntent();
     const roomCtx = getActiveRoomContext();
 
     if (roomCtx) {
@@ -1610,14 +1743,16 @@ export const playbackService = {
     const currentTrack = usePlayerStore.getState().currentTrack;
     if (!currentTrack) return false;
 
+    const currentGen = usePlayerStore.getState().playbackGeneration;
     const roomCtx = getActiveRoomContext();
 
     if (roomCtx) {
       try {
         stopJamDriftMonitor();
         audioEngine.setJamModeSyncActive(true);
-        void audioEngine.prepareTransition(targetSec, false);
-        usePlayerStore.getState().setPlaybackState('buffering');
+        usePlayerStore.getState().setSeeking(true, currentGen);
+        void audioEngine.prepareTransition(targetSec, false, currentGen);
+        usePlayerStore.getState().setPlaybackState('buffering', currentGen);
         await roomsApi.seekPlayback(
           roomCtx.room.id,
           targetMs,
@@ -1625,8 +1760,11 @@ export const playbackService = {
         );
         return true;
       } catch (err: any) {
+        usePlayerStore.getState().setSeeking(false, currentGen);
+        if (currentGen !== usePlayerStore.getState().playbackGeneration) return false;
         if (isConflictError(err)) {
           const fresh = await roomsApi.getJamState(roomCtx.room.id).catch(() => null);
+          if (currentGen !== usePlayerStore.getState().playbackGeneration) return false;
           if (fresh) this.applyAuthoritativeJamState(fresh, { force: true, source: 'conflict_resync' });
           useUiStore.getState().addToast({ type: 'info', message: 'Jam state synced with latest update.' });
           return false;
@@ -1636,17 +1774,29 @@ export const playbackService = {
           message: extractApiErrorMessage(err, 'Failed to seek Jam playback.'),
         });
         console.warn('[PlaybackService] Room seek failed:', err);
+        const msg = extractApiErrorMessage(err, 'Failed to seek Jam playback.');
+        usePlayerStore.getState().setSeeking(false, currentGen);
+        usePlayerStore.getState().setPlaybackError(msg, currentGen);
+        usePlayerStore.getState().setPlaybackState('error', currentGen);
         return false;
       }
     }
 
     // In personal listening mode, use dedicated seek endpoint
     try {
-      void audioEngine.prepareTransition(targetSec, true);
-      usePlayerStore.getState().setPlaybackState('buffering');
+      usePlayerStore.getState().setSeeking(true, currentGen);
+      void audioEngine.prepareTransition(targetSec, true, currentGen);
+      usePlayerStore.getState().setPlaybackState('buffering', currentGen);
       await personalPlaybackApi.seekPlayback(targetMs);
       return true;
     } catch (err: any) {
+      usePlayerStore.getState().setSeeking(false, currentGen);
+      if (currentGen === usePlayerStore.getState().playbackGeneration) {
+        const msg = extractApiErrorMessage(err, 'Failed to seek playback.');
+        usePlayerStore.getState().setPlaybackError(msg, currentGen);
+        usePlayerStore.getState().setPlaybackState('error', currentGen);
+        useUiStore.getState().addToast({ type: 'error', message: msg });
+      }
       console.warn('[PlaybackService] Personal seek failed:', err);
       return false;
     }
@@ -2017,6 +2167,7 @@ export const playbackService = {
    * Atomically plays a specific item clicked inside FullPlayer's Up Next queue.
    */
   async playRoomQueueItem(item: QueueItem): Promise<boolean> {
+    this.beginSelectionIntent();
     const roomCtx = getActiveRoomContext();
     if (roomCtx) {
       if (item.queueItemId) {
@@ -2104,7 +2255,12 @@ export const playbackService = {
    * Toggles between play and pause authoritatively (collaborative for Jam Host & Guest)
    */
   async togglePlayPause(): Promise<void> {
-    const { playbackState, currentTrack, isAutoplayBlocked } = usePlayerStore.getState();
+    const {
+      playbackState,
+      currentTrack,
+      isAutoplayBlocked,
+      playbackGeneration: currentGen,
+    } = usePlayerStore.getState();
     if (isAutoplayBlocked && playbackState !== 'error') {
       await this.resumeBlockedAudio();
       return;
@@ -2126,13 +2282,13 @@ export const playbackService = {
           activeRequestId += 1;
           stopJamDriftMonitor();
           audioEngine.pause();
-          usePlayerStore.getState().setPlaybackState('paused');
+          usePlayerStore.getState().setPlaybackState('paused', currentGen);
           await roomsApi.pausePlayback(roomCtx.room.id, rev).catch(() => {});
         } else if (playbackState === 'paused') {
           const resumePosSec = usePlayerStore.getState().telemetry.currentPlayheadSec || 0;
           audioEngine.setJamModeSyncActive(true);
-          void audioEngine.prepareTransition(resumePosSec, false);
-          usePlayerStore.getState().setPlaybackState('buffering');
+          void audioEngine.prepareTransition(resumePosSec, false, currentGen);
+          usePlayerStore.getState().setPlaybackState('buffering', currentGen);
           await roomsApi.resumePlayback(roomCtx.room.id, rev);
         } else if (currentTrack && (currentTrack.trackId || currentTrack.id)) {
           await this.playTrack({
@@ -2141,15 +2297,17 @@ export const playbackService = {
           });
         }
       } catch (err: any) {
+        if (currentGen !== usePlayerStore.getState().playbackGeneration) return;
         if (isConflictError(err)) {
           const fresh = await roomsApi.getJamState(roomCtx.room.id).catch(() => null);
+          if (currentGen !== usePlayerStore.getState().playbackGeneration) return;
           if (fresh) this.applyAuthoritativeJamState(fresh, { force: true, source: 'conflict_resync' });
           useUiStore.getState().addToast({ type: 'info', message: 'Jam state synced with latest update.' });
           return;
         }
         const msg = extractApiErrorMessage(err, 'Room playback action failed.');
-        usePlayerStore.getState().setPlaybackError(msg);
-        usePlayerStore.getState().setPlaybackState('error');
+        usePlayerStore.getState().setPlaybackError(msg, currentGen);
+        usePlayerStore.getState().setPlaybackState('error', currentGen);
         useUiStore.getState().addToast({ type: 'error', message: msg });
       }
       return;
@@ -2160,28 +2318,30 @@ export const playbackService = {
         if (isPlaying || isActiveBuffering) {
           activeRequestId += 1;
           audioEngine.pause();
-          usePlayerStore.getState().setPlaybackState('paused');
+          usePlayerStore.getState().setPlaybackState('paused', currentGen);
           await personalPlaybackApi.pausePlayback().catch(() => {});
         } else if (playbackState === 'paused') {
           const resumePosSec = usePlayerStore.getState().telemetry.currentPlayheadSec || 0;
-          void audioEngine.prepareTransition(resumePosSec, true);
-          usePlayerStore.getState().setPlaybackState('buffering');
+          void audioEngine.prepareTransition(resumePosSec, true, currentGen);
+          usePlayerStore.getState().setPlaybackState('buffering', currentGen);
           await personalPlaybackApi.resumePlayback();
         } else if (currentTrack) {
           const targetId = currentTrack.trackId || currentTrack.id;
           const resumePosSec = usePlayerStore.getState().telemetry.currentPlayheadSec || 0;
-          void audioEngine.prepareTransition(resumePosSec, true);
+          void audioEngine.prepareTransition(resumePosSec, true, currentGen);
           await personalPlaybackApi.resumePlayback().catch(async () => {
+            if (currentGen !== usePlayerStore.getState().playbackGeneration) return;
             if (targetId) {
-              void audioEngine.prepareTransition(0, true);
+              void audioEngine.prepareTransition(0, true, currentGen);
               await personalPlaybackApi.startPlayback(targetId);
             }
           });
         }
       } catch (err: any) {
+        if (currentGen !== usePlayerStore.getState().playbackGeneration) return;
         const msg = extractApiErrorMessage(err, 'Playback action failed.');
-        usePlayerStore.getState().setPlaybackError(msg);
-        usePlayerStore.getState().setPlaybackState('error');
+        usePlayerStore.getState().setPlaybackError(msg, currentGen);
+        usePlayerStore.getState().setPlaybackState('error', currentGen);
         useUiStore.getState().addToast({ type: 'error', message: msg });
       }
     }

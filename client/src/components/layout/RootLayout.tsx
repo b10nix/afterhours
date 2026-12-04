@@ -87,9 +87,13 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
     }
 
     if (trackId) {
+      const selectionIntent = playbackService.beginSelectionIntent();
       catalogApi
         .getTrack(trackId)
         .then((track) => {
+          if (!playbackService.isSelectionIntentCurrent(selectionIntent)) {
+            return;
+          }
           if (!track) {
             useUiStore.getState().addToast({
               type: 'info',
@@ -100,6 +104,9 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
           return playbackService.playTrack(track);
         })
         .catch(() => {
+          if (!playbackService.isSelectionIntentCurrent(selectionIntent)) {
+            return;
+          }
           useUiStore.getState().addToast({
             type: 'error',
             message: 'Shared track could not be loaded.',
@@ -206,7 +213,7 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
             return;
           }
 
-          // Reject stale Personal Playback WS snapshots from superseded stream generations
+          // Reject stale Personal Playback WS snapshots from superseded stream generations or prior tracks
           const activeGen = audioEngine.getDiagnostics().activeGeneration;
           if (
             typeof payload.streamGeneration === 'number' &&
@@ -216,21 +223,64 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
             return;
           }
 
+          const pendingSelection = playbackService.getPendingTrackSelection();
+          if (
+            pendingSelection &&
+            !pendingSelection.isRoom &&
+            (pendingSelection.inFlight || pendingSelection.awaitingStreamConfirmation)
+          ) {
+            if (
+              payload.trackId &&
+              payload.trackId !== pendingSelection.trackId &&
+              payload.trackId !== pendingSelection.canonicalTrackId
+            ) {
+              return;
+            }
+            if (
+              !payload.trackId &&
+              typeof payload.streamGeneration === 'number' &&
+              pendingSelection.preSelectionStreamGen > 0 &&
+              payload.streamGeneration <= pendingSelection.preSelectionStreamGen
+            ) {
+              return;
+            }
+            if (
+              (payload.trackId &&
+                (payload.trackId === pendingSelection.trackId ||
+                  payload.trackId === pendingSelection.canonicalTrackId)) ||
+              (typeof payload.streamGeneration === 'number' &&
+                payload.streamGeneration > pendingSelection.preSelectionStreamGen)
+            ) {
+              playbackService.confirmPendingTrackSelection(pendingSelection.playbackGeneration);
+            }
+          }
+
+          const currentTrack = usePlayerStore.getState().currentTrack;
+          const activeClientGen = usePlayerStore.getState().playbackGeneration;
+
         // Personal listening mode remains isolated from Jam state
         if (!payload.isPlaying) {
+          if (
+            payload.trackId &&
+            currentTrack?.trackId &&
+            payload.trackId !== currentTrack.trackId &&
+            payload.trackId !== currentTrack.canonicalTrackId
+          ) {
+            return;
+          }
           if (payload.reason === 'error' || payload.state === 'error') {
-            usePlayerStore.getState().setPlaybackError(payload.error || 'Playback failed');
-            usePlayerStore.getState().setPlaybackState('error');
+            usePlayerStore.getState().setPlaybackError(payload.error || 'Playback failed', activeClientGen);
+            usePlayerStore.getState().setPlaybackState('error', activeClientGen);
             return;
           }
           if (payload.reason === 'paused' || payload.state === 'paused') {
             audioEngine.pause();
-            usePlayerStore.getState().setPlaybackState('paused');
+            usePlayerStore.getState().setPlaybackState('paused', activeClientGen);
             return;
           }
           if (payload.reason === 'stopped' || payload.state === 'stopped') {
             audioEngine.stop();
-            usePlayerStore.getState().setPlaybackState('idle');
+            usePlayerStore.getState().setPlaybackState('idle', activeClientGen);
             return;
           }
           // Only genuine natural track completion ('ended') advances the queue!
@@ -255,9 +305,17 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
                   current?.externalId &&
                   (current.provider === 'youtube' || /^[a-zA-Z0-9_-]{11}$/.test(current.externalId))
                 ) {
+                  const endedClientGen = activeClientGen;
+                  const relatedIntent = playbackService.beginSelectionIntent();
                   void searchApi
                     .getRelated(current.externalId, 5)
                     .then((res) => {
+                      if (
+                        endedClientGen !== usePlayerStore.getState().playbackGeneration ||
+                        !playbackService.isSelectionIntentCurrent(relatedIntent)
+                      ) {
+                        return;
+                      }
                       const candidate = res.tracks?.find(
                         (t) => t.isPlayable && t.externalId !== current.externalId,
                       );
@@ -273,89 +331,102 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
                           isPlayable: candidate.isPlayable,
                         });
                       } else {
-                        usePlayerStore.getState().setPlaybackState('idle');
+                        usePlayerStore.getState().setPlaybackState('idle', endedClientGen);
                       }
                     })
                     .catch(() => {
-                      usePlayerStore.getState().setPlaybackState('idle');
+                      usePlayerStore.getState().setPlaybackState('idle', endedClientGen);
                     });
                   return;
                 }
               }
-              usePlayerStore.getState().setPlaybackState('idle');
+              usePlayerStore.getState().setPlaybackState('idle', activeClientGen);
             } else {
-              usePlayerStore.getState().setPlaybackState('idle');
+              usePlayerStore.getState().setPlaybackState('idle', activeClientGen);
             }
             return;
           }
           // Fallback inactive state without advancing queue
-          usePlayerStore.getState().setPlaybackState('idle');
+          usePlayerStore.getState().setPlaybackState('idle', activeClientGen);
         } else {
-          if (typeof payload.basePositionMs === 'number') {
-            audioEngine.setBasePosition(payload.basePositionMs / 1000);
-          }
-          if (!audioEngine.getDiagnostics().wantPlay) {
-            void audioEngine.play();
-          }
           const current = usePlayerStore.getState().currentTrack;
           const activeRoom = useRoomStore.getState().room;
           const nextTitle = payload.title || current?.title;
           const nextArtist = payload.artist || current?.artist || 'Room DJ';
           const nextAlbum = payload.album || current?.album || activeRoom?.title;
           const nextArtwork = payload.coverUrl || current?.artworkUrl;
-          const durationSec = payload.durationMs ? Math.round(payload.durationMs / 1000) : current?.durationSec;
           const isTrackChanged = Boolean(
             !current ||
-            (payload.trackId && current.trackId !== payload.trackId) ||
+            (payload.trackId &&
+              current.trackId !== payload.trackId &&
+              current.canonicalTrackId !== payload.trackId) ||
             (payload.title && payload.title !== current.title),
           );
+          const durationSec = payload.durationMs
+            ? Math.round(payload.durationMs / 1000)
+            : isTrackChanged
+              ? undefined
+              : current?.durationSec;
 
           if (isTrackChanged && nextTitle) {
-            usePlayerStore.getState().updateTelemetry({
-              currentPlayheadSec: 0,
-              bufferedEndSec: 0,
-              driftSec: 0,
-              bufferHealthRatio: 0,
-            });
-            audioEngine.setTrackMetadata({
+            const nextMeta = {
               id: payload.trackId || current?.id,
               trackId: payload.trackId || current?.trackId,
+              canonicalTrackId: current?.canonicalTrackId,
               title: nextTitle,
               artist: nextArtist,
               album: nextAlbum,
               artworkUrl: nextArtwork,
               durationSec,
+            };
+            const nextGen = usePlayerStore.getState().beginTrackSelection(nextMeta, {
+              playbackState: 'loading',
             });
+            audioEngine.setClientPlaybackGeneration(nextGen);
+            const targetBase = typeof payload.basePositionMs === 'number' ? payload.basePositionMs / 1000 : 0;
+            void audioEngine.prepareTransition(targetBase, true, nextGen);
+            audioEngine.setTrackMetadata(nextMeta);
             if (!roomSocket.isPersonal() && activeRoom?.id) {
               void playbackService.fetchAndSyncRoomQueue(activeRoom.id);
             }
-          } else if (current) {
-            const hasIdDrift = Boolean(
-              payload.trackId && (current.id !== payload.trackId || current.trackId !== payload.trackId),
-            );
-            if (hasIdDrift || (!current.durationSec && durationSec)) {
-              usePlayerStore.getState().setCurrentTrack({
-                ...current,
-                id: payload.trackId || current.id,
-                trackId: payload.trackId || current.trackId,
-                durationSec,
-              });
-              const currentId = current.id || current.trackId;
-              if (payload.trackId && currentId) {
-                useQueueStore.getState().updateItem(currentId, {
-                  id: payload.trackId,
+          } else {
+            if (typeof payload.basePositionMs === 'number') {
+              audioEngine.setBasePosition(payload.basePositionMs / 1000);
+            }
+            if (!audioEngine.getDiagnostics().wantPlay) {
+              void audioEngine.play();
+            }
+            if (current) {
+              const hasIdDrift = Boolean(
+                payload.trackId && (current.id !== payload.trackId || current.trackId !== payload.trackId),
+              );
+              const missingArtwork = Boolean(nextArtwork && !current.artworkUrl);
+              if (hasIdDrift || (!current.durationSec && durationSec) || missingArtwork) {
+                usePlayerStore.getState().setCurrentTrack({
+                  ...current,
+                  id: payload.trackId || current.id,
+                  trackId: payload.trackId || current.trackId,
+                  artworkUrl: nextArtwork ?? current.artworkUrl,
                   durationSec,
-                  durationMs: payload.durationMs ?? undefined,
                 });
+                const currentId = current.id || current.trackId;
+                if (payload.trackId && currentId) {
+                  useQueueStore.getState().updateItem(currentId, {
+                    id: payload.trackId,
+                    durationSec,
+                    durationMs: payload.durationMs ?? undefined,
+                  });
+                }
               }
             }
           }
+          const finalClientGen = usePlayerStore.getState().playbackGeneration;
           if (usePlayerStore.getState().isAutoplayBlocked || audioEngine.isAutoplayBlocked()) {
             if (usePlayerStore.getState().playbackState !== 'paused') {
-              usePlayerStore.getState().setPlaybackState('paused');
+              usePlayerStore.getState().setPlaybackState('paused', finalClientGen);
             }
           } else if (usePlayerStore.getState().playbackState !== 'playing') {
-            usePlayerStore.getState().setPlaybackState('playing');
+            usePlayerStore.getState().setPlaybackState('playing', finalClientGen);
           }
         }
       }

@@ -250,14 +250,21 @@ export const TrackActionSheet: React.FC<TrackActionSheetProps> = ({
   };
 
   const handleStartJam = async () => {
+    const selectionIntent = playbackService.beginSelectionIntent();
     setBusyAction('jam');
     try {
       const target = await resolveTrack();
+      if (!playbackService.isSelectionIntentCurrent(selectionIntent)) {
+        onClose();
+        return;
+      }
       onClose();
       await playbackService.playTrack(target, navigate);
       navigate('/rooms');
     } catch (err: any) {
-      addToast({ type: 'error', message: err?.message || 'Unable to start Jam.' });
+      if (playbackService.isSelectionIntentCurrent(selectionIntent)) {
+        addToast({ type: 'error', message: err?.message || 'Unable to start Jam.' });
+      }
     } finally {
       setBusyAction(null);
     }

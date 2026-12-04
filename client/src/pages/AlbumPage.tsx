@@ -136,6 +136,7 @@ export const AlbumPage: React.FC<AlbumPageProps> = ({
   };
 
   const handlePlayTrack = async (rawTrack: TrackDto) => {
+    const selectionIntent = playbackService.beginSelectionIntent();
     const track = getEffectiveTrack(rawTrack);
     const key = track.canonicalTrackId || track.id;
     let playable = toPlayableTrackFromCatalog(track);
@@ -166,6 +167,10 @@ export const AlbumPage: React.FC<AlbumPageProps> = ({
           return next;
         });
       }
+    }
+
+    if (!playbackService.isSelectionIntentCurrent(selectionIntent)) {
+      return;
     }
 
     if (playable.isPlayable === false) {

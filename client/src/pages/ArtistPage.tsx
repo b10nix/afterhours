@@ -190,6 +190,7 @@ export const ArtistPage: React.FC<ArtistPageProps> = ({
   };
 
   const handlePlayTrack = async (rawTrack: TrackDto) => {
+    const selectionIntent = playbackService.beginSelectionIntent();
     const track = getEffectiveTrack(rawTrack);
     const key = track.canonicalTrackId || track.id;
     let playable = toPlayableTrackFromCatalog(track);
@@ -220,6 +221,10 @@ export const ArtistPage: React.FC<ArtistPageProps> = ({
           return next;
         });
       }
+    }
+
+    if (!playbackService.isSelectionIntentCurrent(selectionIntent)) {
+      return;
     }
 
     if (playable.isPlayable === false) {

@@ -203,7 +203,7 @@ export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
           style={{ borderColor: 'var(--border-default)', color: 'var(--text-muted)' }}
         >
           <span className="font-editorial-serif italic">
-            {isSyncedFormat ? 'Tap any line to drift there' : 'Lyric reading mode'}
+            {isSyncedFormat ? 'Expand for full lyrics & seek' : 'Lyric reading mode'}
           </span>
           <span className="font-mono">LRC · Afterhours</span>
         </div>

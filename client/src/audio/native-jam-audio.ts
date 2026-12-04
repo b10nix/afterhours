@@ -32,10 +32,17 @@ export function isExperimentalNativeAudioEnabled(): boolean {
 }
 
 export interface NativeJamAudioCallbacks {
-  onPlaybackStateChange?: (state: PlaybackState) => void;
-  onDriftUpdate?: (bufferedEndSec: number, currentTimeSec: number) => void;
-  onAutoplayBlocked?: (error: Error) => void;
-  onAutoplayUnlocked?: () => void;
+  onPlaybackStateChange?: (state: PlaybackState, clientGeneration?: number) => void;
+  onDriftUpdate?: (
+    bufferedEndSec: number,
+    currentTimeSec: number,
+    clientGeneration?: number,
+    bufferedRanges?: Array<[number, number]>,
+  ) => void;
+  onDurationChange?: (durationSec: number, clientGeneration: number) => void;
+  onSeeked?: (clientGeneration: number) => void;
+  onAutoplayBlocked?: (error: Error, clientGeneration?: number) => void;
+  onAutoplayUnlocked?: (clientGeneration?: number) => void;
   onTransitionReady?: (info: { transitionId: string; generation: number; bufferedSec: number }) => void;
   onFallbackRequired?: (reason: string) => void;
   onScheduledStartExecuted?: (info: {
@@ -52,6 +59,8 @@ export class NativeJamAudioPlayer {
   private callbacks: NativeJamAudioCallbacks = {};
   private active = false;
   private activeGeneration = -1;
+  private clientGeneration = 0;
+  private suppressPauseEvent = false;
   private pendingTransitionId: string | null = null;
   private reportedReadyKey: string | null = null;
   private wantPlay = false;
@@ -112,31 +121,55 @@ export class NativeJamAudioPlayer {
 
     audio.addEventListener('playing', () => {
       if (!this.active) return;
+      this.suppressPauseEvent = false;
       if (this.autoplayBlocked) {
         this.autoplayBlocked = false;
-        this.callbacks.onAutoplayUnlocked?.();
+        this.callbacks.onAutoplayUnlocked?.(this.clientGeneration);
       }
-      this.callbacks.onPlaybackStateChange?.('playing');
+      this.callbacks.onPlaybackStateChange?.('playing', this.clientGeneration);
     });
 
     audio.addEventListener('pause', () => {
-      if (!this.active) return;
+      if (!this.active || this.suppressPauseEvent || audio.readyState < 1) return;
       if (!this.autoplayBlocked && this.wantPlay && audio.readyState < 3) {
-        this.callbacks.onPlaybackStateChange?.('buffering');
+        this.callbacks.onPlaybackStateChange?.('buffering', this.clientGeneration);
       } else {
-        this.callbacks.onPlaybackStateChange?.('paused');
+        this.callbacks.onPlaybackStateChange?.('paused', this.clientGeneration);
       }
     });
 
     audio.addEventListener('waiting', () => {
-      if (!this.active) return;
-      this.callbacks.onPlaybackStateChange?.('buffering');
+      if (!this.active || (!this.wantPlay && audio.readyState < 1)) return;
+      this.callbacks.onPlaybackStateChange?.('buffering', this.clientGeneration);
     });
 
-    audio.addEventListener('timeupdate', () => {
-      if (!this.active) return;
+    const emitTelemetry = () => {
+      if (!this.active || audio.readyState < 1) return;
       const end = resolveBufferedEndForPosition(audio.buffered, audio.currentTime);
-      this.callbacks.onDriftUpdate?.(end, audio.currentTime);
+      this.callbacks.onDriftUpdate?.(
+        end,
+        audio.currentTime,
+        this.clientGeneration,
+        this.getBufferedRanges(),
+      );
+    };
+
+    const emitDuration = () => {
+      if (!this.active || audio.readyState < 1) return;
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        this.callbacks.onDurationChange?.(audio.duration, this.clientGeneration);
+      }
+    };
+
+    audio.addEventListener('timeupdate', emitTelemetry);
+    audio.addEventListener('progress', emitTelemetry);
+    audio.addEventListener('loadedmetadata', emitDuration);
+    audio.addEventListener('durationchange', emitDuration);
+
+    audio.addEventListener('seeked', () => {
+      if (!this.active || audio.readyState < 1) return;
+      this.callbacks.onSeeked?.(this.clientGeneration);
+      emitTelemetry();
     });
 
     audio.addEventListener('canplay', () => {
@@ -154,27 +187,36 @@ export class NativeJamAudioPlayer {
     return audio;
   }
 
+  public setClientGeneration(generation: number): void {
+    this.clientGeneration = generation;
+  }
+
   public prepareTransition(params: {
     roomId: string;
     trackId: string;
     transitionId: string;
     generation: number;
     basePositionSec: number;
+    clientGeneration?: number;
   }): HTMLAudioElement {
     const audio = this.ensureAudioElement();
     this.clearScheduledStart();
+    if (typeof params.clientGeneration === 'number') {
+      this.clientGeneration = params.clientGeneration;
+    }
     this.active = true;
     this.activeGeneration = params.generation;
     this.pendingTransitionId = params.transitionId;
     this.reportedReadyKey = null;
     this.wantPlay = false;
     this.autoplayBlocked = false;
+    this.suppressPauseEvent = true;
     this.basePositionSec = Math.max(0, params.basePositionSec);
 
     if (!audio.paused) {
       audio.pause();
     }
-    this.callbacks.onPlaybackStateChange?.('loading');
+    this.callbacks.onPlaybackStateChange?.('loading', this.clientGeneration);
 
     const streamUrl = `/api/rooms/${encodeURIComponent(params.roomId)}/audio/stream?trackId=${encodeURIComponent(params.trackId)}&gen=${params.generation}`;
     audio.src = streamUrl;
@@ -223,9 +265,10 @@ export class NativeJamAudioPlayer {
     this.clearScheduledStart();
     this.wantPlay = true;
 
+    const capturedClientGen = this.clientGeneration;
     const executeStart = () => {
       this.scheduledStartTimer = null;
-      if (!this.active || !this.audio || !this.wantPlay) return;
+      if (capturedClientGen !== this.clientGeneration || !this.active || !this.audio || !this.wantPlay) return;
       const nowServerMs = params.getServerNowMs();
       const elapsedSec = Math.max(0, (nowServerMs - params.startAtServerMs) / 1000);
       const desired =
@@ -295,6 +338,7 @@ export class NativeJamAudioPlayer {
 
   public async unlockPlayback(targetPositionSec?: number): Promise<boolean> {
     if (!this.audio) return false;
+    const capturedClientGen = this.clientGeneration;
     this.autoplayBlocked = false;
     this.wantPlay = true;
     if (typeof targetPositionSec === 'number' && Number.isFinite(targetPositionSec)) {
@@ -306,34 +350,40 @@ export class NativeJamAudioPlayer {
     }
     try {
       await this.audio.play();
+      if (capturedClientGen !== this.clientGeneration || !this.active) {
+        return false;
+      }
       this.autoplayBlocked = false;
-      this.callbacks.onAutoplayUnlocked?.();
-      this.callbacks.onPlaybackStateChange?.('playing');
+      this.callbacks.onAutoplayUnlocked?.(capturedClientGen);
+      this.callbacks.onPlaybackStateChange?.('playing', capturedClientGen);
       return true;
     } catch (err) {
-      this.handlePlayRejection(err);
+      this.handlePlayRejection(err, capturedClientGen);
       return false;
     }
   }
 
   private safePlay(): void {
     if (!this.audio) return;
+    const capturedClientGen = this.clientGeneration;
     try {
       const p = this.audio.play();
       if (p && typeof p.then === 'function') {
         p.then(() => {
+          if (capturedClientGen !== this.clientGeneration || !this.active) return;
           if (this.autoplayBlocked) {
             this.autoplayBlocked = false;
-            this.callbacks.onAutoplayUnlocked?.();
+            this.callbacks.onAutoplayUnlocked?.(capturedClientGen);
           }
-        }).catch((err) => this.handlePlayRejection(err));
+        }).catch((err) => this.handlePlayRejection(err, capturedClientGen));
       }
     } catch (err) {
-      this.handlePlayRejection(err);
+      this.handlePlayRejection(err, capturedClientGen);
     }
   }
 
-  private handlePlayRejection(err: unknown): void {
+  private handlePlayRejection(err: unknown, capturedClientGen = this.clientGeneration): void {
+    if (capturedClientGen !== this.clientGeneration || !this.active) return;
     const errorObj = err instanceof Error ? err : new Error(String(err));
     const name = (errorObj as { name?: string }).name || '';
     const msg = errorObj.message || '';
@@ -342,8 +392,8 @@ export class NativeJamAudioPlayer {
       /notallowederror|didn't interact|user gesture|autoplay|play\(\) failed because/i.test(msg)
     ) {
       this.autoplayBlocked = true;
-      this.callbacks.onAutoplayBlocked?.(errorObj);
-      this.callbacks.onPlaybackStateChange?.('paused');
+      this.callbacks.onAutoplayBlocked?.(errorObj, capturedClientGen);
+      this.callbacks.onPlaybackStateChange?.('paused', capturedClientGen);
     }
   }
 
@@ -360,6 +410,7 @@ export class NativeJamAudioPlayer {
   }
 
   public pause(): void {
+    this.suppressPauseEvent = false;
     this.clearScheduledStart();
     this.wantPlay = false;
     this.autoplayBlocked = false;

@@ -17,6 +17,9 @@ export const CODEC_MIME_UNQUOTED = 'audio/mp4; codecs=mp4a.40.2';
 export interface MsePlayerCallbacks {
   onPlaybackStateChange?: (state: PlaybackState) => void;
   onDriftUpdate?: (driftSec: number, bufferedEndSec: number, currentTimeSec: number) => void;
+  onDurationChange?: (durationSec: number, clientGeneration: number) => void;
+  onCanPlay?: (clientGeneration: number) => void;
+  onSeeked?: (clientGeneration: number) => void;
   onError?: (error: Error) => void;
   onAutoplayBlocked?: (error: Error) => void;
   onAutoplayUnlocked?: () => void;
@@ -41,6 +44,8 @@ export class MsePlayer implements IAudioFrameConsumer {
 
   private activeGeneration = -1;
   private minAcceptedGeneration = 0;
+  private clientGeneration = 0;
+  private suppressPauseEvent = false;
   private hasInitSegment = false;
   private hasAppendedMedia = false;
   private wantPlay = false;
@@ -196,6 +201,14 @@ export class MsePlayer implements IAudioFrameConsumer {
     return this.activeGeneration;
   }
 
+  public getClientGeneration(): number {
+    return this.clientGeneration;
+  }
+
+  public setClientGeneration(generation: number): void {
+    this.clientGeneration = generation;
+  }
+
   public getBufferedRanges(): Array<[number, number]> {
     return this.bufferManager.getBufferedRanges();
   }
@@ -315,10 +328,14 @@ export class MsePlayer implements IAudioFrameConsumer {
       }
     }
 
+    const capturedClientGen = this.clientGeneration;
     try {
       const playPromise = this.audio.play();
       if (playPromise && typeof playPromise.then === 'function') {
         await playPromise;
+      }
+      if (capturedClientGen !== this.clientGeneration) {
+        return false;
       }
       this.autoplayBlocked = false;
       this.isBuffering = false;
@@ -327,33 +344,44 @@ export class MsePlayer implements IAudioFrameConsumer {
       this.callbacks.onPlaybackStateChange?.('playing');
       return true;
     } catch (err: unknown) {
-      this.handlePlayRejection(err, 'unlockPlayback');
+      if (capturedClientGen !== this.clientGeneration) {
+        return false;
+      }
+      this.handlePlayRejection(err, 'unlockPlayback', capturedClientGen);
       return false;
     }
   }
 
   private safePlayAudio(context: string): void {
     if (!this.audio) return;
+    const capturedClientGen = this.clientGeneration;
     try {
       const playPromise = this.audio.play();
       if (playPromise && typeof playPromise.then === 'function') {
         playPromise
           .then(() => {
+            if (capturedClientGen !== this.clientGeneration) return;
             if (this.autoplayBlocked) {
               this.autoplayBlocked = false;
               this.callbacks.onAutoplayUnlocked?.();
             }
           })
           .catch((err: unknown) => {
-            this.handlePlayRejection(err, context);
+            if (capturedClientGen !== this.clientGeneration) return;
+            this.handlePlayRejection(err, context, capturedClientGen);
           });
       }
     } catch (err: unknown) {
-      this.handlePlayRejection(err, context);
+      this.handlePlayRejection(err, context, capturedClientGen);
     }
   }
 
-  private handlePlayRejection(err: unknown, context: string): void {
+  private handlePlayRejection(
+    err: unknown,
+    context: string,
+    capturedClientGen: number = this.clientGeneration,
+  ): void {
+    if (capturedClientGen !== this.clientGeneration) return;
     const errorObj = err instanceof Error ? err : new Error(String(err));
     const name = (errorObj as { name?: string }).name || '';
     const msg = errorObj.message || '';
@@ -388,8 +416,16 @@ export class MsePlayer implements IAudioFrameConsumer {
    * Stops audio output immediately, invalidates older stream frames, and clears old buffered ranges
    * while locking the target timestampOffset before new fragments can append.
    */
-  public prepareTransition(targetPositionSec = 0, shouldPlay = true): void {
+  public prepareTransition(
+    targetPositionSec = 0,
+    shouldPlay = true,
+    clientGeneration?: number,
+  ): void {
     const safePos = Math.max(0, targetPositionSec);
+    if (typeof clientGeneration === 'number') {
+      this.clientGeneration = clientGeneration;
+    }
+    const capturedClientGen = this.clientGeneration;
     this.clearScheduledStart();
     this.pendingTransitionId = null;
     this.pendingTransitionGeneration = 0;
@@ -398,11 +434,12 @@ export class MsePlayer implements IAudioFrameConsumer {
     this.wantPlay = shouldPlay;
     this.isBuffering = shouldPlay;
     this.autoplayBlocked = false;
+    this.suppressPauseEvent = true;
     this.basePositionSec = safePos;
     this.hasInitSegment = false;
     this.hasAppendedMedia = false;
-    if (this.activeGeneration > 0) {
-      this.minAcceptedGeneration = this.activeGeneration + 1;
+    if (this.activeGeneration >= 0) {
+      this.minAcceptedGeneration = Math.max(this.minAcceptedGeneration, this.activeGeneration + 1);
     }
     if (this.audio) {
       if (!this.audio.paused) {
@@ -419,6 +456,7 @@ export class MsePlayer implements IAudioFrameConsumer {
       this.callbacks.onPlaybackStateChange?.('buffering');
     }
     void this.bufferManager.abortAndClear(safePos).then(() => {
+      if (capturedClientGen !== this.clientGeneration) return;
       if (this.audio && !this.hasAppendedMedia) {
         try {
           this.audio.currentTime = this.basePositionSec;
@@ -437,11 +475,16 @@ export class MsePlayer implements IAudioFrameConsumer {
     transitionId: string;
     generation: number;
     basePositionSec: number;
+    clientGeneration?: number;
   }): boolean {
     if (options.generation < this.minAcceptedGeneration) {
       return false;
     }
 
+    if (typeof options.clientGeneration === 'number') {
+      this.clientGeneration = options.clientGeneration;
+    }
+    const capturedClientGen = this.clientGeneration;
     const safePos = Math.max(0, options.basePositionSec);
     this.jamModeSyncActive = true;
     this.clearScheduledStart();
@@ -455,6 +498,7 @@ export class MsePlayer implements IAudioFrameConsumer {
     this.wantPlay = false;
     this.isBuffering = true;
     this.autoplayBlocked = false;
+    this.suppressPauseEvent = true;
     this.basePositionSec = safePos;
     this.activeGeneration = options.generation;
     this.minAcceptedGeneration = Math.max(this.minAcceptedGeneration, options.generation);
@@ -474,6 +518,7 @@ export class MsePlayer implements IAudioFrameConsumer {
     this.callbacks.onPlaybackStateChange?.('buffering');
 
     void this.bufferManager.abortAndClear(safePos).then(() => {
+      if (capturedClientGen !== this.clientGeneration) return;
       if (this.audio && !this.hasAppendedMedia) {
         try {
           this.audio.currentTime = this.basePositionSec;
@@ -515,9 +560,11 @@ export class MsePlayer implements IAudioFrameConsumer {
       this.minAcceptedGeneration = Math.max(this.minAcceptedGeneration, params.generation);
     }
 
+    const capturedClientGen = this.clientGeneration;
     const executeStart = () => {
       this.scheduledStartTimer = null;
       if (
+        capturedClientGen !== this.clientGeneration ||
         !this.wantPlay ||
         params.generation < this.minAcceptedGeneration ||
         params.generation < this.activeGeneration
@@ -636,11 +683,11 @@ export class MsePlayer implements IAudioFrameConsumer {
   /**
    * Resets generation tracking when switching between Room and Personal sessions.
    */
-  public resetSession(shouldPlay = false): void {
+  public resetSession(shouldPlay = false, clientGeneration?: number): void {
     this.jamModeSyncActive = false;
     this.activeGeneration = -1;
     this.minAcceptedGeneration = 0;
-    this.prepareTransition(0, shouldPlay);
+    this.prepareTransition(0, shouldPlay, clientGeneration);
   }
 
   public setCallbacks(callbacks: MsePlayerCallbacks): void {
@@ -701,7 +748,20 @@ export class MsePlayer implements IAudioFrameConsumer {
   }
 
   private bindAudioEvents(audio: HTMLAudioElement): void {
+    const isMediaReadyForEvents = () =>
+      this.hasInitSegment && this.hasAppendedMedia && !this.bufferManager.isResetting();
+
+    const emitValidDuration = () => {
+      if (!this.hasInitSegment || this.bufferManager.isResetting()) return;
+      const dur = audio.duration;
+      if (Number.isFinite(dur) && dur > 0) {
+        this.callbacks.onDurationChange?.(dur, this.clientGeneration);
+      }
+    };
+
     audio.addEventListener('playing', () => {
+      if (!isMediaReadyForEvents()) return;
+      this.suppressPauseEvent = false;
       this.clearStartupWatchdog();
       this.isBuffering = false;
       if (this.autoplayBlocked) {
@@ -720,6 +780,7 @@ export class MsePlayer implements IAudioFrameConsumer {
     });
 
     audio.addEventListener('pause', () => {
+      if (this.suppressPauseEvent || !isMediaReadyForEvents()) return;
       if (
         this.wantPlay &&
         !this.autoplayBlocked &&
@@ -732,6 +793,7 @@ export class MsePlayer implements IAudioFrameConsumer {
     });
 
     audio.addEventListener('waiting', () => {
+      if (!this.wantPlay && !isMediaReadyForEvents()) return;
       this.isBuffering = true;
       if (this.hasAppendedMedia && this.stallStartedAtMs === null) {
         const now = Date.now();
@@ -744,17 +806,45 @@ export class MsePlayer implements IAudioFrameConsumer {
     });
 
     audio.addEventListener('ended', () => {
+      if (!isMediaReadyForEvents()) return;
       this.isBuffering = false;
       this.callbacks.onPlaybackStateChange?.('idle');
     });
 
     audio.addEventListener('error', () => {
       this.callbacks.onPlaybackStateChange?.('error');
-      const err = audio.error ? new Error(`HTMLAudioElement error: ${audio.error.message}`) : new Error('Audio playback error');
+      const err = audio.error
+        ? new Error(`HTMLAudioElement error: ${audio.error.message}`)
+        : new Error('Audio playback error');
       this.callbacks.onError?.(err);
     });
 
     audio.addEventListener('timeupdate', () => {
+      if (!isMediaReadyForEvents()) return;
+      this.bufferManager.evaluateDrift();
+    });
+
+    audio.addEventListener('progress', () => {
+      if (!isMediaReadyForEvents()) return;
+      this.bufferManager.evaluateDrift();
+    });
+
+    audio.addEventListener('loadedmetadata', () => {
+      emitValidDuration();
+    });
+
+    audio.addEventListener('durationchange', () => {
+      emitValidDuration();
+    });
+
+    audio.addEventListener('canplay', () => {
+      if (!isMediaReadyForEvents()) return;
+      this.callbacks.onCanPlay?.(this.clientGeneration);
+    });
+
+    audio.addEventListener('seeked', () => {
+      if (!isMediaReadyForEvents()) return;
+      this.callbacks.onSeeked?.(this.clientGeneration);
       this.bufferManager.evaluateDrift();
     });
   }
@@ -839,6 +929,7 @@ export class MsePlayer implements IAudioFrameConsumer {
    * Pause the stream without discarding buffered data or resetting generation
    */
   public pause(): void {
+    this.suppressPauseEvent = false;
     this.clearScheduledStart();
     this.pendingTransitionId = null;
     this.resetPlaybackRate();
@@ -856,6 +947,7 @@ export class MsePlayer implements IAudioFrameConsumer {
    * Stop the stream
    */
   public stop(): void {
+    this.suppressPauseEvent = true;
     this.clearScheduledStart();
     this.pendingTransitionId = null;
     this.resetPlaybackRate();
@@ -986,8 +1078,10 @@ export class MsePlayer implements IAudioFrameConsumer {
     this.activeGeneration = generation;
     this.minAcceptedGeneration = Math.max(this.minAcceptedGeneration, generation);
 
+    const capturedClientGen = this.clientGeneration;
     // Abort active buffer append and evict stale ranges atomically with targetPos
     this.bufferManager.abortAndClear(targetPos).then(() => {
+      if (capturedClientGen !== this.clientGeneration) return;
       if (this.audio && !this.hasAppendedMedia) {
         try {
           this.audio.currentTime = this.basePositionSec;
@@ -1005,6 +1099,7 @@ export class MsePlayer implements IAudioFrameConsumer {
    * Reset stream (e.g. room rejoin, new stream generation)
    */
   public resetStream(generation: number, basePositionSec?: number): void {
+    const capturedClientGen = this.clientGeneration;
     const targetPos =
       typeof basePositionSec === 'number' ? Math.max(0, basePositionSec) : this.basePositionSec;
     this.basePositionSec = targetPos;
@@ -1019,6 +1114,7 @@ export class MsePlayer implements IAudioFrameConsumer {
       this.audio.pause();
     }
     void this.bufferManager.abortAndClear(targetPos).then(() => {
+      if (capturedClientGen !== this.clientGeneration) return;
       if (this.audio && !this.hasAppendedMedia) {
         try {
           this.audio.currentTime = this.basePositionSec;
@@ -1163,7 +1259,9 @@ export class MsePlayer implements IAudioFrameConsumer {
 
   private startStartupWatchdog(): void {
     this.clearStartupWatchdog();
+    const capturedClientGen = this.clientGeneration;
     this.startupWatchdogTimer = setTimeout(() => {
+      if (capturedClientGen !== this.clientGeneration) return;
       if (this.wantPlay && (!this.hasInitSegment || (this.sb && this.sb.buffered.length === 0))) {
         this.isBuffering = false;
         this.callbacks.onPlaybackStateChange?.('error');

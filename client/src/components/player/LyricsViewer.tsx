@@ -79,7 +79,7 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
   const [smoothPlayheadSec, setSmoothPlayheadSec] = useState(currentPlayheadSec);
 
   const containerRef = useRef<HTMLDivElement>(null);
-  const activeLineRef = useRef<HTMLButtonElement | null>(null);
+  const activeLineRef = useRef<HTMLElement | null>(null);
   const lookupSeqRef = useRef(0);
   const syncAnchorRef = useRef<{ baseSec: number; updatedAtMs: number }>({
     baseSec: currentPlayheadSec,
@@ -227,6 +227,16 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
     return findActiveLineIndex(resolved.segments, effectivePlayheadSec);
   }, [resolved, isSynced, effectivePlayheadSec]);
 
+  // Collapsed mode must remain completely non-scrollable with zero manual scroll state
+  useEffect(() => {
+    if (collapsed) {
+      setIsUserScrolled(false);
+      if (containerRef.current) {
+        containerRef.current.scrollTop = 0;
+      }
+    }
+  }, [collapsed]);
+
   // Auto-scroll active line cleanly inside scroll container unless user manually scrolled (disabled in collapsed mode)
   useEffect(() => {
     if (collapsed || !isSynced || isUserScrolled || activeLineIdx < 0) return;
@@ -285,6 +295,7 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
   };
 
   const handleSeekLine = (timeSec?: number) => {
+    if (collapsed) return;
     if (typeof timeSec !== 'number' || !Number.isFinite(timeSec)) return;
     const targetSec = Math.max(0, timeSec);
     setIsUserScrolled(false);
@@ -304,7 +315,7 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
     return (
       <div
         data-testid="lyrics-loading-state"
-        className="w-full h-64 sm:h-72 flex flex-col items-center justify-center gap-2.5 rounded-2xl border p-6"
+        className={`w-full ${collapsed ? 'h-64 sm:h-72' : heightClassName} flex flex-col items-center justify-center gap-2.5 rounded-2xl border p-6`}
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-default)',
@@ -321,7 +332,7 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
     return (
       <div
         data-testid="lyrics-error-state"
-        className="w-full h-64 sm:h-72 flex flex-col items-center justify-center gap-3 text-center rounded-2xl border p-6"
+        className={`w-full ${collapsed ? 'h-64 sm:h-72' : heightClassName} flex flex-col items-center justify-center gap-3 text-center rounded-2xl border p-6`}
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-default)',
@@ -353,7 +364,7 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
     return (
       <div
         data-testid="lyrics-unavailable-state"
-        className="w-full h-64 sm:h-72 flex flex-col items-center justify-center gap-3 text-center rounded-2xl border p-6"
+        className={`w-full ${collapsed ? 'h-64 sm:h-72' : heightClassName} flex flex-col items-center justify-center gap-3 text-center rounded-2xl border p-6`}
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-default)',
@@ -434,7 +445,13 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
           className="text-[10px] tracking-wide truncate"
           style={{ color: 'var(--text-muted)' }}
         >
-          {isSynced ? 'Tap any line to seek' : 'Static lyrics'}
+          {collapsed
+            ? isSynced
+              ? 'Synchronized'
+              : 'Static lyrics'
+            : isSynced
+              ? 'Tap any line to seek'
+              : 'Static lyrics'}
         </span>
       </div>
 
@@ -448,12 +465,17 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
         onTouchMove={() => {
           if (!collapsed && isSynced) setIsUserScrolled(true);
         }}
+        onScroll={(e) => {
+          if (collapsed && e.currentTarget.scrollTop !== 0) {
+            e.currentTarget.scrollTop = 0;
+          }
+        }}
         className={`relative flex-1 ${
           collapsed
-            ? 'overflow-hidden touch-pan-y overscroll-none py-4 space-y-2'
-            : 'overflow-y-auto overscroll-contain py-6 space-y-2.5'
+            ? 'overflow-hidden touch-pan-y overscroll-none py-4 pointer-events-none select-none space-y-2'
+            : 'min-h-0 overflow-y-auto overscroll-contain py-6 space-y-2.5'
         } px-4 sm:px-5 text-center`}
-        style={collapsed ? { overflow: 'hidden', touchAction: 'pan-y' } : undefined}
+        style={collapsed ? { overflow: 'hidden', overflowY: 'hidden', touchAction: 'pan-y' } : undefined}
       >
         {isSynced ? (
           visibleSyncedEntries.map(({ segment, lineIndex }) => {
@@ -467,11 +489,95 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
               isActiveLine && hasWords
                 ? findActiveWordIndex(segment.words, effectivePlayheadSec)
                 : -1;
+            const isInteractiveLine = !collapsed && (!disableSeek || Boolean(onLineSelect));
+
+            const lineInner = hasWords ? (
+              <p className="font-editorial-display text-base sm:text-lg font-semibold leading-relaxed tracking-tight break-words">
+                {segment.words!.map((word, wordIndex) => {
+                  const isWordActive = isActiveLine && wordIndex === activeWordIdx;
+                  const isWordSpoken =
+                    isPastLine ||
+                    (isActiveLine && activeWordIdx >= 0 && wordIndex < activeWordIdx);
+
+                  const wordColor = isWordActive
+                    ? 'var(--accent)'
+                    : isWordSpoken
+                      ? 'var(--text-primary)'
+                      : isActiveLine
+                        ? 'var(--text-secondary)'
+                        : 'var(--text-muted)';
+
+                  return (
+                    <React.Fragment key={`${lineIndex}-w-${wordIndex}`}>
+                      {word.leadingSpace && wordIndex > 0 ? ' ' : ''}
+                      <span
+                        data-testid={
+                          isWordActive ? `lyrics-active-word-${wordIndex}` : undefined
+                        }
+                        data-word-active={isWordActive ? 'true' : 'false'}
+                        className="inline rounded px-0.5 transition-colors duration-150"
+                        style={{
+                          color: wordColor,
+                          backgroundColor: isWordActive
+                            ? 'var(--accent-soft)'
+                            : 'transparent',
+                        }}
+                      >
+                        {word.text}
+                      </span>
+                      {word.trailingSpace ? ' ' : ''}
+                    </React.Fragment>
+                  );
+                })}
+              </p>
+            ) : (
+              <p
+                className="font-editorial-display text-base sm:text-lg font-semibold leading-relaxed tracking-tight transition-colors duration-200 break-words"
+                style={{
+                  color: isActiveLine
+                    ? 'var(--accent)'
+                    : isPastLine
+                      ? 'var(--text-secondary)'
+                      : 'var(--text-muted)',
+                }}
+              >
+                {segment.text}
+              </p>
+            );
+
+            if (!isInteractiveLine) {
+              return (
+                <div
+                  key={`${segment.timeMs ?? lineIndex}-${lineIndex}`}
+                  ref={
+                    isActiveLine
+                      ? (el) => {
+                          activeLineRef.current = el;
+                        }
+                      : undefined
+                  }
+                  data-testid={`lyrics-line-${lineIndex}`}
+                  data-active={isActiveLine ? 'true' : 'false'}
+                  className="w-full block text-center px-3 py-2 rounded-xl transition-colors duration-200 select-none"
+                  style={{
+                    backgroundColor: isActiveLine ? 'var(--bg-active)' : 'transparent',
+                  }}
+                >
+                  {lineInner}
+                </div>
+              );
+            }
 
             return (
               <button
                 key={`${segment.timeMs ?? lineIndex}-${lineIndex}`}
-                ref={isActiveLine ? activeLineRef : null}
+                ref={
+                  isActiveLine
+                    ? (el) => {
+                        activeLineRef.current = el;
+                      }
+                    : undefined
+                }
                 type="button"
                 data-testid={`lyrics-line-${lineIndex}`}
                 data-active={isActiveLine ? 'true' : 'false'}
@@ -481,59 +587,7 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
                   backgroundColor: isActiveLine ? 'var(--bg-active)' : 'transparent',
                 }}
               >
-                {hasWords ? (
-                  <p className="font-editorial-display text-base sm:text-lg font-semibold leading-relaxed tracking-tight break-words">
-                    {segment.words!.map((word, wordIndex) => {
-                      const isWordActive = isActiveLine && wordIndex === activeWordIdx;
-                      const isWordSpoken =
-                        isPastLine ||
-                        (isActiveLine && activeWordIdx >= 0 && wordIndex < activeWordIdx);
-
-                      const wordColor = isWordActive
-                        ? 'var(--accent)'
-                        : isWordSpoken
-                          ? 'var(--text-primary)'
-                          : isActiveLine
-                            ? 'var(--text-secondary)'
-                            : 'var(--text-muted)';
-
-                      return (
-                        <React.Fragment key={`${lineIndex}-w-${wordIndex}`}>
-                          {word.leadingSpace && wordIndex > 0 ? ' ' : ''}
-                          <span
-                            data-testid={
-                              isWordActive ? `lyrics-active-word-${wordIndex}` : undefined
-                            }
-                            data-word-active={isWordActive ? 'true' : 'false'}
-                            className="inline rounded px-0.5 transition-colors duration-150"
-                            style={{
-                              color: wordColor,
-                              backgroundColor: isWordActive
-                                ? 'var(--accent-soft)'
-                                : 'transparent',
-                            }}
-                          >
-                            {word.text}
-                          </span>
-                          {word.trailingSpace ? ' ' : ''}
-                        </React.Fragment>
-                      );
-                    })}
-                  </p>
-                ) : (
-                  <p
-                    className="font-editorial-display text-base sm:text-lg font-semibold leading-relaxed tracking-tight transition-colors duration-200 break-words"
-                    style={{
-                      color: isActiveLine
-                        ? 'var(--accent)'
-                        : isPastLine
-                          ? 'var(--text-secondary)'
-                          : 'var(--text-muted)',
-                    }}
-                  >
-                    {segment.text}
-                  </p>
-                )}
+                {lineInner}
               </button>
             );
           })

@@ -90,6 +90,7 @@ export const FullPlayer: React.FC = () => {
   const theme = useThemeStore((s) => s.theme);
   const { addToast } = useUiStore();
   const lyricNotesRef = useRef<HTMLDivElement | null>(null);
+  const fullscreenLyricsDialogRef = useRef<HTMLDivElement | null>(null);
 
   const [activeSheet, setActiveSheet] = useState<
     'none' | 'queue' | 'eq' | 'lyrics_fullscreen' | 'aura' | 'track_menu'
@@ -211,6 +212,21 @@ export const FullPlayer: React.FC = () => {
       }
     });
   }, [isFullPlayerOpen, activeSheet, setFullPlayerOpen]);
+
+  useEffect(() => {
+    if (activeSheet !== 'lyrics_fullscreen') return;
+    fullscreenLyricsDialogRef.current?.focus();
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        overlayHistory.closeOverlay('lyrics');
+        setActiveSheet('none');
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [activeSheet]);
 
   if (!isFullPlayerOpen) return null;
 
@@ -1022,7 +1038,19 @@ export const FullPlayer: React.FC = () => {
       {/* Fullscreen Lyrics Modal (single scroll container inside LyricsViewer) */}
       {activeSheet === 'lyrics_fullscreen' && (
         <div
-          className="fixed inset-0 z-sheet flex flex-col p-4 sm:p-6 overflow-hidden"
+          ref={fullscreenLyricsDialogRef}
+          tabIndex={-1}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Fullscreen Lyrics"
+          data-testid="lyrics-fullscreen-modal"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.stopPropagation();
+              closeSheet();
+            }
+          }}
+          className="fixed inset-0 z-[70] flex flex-col p-4 sm:p-6 overflow-hidden outline-none"
           style={{ backgroundColor: 'var(--bg-canvas)' }}
         >
           <div className="max-w-lg w-full mx-auto flex items-center justify-between pb-3 border-b shrink-0" style={{ borderColor: 'var(--border-default)' }}>

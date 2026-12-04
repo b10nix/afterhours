@@ -16,6 +16,7 @@ class AudioEngine implements IAudioFrameConsumer {
   private msePlayer: MsePlayer;
   private nativeJamPlayer: NativeJamAudioPlayer;
   private useNativeJam = false;
+  private clientPlaybackGeneration = 0;
   private mediaSession: MediaSessionManager;
   private isInitialized = false;
   private initPromise: Promise<void> | null = null;
@@ -24,34 +25,84 @@ class AudioEngine implements IAudioFrameConsumer {
   >();
   private fallbackListeners = new Set<(reason: string) => void>();
 
+  private resolveActiveClientGeneration(clientGen?: number): number | null {
+    const storeGen = usePlayerStore.getState().playbackGeneration;
+    if (typeof clientGen === 'number') {
+      if (clientGen !== this.clientPlaybackGeneration || clientGen !== storeGen) {
+        return null;
+      }
+      return clientGen;
+    }
+    if (this.clientPlaybackGeneration !== storeGen) {
+      return null;
+    }
+    return this.clientPlaybackGeneration;
+  }
+
   constructor() {
     this.msePlayer = new MsePlayer({
       onPlaybackStateChange: (state: PlaybackState) => {
-        usePlayerStore.getState().setPlaybackState(state);
+        if (this.useNativeJam) return;
+        const activeGen = this.resolveActiveClientGeneration(this.msePlayer.getClientGeneration());
+        if (activeGen === null) return;
+        usePlayerStore.getState().setPlaybackState(state, activeGen);
         this.mediaSession.updatePlaybackState(state === 'playing' ? 'playing' : 'paused');
       },
       onDriftUpdate: (driftSec, bufferedEnd, currentTime) => {
-        usePlayerStore.getState().updateTelemetry({
-          driftSec,
-          bufferedEndSec: bufferedEnd,
-          currentPlayheadSec: currentTime,
-          bufferHealthRatio: Math.min(1, Math.max(0, (bufferedEnd - currentTime) / 5.0)),
-        });
+        if (this.useNativeJam) return;
+        const activeGen = this.resolveActiveClientGeneration(this.msePlayer.getClientGeneration());
+        if (activeGen === null) return;
+        usePlayerStore.getState().updateTelemetry(
+          {
+            driftSec,
+            bufferedEndSec: bufferedEnd,
+            bufferedRanges: this.msePlayer.getBufferedRanges(),
+            currentPlayheadSec: currentTime,
+            bufferHealthRatio: Math.min(1, Math.max(0, (bufferedEnd - currentTime) / 5.0)),
+          },
+          activeGen,
+        );
         const currentTrack = usePlayerStore.getState().currentTrack;
         if (currentTrack?.durationSec && currentTrack.durationSec > 0) {
           this.mediaSession.updatePositionState(currentTrack.durationSec, currentTime);
         }
       },
+      onDurationChange: (durationSec, clientGen) => {
+        if (this.useNativeJam) return;
+        const activeGen = this.resolveActiveClientGeneration(clientGen);
+        if (activeGen === null) return;
+        const currentTrack = usePlayerStore.getState().currentTrack;
+        // Never overwrite known authoritative catalog duration with progressive MSE appended span
+        if (!currentTrack?.durationSec || currentTrack.durationSec <= 0) {
+          usePlayerStore.getState().updateTrackDuration(durationSec, activeGen);
+        }
+      },
+      onSeeked: (clientGen) => {
+        if (this.useNativeJam) return;
+        const activeGen = this.resolveActiveClientGeneration(clientGen);
+        if (activeGen === null) return;
+        usePlayerStore.getState().setSeeking(false, activeGen);
+      },
       onError: () => {
-        usePlayerStore.getState().setAutoplayBlocked(false);
-        usePlayerStore.getState().setPlaybackState('error');
+        if (this.useNativeJam) return;
+        const activeGen = this.resolveActiveClientGeneration(this.msePlayer.getClientGeneration());
+        if (activeGen === null) return;
+        usePlayerStore.getState().setAutoplayBlocked(false, activeGen);
+        usePlayerStore.getState().setSeeking(false, activeGen);
+        usePlayerStore.getState().setPlaybackState('error', activeGen);
       },
       onAutoplayBlocked: () => {
-        usePlayerStore.getState().setAutoplayBlocked(true);
-        usePlayerStore.getState().setPlaybackState('paused');
+        if (this.useNativeJam) return;
+        const activeGen = this.resolveActiveClientGeneration(this.msePlayer.getClientGeneration());
+        if (activeGen === null) return;
+        usePlayerStore.getState().setAutoplayBlocked(true, activeGen);
+        usePlayerStore.getState().setPlaybackState('paused', activeGen);
       },
       onAutoplayUnlocked: () => {
-        usePlayerStore.getState().setAutoplayBlocked(false);
+        if (this.useNativeJam) return;
+        const activeGen = this.resolveActiveClientGeneration(this.msePlayer.getClientGeneration());
+        if (activeGen === null) return;
+        usePlayerStore.getState().setAutoplayBlocked(false, activeGen);
       },
       onTransitionReady: (info) => {
         for (const listener of this.transitionReadyListeners) {
@@ -64,40 +115,72 @@ class AudioEngine implements IAudioFrameConsumer {
       },
       onScheduledStartExecuted: (info) => {
         if (!this.useNativeJam) {
-          usePlayerStore.getState().updateTelemetry({
-            startupSkewMs: info.skewMs,
-          });
+          const activeGen = this.resolveActiveClientGeneration();
+          if (activeGen === null) return;
+          usePlayerStore.getState().updateTelemetry(
+            {
+              startupSkewMs: info.skewMs,
+            },
+            activeGen,
+          );
         }
       },
     });
 
     this.nativeJamPlayer = new NativeJamAudioPlayer({
-      onPlaybackStateChange: (state: PlaybackState) => {
+      onPlaybackStateChange: (state: PlaybackState, clientGen?: number) => {
         if (!this.useNativeJam) return;
-        usePlayerStore.getState().setPlaybackState(state);
+        const activeGen = this.resolveActiveClientGeneration(clientGen);
+        if (activeGen === null) return;
+        usePlayerStore.getState().setPlaybackState(state, activeGen);
         this.mediaSession.updatePlaybackState(state === 'playing' ? 'playing' : 'paused');
       },
-      onDriftUpdate: (bufferedEnd, currentTime) => {
+      onDriftUpdate: (bufferedEnd, currentTime, clientGen, bufferedRanges) => {
         if (!this.useNativeJam) return;
-        usePlayerStore.getState().updateTelemetry({
-          driftSec: Math.max(0, bufferedEnd - currentTime),
-          bufferedEndSec: bufferedEnd,
-          currentPlayheadSec: currentTime,
-          bufferHealthRatio: Math.min(1, Math.max(0, (bufferedEnd - currentTime) / 5.0)),
-        });
+        const activeGen = this.resolveActiveClientGeneration(clientGen);
+        if (activeGen === null) return;
+        usePlayerStore.getState().updateTelemetry(
+          {
+            driftSec: Math.max(0, bufferedEnd - currentTime),
+            bufferedEndSec: bufferedEnd,
+            ...(bufferedRanges ? { bufferedRanges } : {}),
+            currentPlayheadSec: currentTime,
+            bufferHealthRatio: Math.min(1, Math.max(0, (bufferedEnd - currentTime) / 5.0)),
+          },
+          activeGen,
+        );
         const currentTrack = usePlayerStore.getState().currentTrack;
         if (currentTrack?.durationSec && currentTrack.durationSec > 0) {
           this.mediaSession.updatePositionState(currentTrack.durationSec, currentTime);
         }
       },
-      onAutoplayBlocked: () => {
+      onDurationChange: (durationSec, clientGen) => {
         if (!this.useNativeJam) return;
-        usePlayerStore.getState().setAutoplayBlocked(true);
-        usePlayerStore.getState().setPlaybackState('paused');
+        const activeGen = this.resolveActiveClientGeneration(clientGen);
+        if (activeGen === null) return;
+        const currentTrack = usePlayerStore.getState().currentTrack;
+        if (!currentTrack?.durationSec || currentTrack.durationSec <= 0) {
+          usePlayerStore.getState().updateTrackDuration(durationSec, activeGen);
+        }
       },
-      onAutoplayUnlocked: () => {
+      onSeeked: (clientGen) => {
         if (!this.useNativeJam) return;
-        usePlayerStore.getState().setAutoplayBlocked(false);
+        const activeGen = this.resolveActiveClientGeneration(clientGen);
+        if (activeGen === null) return;
+        usePlayerStore.getState().setSeeking(false, activeGen);
+      },
+      onAutoplayBlocked: (_err, clientGen) => {
+        if (!this.useNativeJam) return;
+        const activeGen = this.resolveActiveClientGeneration(clientGen);
+        if (activeGen === null) return;
+        usePlayerStore.getState().setAutoplayBlocked(true, activeGen);
+        usePlayerStore.getState().setPlaybackState('paused', activeGen);
+      },
+      onAutoplayUnlocked: (clientGen) => {
+        if (!this.useNativeJam) return;
+        const activeGen = this.resolveActiveClientGeneration(clientGen);
+        if (activeGen === null) return;
+        usePlayerStore.getState().setAutoplayBlocked(false, activeGen);
       },
       onTransitionReady: (info) => {
         if (!this.useNativeJam) return;
@@ -130,9 +213,14 @@ class AudioEngine implements IAudioFrameConsumer {
       },
       onScheduledStartExecuted: (info) => {
         if (!this.useNativeJam) return;
-        usePlayerStore.getState().updateTelemetry({
-          startupSkewMs: info.skewMs,
-        });
+        const activeGen = this.resolveActiveClientGeneration();
+        if (activeGen === null) return;
+        usePlayerStore.getState().updateTelemetry(
+          {
+            startupSkewMs: info.skewMs,
+          },
+          activeGen,
+        );
       },
     });
 
@@ -163,6 +251,7 @@ class AudioEngine implements IAudioFrameConsumer {
     if (this.initPromise) return this.initPromise;
 
     this.initPromise = (async () => {
+      const capturedClientGen = this.clientPlaybackGeneration;
       try {
         const audio = await this.msePlayer.initialize(existingAudio);
 
@@ -176,7 +265,7 @@ class AudioEngine implements IAudioFrameConsumer {
 
         this.isInitialized = true;
       } catch (err) {
-        usePlayerStore.getState().setPlaybackState('error');
+        usePlayerStore.getState().setPlaybackState('error', capturedClientGen);
         throw err;
       } finally {
         this.initPromise = null;
@@ -193,13 +282,25 @@ class AudioEngine implements IAudioFrameConsumer {
     void audioEffects.unlock().catch(() => {});
   }
 
+  public setClientPlaybackGeneration(generation: number): void {
+    this.clientPlaybackGeneration = generation;
+    this.msePlayer.setClientGeneration(generation);
+    this.nativeJamPlayer.setClientGeneration(generation);
+  }
+
+  public getClientPlaybackGeneration(): number {
+    return this.clientPlaybackGeneration;
+  }
+
   public clearGenerationGate(): void {
     this.msePlayer.clearGenerationGate();
   }
 
   public async play(): Promise<void> {
+    const capturedClientGen = this.clientPlaybackGeneration;
     if (!this.isInitialized) {
       await this.initialize();
+      if (capturedClientGen !== this.clientPlaybackGeneration) return;
     }
     // Never await AudioContext.resume() before play() — browsers keep resume() pending
     // until user gesture, which would stall HTMLAudioElement.play() -> NotAllowedError detection.
@@ -211,20 +312,23 @@ class AudioEngine implements IAudioFrameConsumer {
    * Unlocks Web Audio & HTMLAudioElement inside a user gesture without resetting stream/socket.
    */
   public async unlockPlayback(targetPositionSec?: number): Promise<boolean> {
+    const capturedClientGen = usePlayerStore.getState().playbackGeneration;
+    this.setClientPlaybackGeneration(capturedClientGen);
     void audioEffects.unlock();
     if (this.useNativeJam && this.nativeJamPlayer.isActive()) {
       const unlocked = await this.nativeJamPlayer.unlockPlayback(targetPositionSec);
-      if (unlocked) {
-        usePlayerStore.getState().setAutoplayBlocked(false);
+      if (unlocked && capturedClientGen === usePlayerStore.getState().playbackGeneration) {
+        usePlayerStore.getState().setAutoplayBlocked(false, capturedClientGen);
       }
       return unlocked;
     }
     if (!this.isInitialized) {
       await this.initialize();
+      if (capturedClientGen !== this.clientPlaybackGeneration) return false;
     }
     const unlocked = await this.msePlayer.unlockPlayback(targetPositionSec);
-    if (unlocked) {
-      usePlayerStore.getState().setAutoplayBlocked(false);
+    if (unlocked && capturedClientGen === usePlayerStore.getState().playbackGeneration) {
+      usePlayerStore.getState().setAutoplayBlocked(false, capturedClientGen);
     }
     return unlocked;
   }
@@ -295,9 +399,21 @@ class AudioEngine implements IAudioFrameConsumer {
       this.initialize().catch(() => {});
     }
 
-    usePlayerStore.getState().updateTelemetry({
-      activeGeneration: frame.streamGeneration,
-    });
+    const diag = this.msePlayer.getDiagnostics();
+    if (
+      frame.streamGeneration >= diag.activeGeneration &&
+      frame.streamGeneration >= diag.minAcceptedGeneration
+    ) {
+      const activeGen = this.resolveActiveClientGeneration(this.msePlayer.getClientGeneration());
+      if (activeGen !== null) {
+        usePlayerStore.getState().updateTelemetry(
+          {
+            activeGeneration: frame.streamGeneration,
+          },
+          activeGen,
+        );
+      }
+    }
 
     this.msePlayer.pushAudioFrame(frame);
   }
@@ -340,6 +456,7 @@ class AudioEngine implements IAudioFrameConsumer {
     generation: number;
     basePositionSec: number;
     isExternalSource: boolean;
+    clientGeneration?: number;
   }): boolean {
     if (
       !isExperimentalNativeAudioEnabled() ||
@@ -349,6 +466,12 @@ class AudioEngine implements IAudioFrameConsumer {
       this.deactivateNativeJamMode();
       return false;
     }
+
+    const effectiveClientGen =
+      typeof options.clientGeneration === 'number'
+        ? options.clientGeneration
+        : usePlayerStore.getState().playbackGeneration;
+    this.setClientPlaybackGeneration(effectiveClientGen);
 
     this.msePlayer.setJamModeSyncActive(true);
     this.msePlayer.clearScheduledStart();
@@ -364,16 +487,20 @@ class AudioEngine implements IAudioFrameConsumer {
       transitionId: options.transitionId,
       generation: options.generation,
       basePositionSec: options.basePositionSec,
+      clientGeneration: effectiveClientGen,
     });
     const { volume, isMuted } = usePlayerStore.getState();
     this.nativeJamPlayer.setVolume(volume);
     this.nativeJamPlayer.setMuted(isMuted);
     audioEffects.attach(nativeAudio);
     void audioEffects.unlock().catch(() => {});
-    usePlayerStore.getState().updateTelemetry({
-      engineType: 'native-experimental',
-      activeGeneration: options.generation,
-    });
+    usePlayerStore.getState().updateTelemetry(
+      {
+        engineType: 'native-experimental',
+        activeGeneration: options.generation,
+      },
+      effectiveClientGen,
+    );
     return true;
   }
 
@@ -381,10 +508,20 @@ class AudioEngine implements IAudioFrameConsumer {
     this.msePlayer.setBasePosition(basePositionSec);
   }
 
-  public async prepareTransition(targetPositionSec = 0, shouldPlay = true): Promise<void> {
-    this.msePlayer.prepareTransition(targetPositionSec, shouldPlay);
+  public async prepareTransition(
+    targetPositionSec = 0,
+    shouldPlay = true,
+    clientGeneration?: number,
+  ): Promise<void> {
+    const effectiveClientGen =
+      typeof clientGeneration === 'number'
+        ? clientGeneration
+        : usePlayerStore.getState().playbackGeneration;
+    this.setClientPlaybackGeneration(effectiveClientGen);
+    this.msePlayer.prepareTransition(targetPositionSec, shouldPlay, effectiveClientGen);
     if (!this.isInitialized) {
       await this.initialize().catch(() => {});
+      if (effectiveClientGen !== this.clientPlaybackGeneration) return;
       this.msePlayer.setBasePosition(targetPositionSec);
     }
     if (shouldPlay) {
@@ -396,12 +533,22 @@ class AudioEngine implements IAudioFrameConsumer {
     transitionId: string;
     generation: number;
     basePositionSec: number;
+    clientGeneration?: number;
   }): Promise<boolean> {
     this.deactivateNativeJamMode();
-    const accepted = this.msePlayer.prepareJamTransition(options);
+    const effectiveClientGen =
+      typeof options.clientGeneration === 'number'
+        ? options.clientGeneration
+        : usePlayerStore.getState().playbackGeneration;
+    this.setClientPlaybackGeneration(effectiveClientGen);
+    const accepted = this.msePlayer.prepareJamTransition({
+      ...options,
+      clientGeneration: effectiveClientGen,
+    });
     if (!accepted) return false;
     if (!this.isInitialized) {
       await this.initialize().catch(() => {});
+      if (effectiveClientGen !== this.clientPlaybackGeneration) return false;
       this.msePlayer.setBasePosition(options.basePositionSec);
     }
     void audioEffects.unlock().catch(() => {});
@@ -416,12 +563,14 @@ class AudioEngine implements IAudioFrameConsumer {
     startAtServerMs: number;
     getServerNowMs: () => number;
   }): Promise<boolean> {
+    const capturedClientGen = this.clientPlaybackGeneration;
     if (this.useNativeJam && this.nativeJamPlayer.isActive()) {
       void audioEffects.unlock().catch(() => {});
       return this.nativeJamPlayer.scheduleStart(params);
     }
     if (!this.isInitialized) {
       await this.initialize().catch(() => {});
+      if (capturedClientGen !== this.clientPlaybackGeneration) return false;
     }
     // Fire-and-forget AudioContext unlock so a browser-suspended AudioContext
     // never blocks scheduleJamStart() from setting wantPlay and triggering play() -> NotAllowedError.
@@ -470,9 +619,14 @@ class AudioEngine implements IAudioFrameConsumer {
     this.msePlayer.clearScheduledStart();
   }
 
-  public resetSession(shouldPlay = false): void {
+  public resetSession(shouldPlay = false, clientGeneration?: number): void {
     this.deactivateNativeJamMode();
-    this.msePlayer.resetSession(shouldPlay);
+    const effectiveClientGen =
+      typeof clientGeneration === 'number'
+        ? clientGeneration
+        : usePlayerStore.getState().playbackGeneration;
+    this.setClientPlaybackGeneration(effectiveClientGen);
+    this.msePlayer.resetSession(shouldPlay, effectiveClientGen);
   }
 
   public handleDiscontinuity(streamGeneration: number, basePositionSec?: number): void {
