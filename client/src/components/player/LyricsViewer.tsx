@@ -241,11 +241,30 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-    container.scrollTo({
-      top: Math.max(0, targetTop),
-      behavior: prefersReducedMotion ? 'auto' : 'smooth',
-    });
-  }, [activeLineIdx, isSynced, isUserScrolled]);
+    if (typeof container.scrollTo === 'function') {
+      container.scrollTo({
+        top: Math.max(0, targetTop),
+        behavior: prefersReducedMotion ? 'auto' : 'smooth',
+      });
+    } else {
+      container.scrollTop = Math.max(0, targetTop);
+    }
+  }, [collapsed, activeLineIdx, isSynced, isUserScrolled]);
+
+  const visibleSyncedEntries = useMemo(() => {
+    if (!resolved || !isSynced) return [];
+    const entries = resolved.segments.map((segment, lineIndex) => ({ segment, lineIndex }));
+    if (!collapsed) return entries;
+    const center = activeLineIdx >= 0 ? activeLineIdx : 0;
+    const start = Math.max(0, center - 2);
+    const end = Math.min(entries.length, start + 5);
+    return entries.slice(start, end);
+  }, [resolved, isSynced, collapsed, activeLineIdx]);
+
+  const visiblePlainLines = useMemo(() => {
+    if (!resolved) return [];
+    return collapsed ? resolved.plainLines.slice(0, 5) : resolved.plainLines;
+  }, [resolved, collapsed]);
 
   const handleFollowPlayback = () => {
     setIsUserScrolled(false);
@@ -254,10 +273,14 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
     if (container && lineEl) {
       const targetTop =
         lineEl.offsetTop - container.clientHeight / 2 + lineEl.clientHeight / 2;
-      container.scrollTo({
-        top: Math.max(0, targetTop),
-        behavior: 'smooth',
-      });
+      if (typeof container.scrollTo === 'function') {
+        container.scrollTo({
+          top: Math.max(0, targetTop),
+          behavior: 'smooth',
+        });
+      } else {
+        container.scrollTop = Math.max(0, targetTop);
+      }
     }
   };
 
@@ -372,21 +395,6 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
       </div>
     );
   }
-
-  const visibleSyncedEntries = useMemo(() => {
-    if (!resolved || !isSynced) return [];
-    const entries = resolved.segments.map((segment, lineIndex) => ({ segment, lineIndex }));
-    if (!collapsed) return entries;
-    const center = activeLineIdx >= 0 ? activeLineIdx : 0;
-    const start = Math.max(0, center - 2);
-    const end = Math.min(entries.length, start + 5);
-    return entries.slice(start, end);
-  }, [resolved, isSynced, collapsed, activeLineIdx]);
-
-  const visiblePlainLines = useMemo(() => {
-    if (!resolved) return [];
-    return collapsed ? resolved.plainLines.slice(0, 5) : resolved.plainLines;
-  }, [resolved, collapsed]);
 
   return (
     <div

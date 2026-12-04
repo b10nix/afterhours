@@ -28,7 +28,7 @@ import { TelegramBackButton } from '../telegram/TelegramBackButton';
 import { TelegramLoginModal } from '../telegram/TelegramLoginModal';
 import { ThemeOnboardingModal } from '../theme/ThemeOnboardingModal';
 import { Toaster } from '../common/Toaster';
-import { MiniPlayer, FullPlayer } from '../player';
+import { MiniPlayer, FullPlayer, PlayerErrorBoundary } from '../player';
 
 export interface RootLayoutProps {
   children?: ReactNode;
@@ -413,10 +413,16 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
       </div>
 
       {/* Persistent Floating MiniPlayer / Desktop Player Bar (hidden on Admin routes without unmounting audio engine) */}
-      {!isAdminRoute && <MiniPlayer />}
+      {!isAdminRoute && (
+        <PlayerErrorBoundary>
+          <MiniPlayer />
+        </PlayerErrorBoundary>
+      )}
 
       {/* Expandable Full-Screen Player Sheet with 5-Band EQ */}
-      <FullPlayer />
+      <PlayerErrorBoundary>
+        <FullPlayer />
+      </PlayerErrorBoundary>
 
       {/* Mobile / Telegram Mini App Bottom Navigation Bar */}
       {!isAdminRoute && <BottomNav />}

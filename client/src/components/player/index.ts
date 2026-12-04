@@ -8,3 +8,4 @@ export * from './Visualizer';
 export * from './EqualizerPanel';
 export * from './MiniPlayer';
 export * from './FullPlayer';
+export * from './PlayerErrorBoundary';

@@ -95,9 +95,29 @@
   animation: lyric-line-enter 300ms ease-out both;
 }
 
+@keyframes progress-buffer-sweep {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+
+.progress-buffer-sweep {
+  animation: progress-buffer-sweep 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .editorial-aurora-orb,
-  .lyric-line-enter {
+  .lyric-line-enter,
+  .progress-buffer-sweep {
     animation: none !important;
+  }
+  .progress-buffer-sweep {
+    transform: translateX(0) !important;
+    width: 100% !important;
+    opacity: 0.45 !important;
   }
 }

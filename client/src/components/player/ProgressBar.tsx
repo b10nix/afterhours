@@ -1,9 +1,10 @@
 /**
  * ProgressBar Component
- * Theme-aware consumer timeline:
- * - Elapsed time on left (00:42), total duration on right (03:56)
- * - Strict font-mono tabular-nums
- * - Smooth interactive seeking
+ * Theme-aware Spotify-inspired 3-layer consumer timeline:
+ * A. Track background (full duration rail)
+ * B. Buffered audio progress (actual MSE/HTMLMediaElement range ahead of playhead,
+ *    or subtle indeterminate sweep before first audio fragment / during unmeasured stall)
+ * C. Played progress (strictly reflects actual currentPlayheadSec, never fabricated)
  */
 
 import React from 'react';
@@ -25,6 +26,7 @@ export function formatTime(seconds: number): string {
 
 export const ProgressBar: React.FC<ProgressBarProps> = ({ compact = false }) => {
   const currentTrack = usePlayerStore((s) => s.currentTrack);
+  const playbackState = usePlayerStore((s) => s.playbackState);
   const telemetry = usePlayerStore((s) => s.telemetry);
 
   const duration = currentTrack?.durationSec ?? 0;
@@ -32,7 +34,21 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({ compact = false }) => 
   const hasKnownDuration = duration > 0;
   const current = telemetry.currentPlayheadSec;
   const bufferAhead = Math.max(0, telemetry.bufferedEndSec - current);
+
+  const isWaitingForAudio =
+    playbackState === 'loading' ||
+    playbackState === 'resolving' ||
+    playbackState === 'buffering' ||
+    playbackState === 'reconnecting' ||
+    playbackState === 'resynchronizing';
+
+  const hasMeasurableBuffer = !isLive && hasKnownDuration && telemetry.bufferedEndSec > 0.05 && bufferAhead > 0.05;
+  const showIndeterminateSweep = isWaitingForAudio && !hasMeasurableBuffer && !isLive;
+
   const progressRatio = hasKnownDuration ? Math.min(1, Math.max(0, current / duration)) : 0;
+  const bufferedRatio = hasMeasurableBuffer
+    ? Math.min(1, Math.max(progressRatio, telemetry.bufferedEndSec / duration))
+    : 0;
   const isSeekable = !isLive && hasKnownDuration;
 
   const handleSeek = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -47,6 +63,7 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({ compact = false }) => 
   if (compact) {
     return (
       <div
+        data-testid="progress-bar-compact"
         className="w-full h-1 relative overflow-hidden rounded-full"
         style={{ backgroundColor: 'var(--progress-track)' }}
       >
@@ -59,13 +76,33 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({ compact = false }) => 
             }}
           />
         ) : (
-          <div
-            className="h-full transition-all duration-200"
-            style={{
-              width: `${progressRatio * 100}%`,
-              backgroundColor: 'var(--progress-fill)',
-            }}
-          />
+          <>
+            {hasMeasurableBuffer && (
+              <div
+                data-testid="progress-buffered-bar"
+                className="absolute inset-y-0 left-0 rounded-full transition-all duration-300 opacity-35"
+                style={{
+                  width: `${bufferedRatio * 100}%`,
+                  backgroundColor: 'var(--text-muted)',
+                }}
+              />
+            )}
+            {showIndeterminateSweep && (
+              <div
+                data-testid="progress-indeterminate-sweep"
+                className="progress-buffer-sweep absolute inset-y-0 left-0 w-1/3 rounded-full opacity-45"
+                style={{ backgroundColor: 'var(--text-muted)' }}
+              />
+            )}
+            <div
+              data-testid="progress-played-bar"
+              className="relative h-full transition-all duration-200"
+              style={{
+                width: `${progressRatio * 100}%`,
+                backgroundColor: 'var(--progress-fill)',
+              }}
+            />
+          </>
         )}
       </div>
     );
@@ -73,15 +110,16 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({ compact = false }) => 
 
   return (
     <div className="w-full flex flex-col gap-1.5 py-1 select-none">
-      {/* Track progress / Seek bar */}
+      {/* Track progress / Seek bar (3 distinct layers: Track Background -> Buffered Audio -> Played Progress) */}
       <div
+        data-testid="progress-bar-track"
         onClick={handleSeek}
         role={isSeekable ? 'slider' : undefined}
         aria-label="Track progress"
         aria-valuemin={0}
         aria-valuemax={duration}
         aria-valuenow={current}
-        className={`group relative w-full h-1.5 hover:h-2 rounded-full transition-all duration-150 ${
+        className={`group relative w-full h-1.5 hover:h-2 rounded-full overflow-hidden transition-all duration-150 ${
           isSeekable ? 'cursor-pointer' : ''
         }`}
         style={{ backgroundColor: 'var(--progress-track)' }}
@@ -96,22 +134,37 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({ compact = false }) => 
           />
         ) : (
           <>
-            {/* Buffer underlay */}
+            {/* Layer B1: Measurable Buffered Audio Progress ahead of playhead */}
+            {hasMeasurableBuffer && (
+              <div
+                data-testid="progress-buffered-bar"
+                className="absolute inset-y-0 left-0 rounded-full transition-all duration-300 opacity-35"
+                style={{
+                  width: `${bufferedRatio * 100}%`,
+                  backgroundColor: 'var(--text-muted)',
+                }}
+              />
+            )}
+
+            {/* Layer B2: Indeterminate subtle sweep when initial load or stall has no measurable buffer yet */}
+            {showIndeterminateSweep && (
+              <div
+                data-testid="progress-indeterminate-sweep"
+                className="progress-buffer-sweep absolute inset-y-0 left-0 w-1/3 rounded-full opacity-45"
+                style={{ backgroundColor: 'var(--text-muted)' }}
+              />
+            )}
+
+            {/* Layer C: Played Progress (authoritative playback clock only) */}
             <div
-              className="absolute inset-y-0 left-0 rounded-full transition-all duration-300 opacity-35"
-              style={{
-                width: `${Math.min(100, Math.max(0, ((current + bufferAhead) / duration) * 100))}%`,
-                backgroundColor: 'var(--text-muted)',
-              }}
-            />
-            {/* Playhead progress */}
-            <div
+              data-testid="progress-played-bar"
               className="absolute inset-y-0 left-0 rounded-full transition-all duration-150"
               style={{
                 width: `${progressRatio * 100}%`,
                 backgroundColor: 'var(--progress-fill)',
               }}
             />
+
             {/* Hover thumb */}
             {isSeekable && (
               <div
@@ -158,7 +211,7 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({ compact = false }) => 
               {formatTime(currentTrack ? current : 0)}
             </span>
             <span className="font-medium" style={{ color: 'var(--text-muted)' }}>
-              {hasKnownDuration ? formatTime(duration) : currentTrack ? '--:--' : '00:00'}
+              {hasKnownDuration ? formatTime(duration) : '--:--'}
             </span>
           </>
         )}
@@ -166,5 +219,3 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({ compact = false }) => 
     </div>
   );
 };
-
-export default ProgressBar;

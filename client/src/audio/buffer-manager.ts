@@ -16,6 +16,36 @@ export interface QueueItem {
   isInit: boolean;
 }
 
+/**
+ * Resolves the buffered end position (seconds) for the contiguous TimeRange containing
+ * `currentTimeSec` (or the earliest upcoming range ahead if playback has not yet entered one).
+ * Never assumes disconnected TimeRanges are continuous.
+ */
+export function resolveBufferedEndForPosition(
+  ranges: TimeRanges | null | undefined,
+  currentTimeSec: number,
+): number {
+  if (!ranges || ranges.length === 0) return 0;
+  const pos = Number.isFinite(currentTimeSec) ? Math.max(0, currentTimeSec) : 0;
+
+  let upcomingEnd = 0;
+  let nearestUpcomingStart = Number.POSITIVE_INFINITY;
+
+  for (let i = 0; i < ranges.length; i++) {
+    const start = ranges.start(i);
+    const end = ranges.end(i);
+    if (pos >= Math.max(0, start - 0.15) && pos <= end + 0.05) {
+      return end;
+    }
+    if (start > pos && start < nearestUpcomingStart) {
+      nearestUpcomingStart = start;
+      upcomingEnd = end;
+    }
+  }
+
+  return nearestUpcomingStart < Number.POSITIVE_INFINITY ? upcomingEnd : 0;
+}
+
 export class BufferManager {
   private queue: QueueItem[] = [];
   private currentItem: QueueItem | null = null;
@@ -244,8 +274,8 @@ export class BufferManager {
 
     try {
       if (this.sb.buffered.length > 0) {
-        const bufferedEnd = this.sb.buffered.end(this.sb.buffered.length - 1);
         const currentTime = this.audio.currentTime;
+        const bufferedEnd = resolveBufferedEndForPosition(this.sb.buffered, currentTime);
         const driftSec = Math.max(0, bufferedEnd - currentTime);
         this.callbacks.onDriftUpdate?.(driftSec, bufferedEnd, currentTime);
 

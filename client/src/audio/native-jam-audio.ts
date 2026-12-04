@@ -9,6 +9,7 @@
  */
 
 import type { PlaybackState } from '../types/player.types';
+import { resolveBufferedEndForPosition } from './buffer-manager';
 
 export const EXPERIMENTAL_NATIVE_TRANSPORT_KEY = 'afterhours_jam_transport';
 export const EXPERIMENTAL_NATIVE_TRANSPORT_VALUE = 'native-experimental';
@@ -134,8 +135,7 @@ export class NativeJamAudioPlayer {
 
     audio.addEventListener('timeupdate', () => {
       if (!this.active) return;
-      const end =
-        audio.buffered.length > 0 ? audio.buffered.end(audio.buffered.length - 1) : 0;
+      const end = resolveBufferedEndForPosition(audio.buffered, audio.currentTime);
       this.callbacks.onDriftUpdate?.(end, audio.currentTime);
     });
 
