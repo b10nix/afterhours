@@ -254,6 +254,8 @@ export class WsMessageRouterService {
 
     // 7. Register audio listener callback if AudioService is available
     if (this.audioService) {
+      this.audioService.markSessionType?.(roomId, isPersonal ? 'personal' : 'jam');
+
       const audioCallback = (chunk: Buffer) => {
         if (client.readyState !== WebSocket.OPEN) return;
 
@@ -278,6 +280,10 @@ export class WsMessageRouterService {
           client.data.synced = true;
           client.data.isResyncing = false;
           client.send(chunk);
+          this.broadcaster.recordExternalAudioSendMetrics?.({
+            sentDelta: 1,
+            bufferedAmount: client.bufferedAmount,
+          });
           return;
         }
 
@@ -295,6 +301,10 @@ export class WsMessageRouterService {
         if (client.bufferedAmount > 524_288) {
           client.data.synced = false;
           this.audioService?.unsyncListener(roomId, client.data.connectionId);
+          this.broadcaster.recordExternalAudioSendMetrics?.({
+            throttleDelta: 1,
+            bufferedAmount: client.bufferedAmount,
+          });
           client.send(
             buildControlMessage(WsOpCode.System, {
               event: WsEvent.ResyncRequired,
@@ -305,6 +315,10 @@ export class WsMessageRouterService {
         }
 
         client.send(chunk);
+        this.broadcaster.recordExternalAudioSendMetrics?.({
+          sentDelta: 1,
+          bufferedAmount: client.bufferedAmount,
+        });
       };
 
       client.data.audioCallback = audioCallback;

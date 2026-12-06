@@ -13,6 +13,35 @@ export interface AudioSourceDescriptor {
   storageKey?: string;
   expiresAtMs?: number;
   hotCacheEntryId?: string;
+  codec?: string;
+  container?: string;
+  sampleRateHz?: number;
+  channels?: number;
+  sessionType?: 'personal' | 'jam';
+  allowAudioCopy?: boolean;
+}
+
+export interface AudioStreamingDiagnosticsSummary {
+  supportsReadrateInitialBurst: boolean;
+  readrateInitialBurstSec: number;
+  allowAudioCopyEnabled: boolean;
+  personalIdleGraceMs: number;
+  spawnCount: number;
+  avgSpawnDurationMs: number;
+  maxSpawnDurationMs: number;
+  initSegmentCount: number;
+  avgFfmpegStartupMs: number;
+  maxFfmpegStartupMs: number;
+  fragmentCount: number;
+  avgFragmentIntervalMs: number;
+  p95FragmentIntervalMs: number;
+  maxFragmentIntervalMs: number;
+  abnormalExitCount: number;
+  graceReapedCount: number;
+  avgCleanupDurationMs: number;
+  maxCleanupDurationMs: number;
+  audioCopyStreamsCount: number;
+  transcodedStreamsCount: number;
 }
 
 export interface AudioStreamState {
@@ -76,4 +105,10 @@ export interface IAudioService {
 
   /** Returns current count of actively encoding rooms */
   getActiveEncoderCount(): number;
+
+  /** Explicitly classifies a room/session as personal or jam */
+  markSessionType?(roomId: string, sessionType: 'personal' | 'jam'): void;
+
+  /** Returns bounded rolling audio pipeline diagnostics */
+  getStreamingDiagnosticsSummary?(): AudioStreamingDiagnosticsSummary;
 }

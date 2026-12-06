@@ -11,6 +11,15 @@ import {
 export const BACKPRESSURE_THRESHOLD_BYTES = 524_288; // 512 KB
 export const OVERFLOW_TERMINATION_THRESHOLD_BYTES = 2_097_152; // 2 MB
 
+export interface WsBroadcasterDiagnosticsSummary {
+  connectedRooms: number;
+  connectedClients: number;
+  audioFramesSent: number;
+  backpressureThrottles: number;
+  overflowTerminations: number;
+  maxBufferedAmountBytes: number;
+}
+
 /**
  * WsBroadcasterService
  *
@@ -24,6 +33,10 @@ export class WsBroadcasterService {
 
   // roomId -> Set of AuthenticatedWsClient
   private readonly roomClients = new Map<string, Set<AuthenticatedWsClient>>();
+  private audioFramesSent = 0;
+  private backpressureThrottles = 0;
+  private overflowTerminations = 0;
+  private maxBufferedAmountBytes = 0;
 
   /**
    * Returns all room client mappings.
@@ -206,8 +219,13 @@ export class WsBroadcasterService {
     for (const client of Array.from(clients)) {
       if (client.readyState !== WebSocket.OPEN) continue;
 
+      if (client.bufferedAmount > this.maxBufferedAmountBytes) {
+        this.maxBufferedAmountBytes = client.bufferedAmount;
+      }
+
       // 1. Extreme backpressure overflow check (> 2MB)
       if (client.bufferedAmount > OVERFLOW_TERMINATION_THRESHOLD_BYTES) {
+        this.overflowTerminations += 1;
         this.logger.error(
           `Client ${client.data?.connectionId} exceeded 2MB bufferedAmount (${client.bufferedAmount} bytes). Terminating code 4008.`,
         );
@@ -220,6 +238,7 @@ export class WsBroadcasterService {
       // 2. Standard backpressure check (> 512KB)
       if (client.bufferedAmount > BACKPRESSURE_THRESHOLD_BYTES) {
         if (client.data.synced) {
+          this.backpressureThrottles += 1;
           this.logger.warn(
             `Client ${client.data?.connectionId} hit backpressure (${client.bufferedAmount} bytes). Marking unsynced and requiring resync.`,
           );
@@ -242,6 +261,7 @@ export class WsBroadcasterService {
       if (client.data.synced && !client.data.isResyncing) {
         try {
           client.send(frame, { binary: true });
+          this.audioFramesSent += 1;
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
           this.logger.warn(
@@ -282,7 +302,12 @@ export class WsBroadcasterService {
    * Returns true if client is healthy and can receive data, false if throttled/closed.
    */
   public checkBackpressure(client: AuthenticatedWsClient): boolean {
+    if (client.bufferedAmount > this.maxBufferedAmountBytes) {
+      this.maxBufferedAmountBytes = client.bufferedAmount;
+    }
+
     if (client.bufferedAmount > OVERFLOW_TERMINATION_THRESHOLD_BYTES) {
+      this.overflowTerminations += 1;
       client.close(WsCloseCode.BufferOverflow, 'Backpressure limit exceeded');
       client.terminate();
       if (client.data?.roomId) {
@@ -293,6 +318,7 @@ export class WsBroadcasterService {
 
     if (client.bufferedAmount > BACKPRESSURE_THRESHOLD_BYTES) {
       if (client.data.synced) {
+        this.backpressureThrottles += 1;
         client.data.synced = false;
         const msg = buildControlMessage(WsOpCode.System, {
           event: WsEvent.ResyncRequired,
@@ -304,6 +330,45 @@ export class WsBroadcasterService {
     }
 
     return true;
+  }
+
+  public recordExternalAudioSendMetrics(metrics: {
+    sentDelta?: number;
+    throttleDelta?: number;
+    overflowDelta?: number;
+    bufferedAmount?: number;
+  }): void {
+    if (metrics.sentDelta && metrics.sentDelta > 0) {
+      this.audioFramesSent += metrics.sentDelta;
+    }
+    if (metrics.throttleDelta && metrics.throttleDelta > 0) {
+      this.backpressureThrottles += metrics.throttleDelta;
+    }
+    if (metrics.overflowDelta && metrics.overflowDelta > 0) {
+      this.overflowTerminations += metrics.overflowDelta;
+    }
+    if (
+      typeof metrics.bufferedAmount === 'number' &&
+      Number.isFinite(metrics.bufferedAmount) &&
+      metrics.bufferedAmount > this.maxBufferedAmountBytes
+    ) {
+      this.maxBufferedAmountBytes = metrics.bufferedAmount;
+    }
+  }
+
+  public getDiagnosticsSummary(): WsBroadcasterDiagnosticsSummary {
+    let connectedClients = 0;
+    for (const clients of this.roomClients.values()) {
+      connectedClients += clients.size;
+    }
+    return {
+      connectedRooms: this.roomClients.size,
+      connectedClients,
+      audioFramesSent: this.audioFramesSent,
+      backpressureThrottles: this.backpressureThrottles,
+      overflowTerminations: this.overflowTerminations,
+      maxBufferedAmountBytes: this.maxBufferedAmountBytes,
+    };
   }
 
   /**

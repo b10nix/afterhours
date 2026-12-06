@@ -45,7 +45,7 @@ export const TrackRow: React.FC<TrackRowProps> = ({
 }) => {
   const isSaved = useFavoritesStore((s) => s.isFavorite(id));
   const toggleFavorite = useFavoritesStore((s) => s.toggleFavorite);
-  const { addToast } = useUiStore();
+  const addToast = useUiStore((s) => s.addToast);
 
   const handleQuickSave = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -85,7 +85,13 @@ export const TrackRow: React.FC<TrackRowProps> = ({
           }}
         >
           {artworkUrl ? (
-            <img src={artworkUrl} alt={title} className={getArtworkImageClass(artworkUrl)} />
+            <img
+              src={artworkUrl}
+              alt={title}
+              loading="lazy"
+              decoding="async"
+              className={getArtworkImageClass(artworkUrl)}
+            />
           ) : (
             <Music2 className="w-5 h-5" style={{ color: 'var(--accent)' }} />
           )}

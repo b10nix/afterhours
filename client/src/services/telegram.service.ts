@@ -19,6 +19,8 @@ export class TelegramService {
   private activeBackCallback: (() => void) | null = null;
   private viewportListeners: Set<(payload: TelegramViewportChangedPayload) => void> = new Set();
   private themeListeners: Set<() => void> = new Set();
+  private activatedListeners: Set<() => void> = new Set();
+  private deactivatedListeners: Set<() => void> = new Set();
   private isInitialized = false;
 
   private boundHandleViewportChanged = (event?: any) => {
@@ -27,6 +29,14 @@ export class TelegramService {
 
   private boundHandleThemeChanged = () => {
     this.handleThemeChanged();
+  };
+
+  private boundHandleActivated = () => {
+    this.handleActivated();
+  };
+
+  private boundHandleDeactivated = () => {
+    this.handleDeactivated();
   };
 
   /**
@@ -173,15 +183,16 @@ export class TelegramService {
       tg.ready();
       tg.expand();
 
-      // Configure frame colors to match neutral dark background (#121212)
+      // Sync Telegram chrome colors with active app theme (falling back to midnight dark #121212)
+      const chromeColor = this.resolveChromeThemeColor();
       if (typeof tg.setHeaderColor === 'function') {
-        tg.setHeaderColor('#121212');
+        tg.setHeaderColor(chromeColor);
       }
       if (typeof tg.setBackgroundColor === 'function') {
-        tg.setBackgroundColor('#121212');
+        tg.setBackgroundColor(chromeColor);
       }
       if (typeof tg.setBottomBarColor === 'function') {
-        tg.setBottomBarColor('#121212');
+        tg.setBottomBarColor(chromeColor);
       }
 
       // Sync viewport dimensions
@@ -191,6 +202,8 @@ export class TelegramService {
         if (typeof tg.onEvent === 'function') {
           tg.onEvent('viewportChanged', this.boundHandleViewportChanged);
           tg.onEvent('themeChanged', this.boundHandleThemeChanged);
+          tg.onEvent('activated', this.boundHandleActivated);
+          tg.onEvent('deactivated', this.boundHandleDeactivated);
         }
         this.isInitialized = true;
       }
@@ -228,14 +241,32 @@ export class TelegramService {
     }
   }
 
+  private resolveChromeThemeColor(): string {
+    if (typeof document !== 'undefined') {
+      const activeTheme = document.documentElement?.getAttribute?.('data-theme');
+      if (activeTheme === 'editorial-paper') return '#F4F1EA';
+      if (activeTheme === 'editorial-midnight') return '#141311';
+      if (activeTheme === 'minimal-dark') return '#0A0A0A';
+      const metaColor = document
+        .querySelector?.('meta[name="theme-color"]')
+        ?.getAttribute?.('content')
+        ?.trim();
+      if (metaColor && /^#[0-9a-f]{6}$/i.test(metaColor)) {
+        return metaColor;
+      }
+    }
+    return '#121212';
+  }
+
   private handleThemeChanged(): void {
     const tg = this.getWebApp();
     if (tg) {
-      // Re-enforce neutral dark background & header for consistent theming
+      // Preserve active app theme chrome colors when Telegram emits themeChanged
+      const chromeColor = this.resolveChromeThemeColor();
       try {
-        if (typeof tg.setHeaderColor === 'function') tg.setHeaderColor('#121212');
-        if (typeof tg.setBackgroundColor === 'function') tg.setBackgroundColor('#121212');
-        if (typeof tg.setBottomBarColor === 'function') tg.setBottomBarColor('#121212');
+        if (typeof tg.setHeaderColor === 'function') tg.setHeaderColor(chromeColor);
+        if (typeof tg.setBackgroundColor === 'function') tg.setBackgroundColor(chromeColor);
+        if (typeof tg.setBottomBarColor === 'function') tg.setBottomBarColor(chromeColor);
       } catch {
         // Fallback for older Telegram clients
       }
@@ -246,6 +277,27 @@ export class TelegramService {
         listener();
       } catch (err) {
         console.warn('[TelegramService] Theme listener error:', err);
+      }
+    }
+  }
+
+  private handleActivated(): void {
+    this.syncViewportCssVariables();
+    for (const listener of this.activatedListeners) {
+      try {
+        listener();
+      } catch (err) {
+        console.warn('[TelegramService] Activated listener error:', err);
+      }
+    }
+  }
+
+  private handleDeactivated(): void {
+    for (const listener of this.deactivatedListeners) {
+      try {
+        listener();
+      } catch (err) {
+        console.warn('[TelegramService] Deactivated listener error:', err);
       }
     }
   }
@@ -267,6 +319,26 @@ export class TelegramService {
     this.themeListeners.add(callback);
     return () => {
       this.themeListeners.delete(callback);
+    };
+  }
+
+  /**
+   * Subscribe to Telegram Mini App foreground activation events.
+   */
+  public onActivated(callback: () => void): () => void {
+    this.activatedListeners.add(callback);
+    return () => {
+      this.activatedListeners.delete(callback);
+    };
+  }
+
+  /**
+   * Subscribe to Telegram Mini App background deactivation events.
+   */
+  public onDeactivated(callback: () => void): () => void {
+    this.deactivatedListeners.add(callback);
+    return () => {
+      this.deactivatedListeners.delete(callback);
     };
   }
 
@@ -411,6 +483,8 @@ export class TelegramService {
       try {
         tg.offEvent('viewportChanged', this.boundHandleViewportChanged);
         tg.offEvent('themeChanged', this.boundHandleThemeChanged);
+        tg.offEvent('activated', this.boundHandleActivated);
+        tg.offEvent('deactivated', this.boundHandleDeactivated);
       } catch {
         // Safe ignore
       }
@@ -425,6 +499,8 @@ export class TelegramService {
     this.activeBackCallback = null;
     this.viewportListeners.clear();
     this.themeListeners.clear();
+    this.activatedListeners.clear();
+    this.deactivatedListeners.clear();
     this.isInitialized = false;
   }
 }

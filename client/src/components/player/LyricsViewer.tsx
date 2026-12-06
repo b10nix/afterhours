@@ -17,6 +17,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { lyricsApi } from '../../api/lyrics.api';
+import { playbackDiagnostics } from '../../audio/playback-diagnostics';
 import { playbackService } from '../../services/playback.service';
 import { usePlayerStore } from '../../stores/player.store';
 import { LyricsDto, LyricsFormat } from '../../types/api.types';
@@ -36,7 +37,7 @@ export interface LyricsViewerProps {
   durationSec?: number;
   provider?: string;
   externalId?: string;
-  currentPlayheadSec: number;
+  currentPlayheadSec?: number;
   onLyricsFormatDetected?: (format: LyricsFormat | null) => void;
   /** Controlled preview mode (e.g. Admin preview) — renders without HTTP requests or interfering with playback */
   previewDto?: LyricsDto | null;
@@ -45,6 +46,7 @@ export interface LyricsViewerProps {
   onLineSelect?: (timeSec: number) => void;
   heightClassName?: string;
   collapsed?: boolean;
+  suspended?: boolean;
 }
 
 export const LyricsViewer: React.FC<LyricsViewerProps> = ({
@@ -63,8 +65,14 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
   onLineSelect,
   heightClassName = 'h-64 sm:h-72',
   collapsed = false,
+  suspended = false,
 }) => {
   const storePlaybackState = usePlayerStore((s) => s.playbackState);
+  const storePlayheadSec = usePlayerStore((s) =>
+    currentPlayheadSec === undefined ? s.telemetry.currentPlayheadSec : 0,
+  );
+  const authoritativePlayheadSec =
+    currentPlayheadSec !== undefined ? currentPlayheadSec : storePlayheadSec;
   const isPreviewMode = previewDto !== undefined;
   const effectiveIsPlaying = isPreviewMode
     ? Boolean(previewPlaying)
@@ -76,47 +84,121 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isUserScrolled, setIsUserScrolled] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
-  const [smoothPlayheadSec, setSmoothPlayheadSec] = useState(currentPlayheadSec);
+  const [rafCursor, setRafCursor] = useState<{
+    forPlayheadSec: number;
+    lineIdx: number;
+    wordIdx: number;
+  } | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const activeLineRef = useRef<HTMLElement | null>(null);
   const lookupSeqRef = useRef(0);
-  const syncAnchorRef = useRef<{ baseSec: number; updatedAtMs: number }>({
-    baseSec: currentPlayheadSec,
+  const syncAnchorRef = useRef<{
+    baseSec: number;
+    updatedAtMs: number;
+    lastProgressMoveMs: number;
+  }>({
+    baseSec: authoritativePlayheadSec,
     updatedAtMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+    lastProgressMoveMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
   });
+
+  playbackDiagnostics.recordUiUpdate('LyricsViewer');
 
   // Track authoritative playhead anchor whenever telemetry updates or playback seeks
   useEffect(() => {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    syncAnchorRef.current = { baseSec: currentPlayheadSec, updatedAtMs: now };
-    setSmoothPlayheadSec(currentPlayheadSec);
-  }, [currentPlayheadSec]);
+    const prevBase = syncAnchorRef.current.baseSec;
+    const moved = Math.abs(authoritativePlayheadSec - prevBase) > 0.005;
+    const jumped = Math.abs(authoritativePlayheadSec - prevBase) > 0.45;
+    syncAnchorRef.current = {
+      baseSec: authoritativePlayheadSec,
+      updatedAtMs: now,
+      lastProgressMoveMs:
+        moved || !effectiveIsPlaying ? now : syncAnchorRef.current.lastProgressMoveMs,
+    };
+    if (jumped) {
+      setRafCursor((prev) => (prev === null ? prev : null));
+    }
+  }, [authoritativePlayheadSec, effectiveIsPlaying]);
 
-  // Smooth intra-tick interpolation exclusively for Enhanced LRC while actively playing
+  // Sparse intra-tick word interpolation exclusively for Enhanced LRC while actively playing
   useEffect(() => {
     const isEnhancedPlaying =
-      resolved?.format === 'enhanced' && effectiveIsPlaying;
-    if (!isEnhancedPlaying) {
-      setSmoothPlayheadSec(currentPlayheadSec);
+      resolved?.format === 'enhanced' && effectiveIsPlaying && !suspended;
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!isEnhancedPlaying || prefersReducedMotion || !resolved) {
+      setRafCursor((prev) => (prev === null ? prev : null));
       return;
     }
 
     let rafId = 0;
+    let active = true;
     const tick = () => {
+      if (!active) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        rafId = 0;
+        return;
+      }
       const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      const elapsedSec = Math.max(0, (now - syncAnchorRef.current.updatedAtMs) / 1000);
-      // Bound extrapolation to avoid drifting ahead if telemetry pauses momentarily
-      const clampedDelta = Math.min(elapsedSec, 0.35);
-      setSmoothPlayheadSec(syncAnchorRef.current.baseSec + clampedDelta);
+      const anchor = syncAnchorRef.current;
+      // Freeze lookahead when authoritative playhead has stalled (>350ms without movement)
+      const msSinceMove = now - anchor.lastProgressMoveMs;
+      const elapsedSec = msSinceMove > 350 ? 0 : Math.max(0, (now - anchor.updatedAtMs) / 1000);
+      const clampedDelta = Math.min(elapsedSec, 0.25);
+      const lrcClockSec = anchor.baseSec + clampedDelta;
+      playbackDiagnostics.recordLrcTick(lrcClockSec, anchor.baseSec);
+
+      const nextLine = findActiveLineIndex(resolved.segments, lrcClockSec);
+      const nextWord =
+        nextLine >= 0 && resolved.segments[nextLine]?.words
+          ? findActiveWordIndex(resolved.segments[nextLine].words, lrcClockSec)
+          : -1;
+
+      setRafCursor((prev) => {
+        if (
+          prev &&
+          prev.lineIdx === nextLine &&
+          prev.wordIdx === nextWord &&
+          Math.abs(prev.forPlayheadSec - anchor.baseSec) <= 0.35
+        ) {
+          return prev;
+        }
+        return {
+          forPlayheadSec: anchor.baseSec,
+          lineIdx: nextLine,
+          wordIdx: nextWord,
+        };
+      });
+
       rafId = requestAnimationFrame(tick);
     };
 
-    rafId = requestAnimationFrame(tick);
-    return () => {
-      cancelAnimationFrame(rafId);
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden && active && !rafId) {
+        rafId = requestAnimationFrame(tick);
+      }
     };
-  }, [resolved?.format, effectiveIsPlaying, currentPlayheadSec]);
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
+    if (typeof document === 'undefined' || !document.hidden) {
+      rafId = requestAnimationFrame(tick);
+    }
+
+    return () => {
+      active = false;
+      if (rafId) cancelAnimationFrame(rafId);
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    };
+  }, [resolved, effectiveIsPlaying, suspended]);
 
   const lookupIdentity = useMemo(
     () =>
@@ -216,16 +298,72 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
     };
   }, [lookupIdentity, retryNonce, isPreviewMode, previewDto]);
 
-  const effectivePlayheadSec =
-    resolved?.format === 'enhanced' ? smoothPlayheadSec : currentPlayheadSec;
-
   const isSynced =
     resolved?.format === 'enhanced' || resolved?.format === 'standard';
 
+  const baseActiveCursor = useMemo(() => {
+    if (!resolved || !isSynced) {
+      return { lineIdx: -1, wordIdx: -1 };
+    }
+    const lineIdx = findActiveLineIndex(resolved.segments, authoritativePlayheadSec);
+    const wordIdx =
+      lineIdx >= 0 && resolved.segments[lineIdx]?.words
+        ? findActiveWordIndex(resolved.segments[lineIdx].words, authoritativePlayheadSec)
+        : -1;
+    return { lineIdx, wordIdx };
+  }, [resolved, isSynced, authoritativePlayheadSec]);
+
   const activeLineIdx = useMemo(() => {
     if (!resolved || !isSynced) return -1;
-    return findActiveLineIndex(resolved.segments, effectivePlayheadSec);
-  }, [resolved, isSynced, effectivePlayheadSec]);
+    if (
+      resolved.format === 'enhanced' &&
+      effectiveIsPlaying &&
+      !suspended &&
+      rafCursor !== null &&
+      Math.abs(authoritativePlayheadSec - rafCursor.forPlayheadSec) <= 0.35 &&
+      (rafCursor.lineIdx > baseActiveCursor.lineIdx ||
+        (rafCursor.lineIdx === baseActiveCursor.lineIdx &&
+          rafCursor.wordIdx >= baseActiveCursor.wordIdx))
+    ) {
+      return rafCursor.lineIdx;
+    }
+    return baseActiveCursor.lineIdx;
+  }, [
+    resolved,
+    isSynced,
+    effectiveIsPlaying,
+    suspended,
+    rafCursor,
+    authoritativePlayheadSec,
+    baseActiveCursor,
+  ]);
+
+  const activeWordIdxGlobal = useMemo(() => {
+    if (!resolved || resolved.format !== 'enhanced' || activeLineIdx < 0) return -1;
+    if (
+      effectiveIsPlaying &&
+      !suspended &&
+      rafCursor !== null &&
+      rafCursor.lineIdx === activeLineIdx &&
+      Math.abs(authoritativePlayheadSec - rafCursor.forPlayheadSec) <= 0.35 &&
+      (rafCursor.lineIdx > baseActiveCursor.lineIdx ||
+        rafCursor.wordIdx >= baseActiveCursor.wordIdx)
+    ) {
+      return rafCursor.wordIdx;
+    }
+    if (activeLineIdx === baseActiveCursor.lineIdx) {
+      return baseActiveCursor.wordIdx;
+    }
+    return findActiveWordIndex(resolved.segments[activeLineIdx]?.words, authoritativePlayheadSec);
+  }, [
+    resolved,
+    activeLineIdx,
+    effectiveIsPlaying,
+    suspended,
+    rafCursor,
+    authoritativePlayheadSec,
+    baseActiveCursor,
+  ]);
 
   // Collapsed mode must remain completely non-scrollable with zero manual scroll state
   useEffect(() => {
@@ -487,7 +625,7 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
               segment.words.length > 0;
             const activeWordIdx =
               isActiveLine && hasWords
-                ? findActiveWordIndex(segment.words, effectivePlayheadSec)
+                ? activeWordIdxGlobal
                 : -1;
             const isInteractiveLine = !collapsed && (!disableSeek || Boolean(onLineSelect));
 

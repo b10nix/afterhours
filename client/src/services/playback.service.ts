@@ -23,6 +23,7 @@ import {
   evaluateJamDriftCorrection,
   isPositionBuffered,
 } from '../audio';
+import { playbackDiagnostics } from '../audio/playback-diagnostics';
 import type { QueueItem } from '../types/player.types';
 import type {
   CreateRoomDto,
@@ -98,6 +99,7 @@ let lastJamDriftSeekAtMs = 0;
 let lastJamResyncAtMs = 0;
 let consecutiveJamResyncs = 0;
 let lastResyncGen = -1;
+let lastJamTelemetryUpdateMs = 0;
 const JAM_DRIFT_CHECK_INTERVAL_MS = 500;
 const JAM_RESYNC_COOLDOWN_MS = 8000;
 const JAM_MAX_CONSECUTIVE_RESYNCS = 3;
@@ -278,6 +280,21 @@ function evaluateJamDriftTick(): void {
       bufferedAheadSec = Math.max(bufferedAheadSec, end - audio.currentTime);
     }
   }
+
+  const shouldEmitTelemetry =
+    evaluation.action !== 'none' ||
+    prevTelemetry.lastDriftAction !== evaluation.action ||
+    nextCount !== prevCount ||
+    nextRateNudgeCount !== (prevTelemetry.rateNudgeCount ?? 0) ||
+    nextSeekCorrectionCount !== (prevTelemetry.seekCorrectionCount ?? 0) ||
+    nextResyncCount !== (prevTelemetry.resyncCount ?? 0) ||
+    playbackDiagnostics.isEnabled() ||
+    nowMs - lastJamTelemetryUpdateMs >= 2000;
+
+  if (!shouldEmitTelemetry) {
+    return;
+  }
+  lastJamTelemetryUpdateMs = nowMs;
 
   usePlayerStore.getState().updateTelemetry({
     measuredDriftMs: evaluation.driftMs,

@@ -23,6 +23,7 @@ import { useThemeStore, type AppTheme } from '../stores/theme.store';
 import { profileApi } from '../api/profile.api';
 import { overlayHistory } from '../services/overlay-history';
 import { OverlayPortal } from '../components/common/OverlayPortal';
+import { PlaybackDiagnosticsCard } from '../components/settings/PlaybackDiagnosticsCard';
 
 export const AVAILABLE_GENRES = [
   'Ambient',
@@ -615,6 +616,9 @@ export const SettingsSheet: FC<SettingsSheetProps> = ({ isOpen, onClose }) => {
               </button>
             </section>
           )}
+
+          {/* Playback & Performance Diagnostics (opt-in, zero overhead when off) */}
+          <PlaybackDiagnosticsCard onNotify={(msg, type) => showToast(msg, type)} />
 
           {/* Developer Diagnostics (Collapsed in dev) */}
           {isDev && (

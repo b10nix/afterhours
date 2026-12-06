@@ -15,8 +15,6 @@ export function useAudioPlayer() {
   const isMuted = usePlayerStore((s) => s.isMuted);
   const isFullPlayerOpen = usePlayerStore((s) => s.isFullPlayerOpen);
   const isDevStream = usePlayerStore((s) => s.isDevStream);
-  const telemetry = usePlayerStore((s) => s.telemetry);
-  const hasDriftWarning = usePlayerStore((s) => s.hasDriftWarning);
 
   const currentRoom = useRoomStore((s) => s.room);
   const isRoomJoined = useRoomStore((s) => s.isJoined);
@@ -113,8 +111,6 @@ export function useAudioPlayer() {
     isMuted,
     isFullPlayerOpen,
     isDevStream,
-    telemetry,
-    hasDriftWarning,
     currentRoom,
     isRoomPlayback,
     play,

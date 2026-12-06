@@ -46,7 +46,7 @@ describe('M8.2.2 AudioService FFmpeg Stability & Deterministic Fixture', () => {
     } as any);
   });
 
-  it('constructs FFmpeg args with -ss and -re before -i, -thread_queue_size 512, and -frag_duration 200000', () => {
+  it('constructs FFmpeg args with -ss and -re before -i (without FFmpeg 9.1-incompatible pre-input -thread_queue_size) and -frag_duration 200000', () => {
     const args = audioService.buildFfmpegArgs(
       { sourceType: 'file', uri: wavPath, seekPositionMs: 45_000 },
       128,
@@ -55,10 +55,12 @@ describe('M8.2.2 AudioService FFmpeg Stability & Deterministic Fixture', () => {
     expect(fs.existsSync(wavPath)).toBe(true);
     expect(args).toContain('-ss');
     expect(args).toContain('-re');
-    expect(args).toContain('-thread_queue_size');
     expect(args.indexOf('-ss')).toBeLessThan(args.indexOf('-i'));
     expect(args.indexOf('-re')).toBeLessThan(args.indexOf('-i'));
-    expect(args.indexOf('-thread_queue_size')).toBeLessThan(args.indexOf('-i'));
+    const threadQueueIdx = args.indexOf('-thread_queue_size');
+    if (threadQueueIdx !== -1) {
+      expect(threadQueueIdx).toBeGreaterThan(args.indexOf('-i'));
+    }
     const fragIdx = args.indexOf('-frag_duration');
     expect(fragIdx).toBeGreaterThan(-1);
     expect(args[fragIdx + 1]).toBe('200000');

@@ -24,8 +24,17 @@ import { ProgressBar, formatTime } from './ProgressBar';
 import { playbackService } from '../../services/playback.service';
 import { useUiStore } from '../../stores/ui.store';
 import { usePlayerStore } from '../../stores/player.store';
+import { playbackDiagnostics } from '../../audio/playback-diagnostics';
 import { getArtworkImageClass, normalizeTrackMetadata } from '../../utils/title-cleaner';
 import type { PlaybackState } from '../../types/player.types';
+
+const MiniPlayerPlayheadTime: React.FC<{ active: boolean }> = React.memo(({ active }) => {
+  const wholeSec = usePlayerStore((s) =>
+    active ? Math.floor(s.telemetry.currentPlayheadSec) : 0,
+  );
+  return <>{formatTime(wholeSec)}</>;
+});
+MiniPlayerPlayheadTime.displayName = 'MiniPlayerPlayheadTime';
 
 function getMiniPlayerStatus(
   playbackState: PlaybackState,
@@ -72,12 +81,14 @@ export const MiniPlayer: React.FC = () => {
     resumeBlockedAudio,
     toggleMute,
     setVolume,
+    isFullPlayerOpen,
     setFullPlayerOpen,
   } = useAudioPlayer();
   const isMobileKeyboardOpen = useUiStore((s) => s.isMobileKeyboardOpen);
-  const telemetry = usePlayerStore((s) => s.telemetry);
 
-  if (isMobileKeyboardOpen) {
+  playbackDiagnostics.recordUiUpdate('MiniPlayer');
+
+  if (isMobileKeyboardOpen || isFullPlayerOpen) {
     return null;
   }
 
@@ -153,7 +164,13 @@ export const MiniPlayer: React.FC = () => {
             }}
           >
             {artworkUrl ? (
-              <img src={artworkUrl} alt={title} className={getArtworkImageClass(artworkUrl)} />
+              <img
+                src={artworkUrl}
+                alt={title}
+                loading="lazy"
+                decoding="async"
+                className={getArtworkImageClass(artworkUrl)}
+              />
             ) : (
               <Music className="w-5 h-5 opacity-80" style={{ color: 'var(--accent)' }} />
             )}
@@ -293,7 +310,7 @@ export const MiniPlayer: React.FC = () => {
 
           <div className="w-full flex items-center gap-2 px-2">
             <span className="text-[10px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
-              {formatTime(currentTrack ? telemetry.currentPlayheadSec : 0)}
+              <MiniPlayerPlayheadTime active={Boolean(currentTrack)} />
             </span>
             <div className="flex-1">
               <ProgressBar compact />

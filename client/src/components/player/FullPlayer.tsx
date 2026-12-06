@@ -34,7 +34,9 @@ import {
   Users,
 } from 'lucide-react';
 import { useAudioPlayer } from '../../hooks/use-audio-player';
+import { playbackDiagnostics } from '../../audio/playback-diagnostics';
 import { overlayHistory } from '../../services/overlay-history';
+import { usePlayerStore } from '../../stores/player.store';
 import { useQueueStore } from '../../stores/queue.store';
 import { useFavoritesStore } from '../../stores/favorites.store';
 import { useThemeStore } from '../../stores/theme.store';
@@ -47,6 +49,87 @@ import { getArtworkImageClass, normalizeTrackMetadata } from '../../utils/title-
 import { findActiveLineIndex, findActiveWordIndex, resolveNormalizedLyrics } from '../../utils/lyrics-sync';
 
 const AURA_ENABLED_STORAGE_KEY = 'afterhours_aura_enabled';
+
+interface FullPlayerLyricTeaserProps {
+  previewLines: LyricsLineSegmentDto[];
+  detectedLyricsFormat: LyricsFormat | null;
+  onPress: () => void;
+}
+
+const FullPlayerLyricTeaser: React.FC<FullPlayerLyricTeaserProps> = React.memo(
+  ({ previewLines, detectedLyricsFormat, onPress }) => {
+    const playheadSec = usePlayerStore((s) =>
+      previewLines.length > 0 ? s.telemetry.currentPlayheadSec : 0,
+    );
+    const activeLineIdx =
+      previewLines.length > 0 ? findActiveLineIndex(previewLines, playheadSec) : -1;
+    const activePreviewLine =
+      activeLineIdx >= 0 ? previewLines[activeLineIdx] : previewLines[0] || null;
+    const activePreviewWordIdx =
+      activePreviewLine?.words && activePreviewLine.words.length > 0
+        ? findActiveWordIndex(activePreviewLine.words, playheadSec)
+        : -1;
+
+    return (
+      <button
+        type="button"
+        data-testid="live-lyric-preview"
+        onClick={onPress}
+        className="w-full flex items-center gap-2.5 px-1 py-1 text-left transition-opacity hover:opacity-85"
+      >
+        <span
+          className="w-1 h-4 rounded-full shrink-0"
+          style={{ backgroundColor: 'var(--accent)' }}
+        />
+        <div
+          key={activeLineIdx}
+          className="min-w-0 flex-1 text-sm font-editorial-serif italic line-clamp-2 leading-snug lyric-line-enter"
+          style={{ color: activePreviewLine?.text ? 'var(--text-primary)' : 'var(--text-muted)' }}
+        >
+          {activePreviewLine?.words && activePreviewLine.words.length > 0 ? (
+            <span>
+              {activePreviewLine.words.map((word, wIdx) => {
+                const isActive = wIdx === activePreviewWordIdx;
+                const isSung = activePreviewWordIdx >= 0 && wIdx < activePreviewWordIdx;
+                const lead =
+                  typeof word.leadingSpace === 'string'
+                    ? word.leadingSpace
+                    : word.leadingSpace
+                      ? ' '
+                      : wIdx > 0
+                        ? ' '
+                        : '';
+                const trail =
+                  typeof word.trailingSpace === 'string' ? word.trailingSpace : '';
+                return (
+                  <span
+                    key={word.id || `${activeLineIdx}-${wIdx}`}
+                    style={{
+                      opacity: isActive ? 1 : isSung ? 0.9 : 0.32,
+                      color: isActive || isSung ? 'var(--text-primary)' : 'var(--text-secondary)',
+                      textShadow: isActive ? '0 0 12px var(--accent-soft)' : 'none',
+                      transition: 'opacity 260ms ease, color 260ms ease, transform 260ms ease',
+                    }}
+                  >
+                    {lead}
+                    {word.text}
+                    {trail}
+                  </span>
+                );
+              })}
+            </span>
+          ) : (
+            activePreviewLine?.text ||
+            (detectedLyricsFormat === 'plain'
+              ? 'Lyrics available below — tap to read'
+              : 'No synchronized lyric line yet')
+          )}
+        </div>
+      </button>
+    );
+  },
+);
+FullPlayerLyricTeaser.displayName = 'FullPlayerLyricTeaser';
 
 function getRelativeLuminance(color: string): number {
   let r = 0, g = 0, b = 0;
@@ -82,15 +165,16 @@ export const FullPlayer: React.FC = () => {
     playbackState,
     isAutoplayBlocked,
     isPlaying,
-    telemetry,
     currentRoom,
     isRoomPlayback,
     resumeBlockedAudio,
   } = useAudioPlayer();
 
+  playbackDiagnostics.recordUiUpdate('FullPlayer');
+
   const navigate = useNavigate();
   const theme = useThemeStore((s) => s.theme);
-  const { addToast } = useUiStore();
+  const addToast = useUiStore((s) => s.addToast);
   const lyricNotesRef = useRef<HTMLDivElement | null>(null);
   const fullscreenLyricsDialogRef = useRef<HTMLDivElement | null>(null);
 
@@ -271,17 +355,6 @@ export const FullPlayer: React.FC = () => {
     ? currentRoom?.title || 'Private Twin'
     : 'Personal Listening';
 
-  const activeLineIdx =
-    previewLines.length > 0
-      ? findActiveLineIndex(previewLines, telemetry.currentPlayheadSec)
-      : -1;
-  const activePreviewLine =
-    activeLineIdx >= 0 ? previewLines[activeLineIdx] : previewLines[0] || null;
-  const activePreviewWordIdx =
-    activePreviewLine?.words && activePreviewLine.words.length > 0
-      ? findActiveWordIndex(activePreviewLine.words, telemetry.currentPlayheadSec)
-      : -1;
-
   const handleShareCurrent = async () => {
     if (!trackId) return;
     const res = await shareTrackViaTelegram({
@@ -453,63 +526,13 @@ export const FullPlayer: React.FC = () => {
         </div>
 
         {/* 4.4 Live Single-Line Lyrics Preview (Enhanced LRC word-by-word + smooth line transition) */}
-        <button
-          type="button"
-          data-testid="live-lyric-preview"
-          onClick={() =>
+        <FullPlayerLyricTeaser
+          previewLines={previewLines}
+          detectedLyricsFormat={detectedLyricsFormat}
+          onPress={() =>
             lyricNotesRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
           }
-          className="w-full flex items-center gap-2.5 px-1 py-1 text-left transition-opacity hover:opacity-85"
-        >
-          <span
-            className="w-1 h-4 rounded-full shrink-0"
-            style={{ backgroundColor: 'var(--accent)' }}
-          />
-          <div
-            key={activeLineIdx}
-            className="min-w-0 flex-1 text-sm font-editorial-serif italic line-clamp-2 leading-snug lyric-line-enter"
-            style={{ color: activePreviewLine?.text ? 'var(--text-primary)' : 'var(--text-muted)' }}
-          >
-            {activePreviewLine?.words && activePreviewLine.words.length > 0 ? (
-              <span>
-                {activePreviewLine.words.map((word, wIdx) => {
-                  const isActive = wIdx === activePreviewWordIdx;
-                  const isSung = activePreviewWordIdx >= 0 && wIdx < activePreviewWordIdx;
-                  const lead =
-                    typeof word.leadingSpace === 'string'
-                      ? word.leadingSpace
-                      : word.leadingSpace
-                        ? ' '
-                        : wIdx > 0
-                          ? ' '
-                          : '';
-                  const trail =
-                    typeof word.trailingSpace === 'string' ? word.trailingSpace : '';
-                  return (
-                    <span
-                      key={word.id || `${activeLineIdx}-${wIdx}`}
-                      style={{
-                        opacity: isActive ? 1 : isSung ? 0.9 : 0.32,
-                        color: isActive || isSung ? 'var(--text-primary)' : 'var(--text-secondary)',
-                        textShadow: isActive ? '0 0 12px var(--accent-soft)' : 'none',
-                        transition: 'opacity 260ms ease, color 260ms ease, transform 260ms ease',
-                      }}
-                    >
-                      {lead}
-                      {word.text}
-                      {trail}
-                    </span>
-                  );
-                })}
-              </span>
-            ) : (
-              activePreviewLine?.text ||
-              (detectedLyricsFormat === 'plain'
-                ? 'Lyrics available below — tap to read'
-                : 'No synchronized lyric line yet')
-            )}
-          </div>
-        </button>
+        />
 
         {/* 4.5 Track Title & Quick Save State */}
         <div className="flex items-center justify-between gap-3 px-1 min-w-0">
@@ -692,12 +715,12 @@ export const FullPlayer: React.FC = () => {
           currentTrack={currentTrack}
           normalizedTitle={title}
           normalizedArtist={artist}
-          currentPlayheadSec={telemetry.currentPlayheadSec}
           detectedLyricsFormat={detectedLyricsFormat}
           onLyricsFormatDetected={setDetectedLyricsFormat}
           onOpenFullscreenLyrics={() => openSheet('lyrics_fullscreen')}
           onOpenEqDrawer={() => openSheet('eq')}
           isRoomPlayback={isRoomPlayback}
+          isFullscreenLyricsOpen={activeSheet === 'lyrics_fullscreen'}
         />
       </div>
 
@@ -1104,7 +1127,6 @@ export const FullPlayer: React.FC = () => {
               durationSec={currentTrack?.durationSec}
               provider={currentTrack?.provider}
               externalId={currentTrack?.externalId}
-              currentPlayheadSec={telemetry.currentPlayheadSec}
               onLyricsFormatDetected={setDetectedLyricsFormat}
               heightClassName="flex-1 min-h-0"
             />

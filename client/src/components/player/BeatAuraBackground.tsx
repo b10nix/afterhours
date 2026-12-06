@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { audioEffects } from '../../audio/audio-effects';
+import { playbackDiagnostics } from '../../audio/playback-diagnostics';
 import { useThemeStore } from '../../stores/theme.store';
 
 export type AuraColorPreset = 'auto' | 'purple' | 'green' | 'sky' | 'orange' | 'white';
@@ -33,8 +34,8 @@ export const BeatAuraBackground: React.FC<BeatAuraBackgroundProps> = ({
     '#9333EA',
     '#52B788',
   ]);
-  const [beatEnergy, setBeatEnergy] = useState<number>(0);
   const smoothEnergyRef = useRef<number>(0);
+  const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!enabled || preset !== 'auto' || !artworkUrl) return;
@@ -86,24 +87,52 @@ export const BeatAuraBackground: React.FC<BeatAuraBackgroundProps> = ({
       ? ['#B8B3A8', '#CBD5E1', '#D6D1C7']
       : [rawC1, rawC2, rawC3];
 
+  const baseIdleOpacity = isPaper ? 0.32 : 0.38;
+
   useEffect(() => {
     onActiveColorChange?.(rawC1);
   }, [rawC1, onActiveColorChange]);
 
-  // Smooth harmonic + Web Audio bass/energy reactivity
+  // Smooth harmonic + Web Audio bass/energy reactivity via direct CSS style updates (0 React re-renders)
   useEffect(() => {
-    if (!enabled || !isPlaying) {
+    const el = containerRef.current;
+    const applyVisualState = (energy: number, active: boolean) => {
+      if (!el) return;
+      const opacity = isPaper
+        ? active
+          ? 0.34 + energy * 0.11
+          : 0.32
+        : active
+          ? 0.62 + energy * 0.23
+          : 0.38;
+      const scale = active ? 1 + energy * 0.05 : 1;
+      el.style.opacity = opacity.toFixed(3);
+      el.style.transform = `scale3d(${scale.toFixed(3)}, ${scale.toFixed(3)}, 1)`;
+    };
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    if (!enabled || !isPlaying || prefersReducedMotion) {
       smoothEnergyRef.current = 0;
-      setBeatEnergy(0);
+      applyVisualState(0, false);
       return;
     }
 
     let rafId = 0;
+    let active = true;
     let lastUpdate = 0;
     let freqBuf: Uint8Array<ArrayBuffer> | null = null;
 
     const tick = (now: number) => {
-      if (now - lastUpdate >= 60) {
+      if (!active) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        rafId = 0;
+        return;
+      }
+      if (now - lastUpdate >= 85) {
         lastUpdate = now;
         const analyser = audioEffects.getAnalyser();
         let targetEnergy = 0.25 + 0.2 * Math.sin(now / 1200);
@@ -127,86 +156,76 @@ export const BeatAuraBackground: React.FC<BeatAuraBackgroundProps> = ({
 
         // Smooth EMA to prevent harsh flickering
         smoothEnergyRef.current = smoothEnergyRef.current * 0.78 + targetEnergy * 0.22;
-        setBeatEnergy(smoothEnergyRef.current);
+        applyVisualState(smoothEnergyRef.current, true);
+        playbackDiagnostics.recordBeatAuraUpdate();
       }
       rafId = window.requestAnimationFrame(tick);
     };
 
-    rafId = window.requestAnimationFrame(tick);
-    return () => {
-      if (rafId) window.cancelAnimationFrame(rafId);
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden && active && !rafId) {
+        rafId = window.requestAnimationFrame(tick);
+      }
     };
-  }, [enabled, isPlaying]);
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
+    if (typeof document === 'undefined' || !document.hidden) {
+      rafId = window.requestAnimationFrame(tick);
+    }
+
+    return () => {
+      active = false;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    };
+  }, [enabled, isPlaying, isPaper]);
 
   if (!enabled) return null;
 
   const blendMode = isPaper ? 'multiply' : 'screen';
-  // Dark mode: 0.38 idle -> 0.65..0.85 peak during beats; Paper: 0.32..0.45 soft watercolor
-  const containerOpacity = isPaper
-    ? isPlaying
-      ? 0.34 + beatEnergy * 0.11
-      : 0.32
-    : isPlaying
-      ? 0.62 + beatEnergy * 0.23
-      : 0.38;
-
-  const pulseScale = isPlaying ? 1 + beatEnergy * 0.06 : 1;
 
   return (
     <div
+      ref={containerRef}
       data-testid="beat-aura-bg"
       aria-hidden="true"
       className="pointer-events-none fixed z-0 overflow-hidden"
       style={{
         inset: '-16%',
         mixBlendMode: blendMode,
-        opacity: containerOpacity,
-        transform: `scale(${pulseScale.toFixed(3)})`,
+        opacity: baseIdleOpacity,
+        transform: 'scale3d(1, 1, 1)',
+        willChange: 'opacity, transform',
         transition: 'opacity 320ms ease, transform 240ms ease-out',
       }}
     >
-      {/* Large layered radial orbs */}
+      {/* Large feathered radial gradients (GPU-light, no heavy offscreen CSS filter blur passes) */}
       <div
-        className="editorial-aurora-orb absolute top-[4%] left-[6%] w-[58%] h-[52%] rounded-full"
+        className="editorial-aurora-orb absolute top-[-4%] left-[-2%] w-[72%] h-[68%] rounded-full"
         style={{
-          background: `radial-gradient(circle, ${c1} 0%, transparent 70%)`,
-          filter: 'blur(72px)',
+          background: `radial-gradient(circle, ${c1} 0%, ${c1}55 32%, transparent 72%)`,
+          opacity: 0.78,
         }}
       />
       <div
-        className="editorial-aurora-orb absolute bottom-[6%] right-[4%] w-[62%] h-[56%] rounded-full"
+        className="editorial-aurora-orb absolute bottom-[-4%] right-[-2%] w-[76%] h-[72%] rounded-full"
         style={{
-          background: `radial-gradient(circle, ${c2} 0%, transparent 72%)`,
-          filter: 'blur(84px)',
+          background: `radial-gradient(circle, ${c2} 0%, ${c2}4D 34%, transparent 74%)`,
+          opacity: 0.75,
           animationDelay: '-6s',
         }}
       />
       <div
-        className="editorial-aurora-orb absolute top-[34%] left-[26%] w-[52%] h-[48%] rounded-full"
+        className="editorial-aurora-orb absolute top-[24%] left-[16%] w-[68%] h-[62%] rounded-full"
         style={{
-          background: `radial-gradient(circle, ${c3} 0%, transparent 72%)`,
-          filter: 'blur(64px)',
-          animationDelay: '-11s',
-        }}
-      />
-
-      {/* Overlapping soft gradient waves */}
-      <div
-        className="editorial-aurora-orb absolute top-[18%] right-[14%] w-[64%] h-[36%] rounded-full"
-        style={{
-          background: `linear-gradient(125deg, ${c1} 0%, ${c2} 55%, transparent 100%)`,
-          filter: 'blur(42px)',
-          opacity: 0.7,
-          animationDelay: '-3s',
-        }}
-      />
-      <div
-        className="editorial-aurora-orb absolute bottom-[18%] left-[12%] w-[60%] h-[34%] rounded-full"
-        style={{
-          background: `linear-gradient(305deg, ${c2} 0%, ${c3} 55%, transparent 100%)`,
-          filter: 'blur(42px)',
+          background: `radial-gradient(circle, ${c3} 0%, ${c3}40 30%, transparent 72%)`,
           opacity: 0.65,
-          animationDelay: '-9s',
+          animationDelay: '-11s',
         }}
       />
     </div>

@@ -4,8 +4,8 @@
  * - Preamp + Automatic Headroom / Clipping Protection
  * - Bass Boost (120Hz lowshelf +6dB)
  * - DynamicsCompressor normalization / safety ceiling
- * - AnalyserNode (fftSize 2048, smoothing 0.75) for real-time visualizer
- * - Memoized per HTMLAudioElement to guarantee a single MediaElementAudioSourceNode
+ * - AnalyserNode (fftSize 2048, smoothing 0.75) connected only when DSP or analyser consumers are active
+ * - Lazy MediaElementAudioSourceNode attachment & true minimal bypass topology when no DSP is needed
  */
 
 import {
@@ -16,6 +16,7 @@ import {
   type EqBandConfig,
   type EqMode,
 } from '../types/eq.types';
+import { playbackDiagnostics, type AudioGraphMode } from './playback-diagnostics';
 
 export const MAX_EQ_FILTERS = 16;
 
@@ -27,6 +28,34 @@ export interface AudioChain {
   compressor: DynamicsCompressorNode;
   master: GainNode;
   analyser: AnalyserNode;
+  topologyKey: string;
+  activeNodeCount: number;
+  graphMode: Exclude<AudioGraphMode, 'native-unattached'>;
+}
+
+export function isNonIdentityBand(band: EqBandConfig | undefined): boolean {
+  if (!band || band.enabled === false) return false;
+  if (band.type === 'lowpass' || band.type === 'highpass' || band.type === 'notch') {
+    return true;
+  }
+  return Math.abs(band.gainDb || 0) > 0.01;
+}
+
+export function requiresDspProcessing(state: AudioEffectsState): boolean {
+  if (state.bassBoostEnabled || state.normalizationEnabled || state.monoEnabled) {
+    return true;
+  }
+  if (state.eqEnabled) {
+    if (Math.abs(state.effectivePreampDb || 0) > 0.01) {
+      return true;
+    }
+    for (const band of state.bands) {
+      if (isNonIdentityBand(band)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function computeEffectivePreamp(params: {
@@ -75,10 +104,12 @@ function dbToLinear(db: number): number {
 
 class AudioEffectsEngine {
   private ctx: AudioContext | null = null;
+  private ctxStateBound = false;
   private chains = new WeakMap<HTMLAudioElement, AudioChain>();
   private activeElement: HTMLAudioElement | null = null;
   private activeChain: AudioChain | null = null;
   private mediaSourceCount = 0;
+  private analyserConsumers = 0;
 
   private state: AudioEffectsState = this.withComputedHeadroom({
     eqEnabled: true,
@@ -93,7 +124,7 @@ class AudioEffectsEngine {
     bands: buildDefaultGraphic10Bands(),
     customGains: [0, 0, 0, 0, 0],
     bassBoostEnabled: false,
-    normalizationEnabled: true,
+    normalizationEnabled: false,
     monoEnabled: false,
   });
 
@@ -118,6 +149,22 @@ class AudioEffectsEngine {
     };
   }
 
+  private reportContextDiagnostics(): void {
+    const ctx = this.ctx;
+    const graphMode: AudioGraphMode = this.activeChain
+      ? this.activeChain.graphMode
+      : 'native-unattached';
+    const ctxAny = ctx as (AudioContext & { outputLatency?: number }) | null;
+    playbackDiagnostics.recordAudioContextInfo({
+      state: ctx?.state ?? 'uninitialized',
+      sampleRate: ctx?.sampleRate ?? null,
+      baseLatencySec: typeof ctx?.baseLatency === 'number' ? ctx.baseLatency : null,
+      outputLatencySec: typeof ctxAny?.outputLatency === 'number' ? ctxAny.outputLatency : null,
+      graphMode,
+      activeNodeCount: this.activeChain?.activeNodeCount ?? 0,
+    });
+  }
+
   public getContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
 
@@ -127,7 +174,19 @@ class AudioEffectsEngine {
           window.AudioContext ||
           (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
         if (AudioCtx) {
-          this.ctx = new AudioCtx();
+          try {
+            // Prefer 'playback' latencyHint on mobile WebView so OS hardware audio buffer is larger
+            this.ctx = new AudioCtx({ latencyHint: 'playback' });
+          } catch {
+            this.ctx = new AudioCtx();
+          }
+          if (this.ctx && !this.ctxStateBound) {
+            this.ctxStateBound = true;
+            this.ctx.addEventListener?.('statechange', () => {
+              this.reportContextDiagnostics();
+            });
+          }
+          this.reportContextDiagnostics();
         }
       } catch {
         this.ctx = null;
@@ -136,18 +195,75 @@ class AudioEffectsEngine {
     return this.ctx;
   }
 
+  public isDspActive(): boolean {
+    return requiresDspProcessing(this.state);
+  }
+
   public async unlock(): Promise<void> {
+    // Do not force-create AudioContext while element runs unattached native OS audio output
+    if (!this.ctx && !this.activeChain && !requiresDspProcessing(this.state)) {
+      return;
+    }
     const ctx = this.getContext();
-    if (ctx && ctx.state === 'suspended') {
+    if (ctx && (ctx.state === 'suspended' || (ctx.state as string) === 'interrupted')) {
       try {
         await ctx.resume();
         if (this.activeElement?.dataset) {
           this.activeElement.dataset.audioContextState = ctx.state;
         }
+        this.reportContextDiagnostics();
       } catch {
-        // Ignored if browser blocks resume
+        // Ignored if browser blocks resume until user gesture
       }
     }
+  }
+
+  public async suspendIfIdle(): Promise<void> {
+    if (!this.ctx || this.ctx.state !== 'running') return;
+    try {
+      await this.ctx.suspend();
+      if (this.activeElement?.dataset) {
+        this.activeElement.dataset.audioContextState = this.ctx.state;
+      }
+      this.reportContextDiagnostics();
+    } catch {
+      // Ignored
+    }
+  }
+
+  /**
+   * Registers an HTMLAudioElement and defers creating MediaElementAudioSourceNode
+   * until DSP/analyser processing is actually needed. If this element was already
+   * captured previously, re-uses its memoized AudioChain cleanly without recreating it.
+   */
+  public attachOrDefer(audio: HTMLAudioElement): AudioChain | null {
+    this.activeElement = audio;
+    const existingChain = this.chains.get(audio);
+    if (existingChain) {
+      return this.attach(audio);
+    }
+    if (requiresDspProcessing(this.state) || this.analyserConsumers > 0) {
+      return this.attach(audio);
+    }
+    this.activeChain = null;
+    if (audio.dataset) {
+      audio.dataset.eqConnected = 'native-deferred';
+    }
+    this.reportContextDiagnostics();
+    return null;
+  }
+
+  public registerAnalyserConsumer(): () => void {
+    this.analyserConsumers += 1;
+    if (this.activeChain) {
+      this.applyStateToNodes();
+    }
+    return () => {
+      this.analyserConsumers = Math.max(0, this.analyserConsumers - 1);
+      if (this.activeChain) {
+        this.applyStateToNodes();
+      }
+    };
   }
 
   public attach(audio: HTMLAudioElement): AudioChain | null {
@@ -155,6 +271,7 @@ class AudioEffectsEngine {
     if (!ctx) return null;
 
     if (this.activeElement === audio && this.activeChain) {
+      this.applyStateToNodes();
       return this.activeChain;
     }
 
@@ -163,33 +280,30 @@ class AudioEffectsEngine {
       if (!chain) {
         chain = this.buildChain(ctx, audio);
         this.chains.set(audio, chain);
-      } else {
-        try {
-          chain.source.connect(chain.preAmp);
-        } catch {
-          // Already connected
-        }
       }
 
       if (this.activeElement && this.activeElement !== audio) {
         const prev = this.chains.get(this.activeElement);
-        try {
-          prev?.source.disconnect();
-        } catch {
-          // Stale source
+        if (prev) {
+          try {
+            prev.source.disconnect();
+          } catch {
+            // Already disconnected
+          }
+          prev.topologyKey = 'disconnected';
         }
       }
 
       this.activeElement = audio;
       this.activeChain = chain;
-
       this.applyStateToNodes();
 
       if (audio.dataset) {
+        audio.dataset.eqConnected = chain.graphMode;
         audio.dataset.audioContextState = ctx.state;
-        audio.dataset.eqConnected = 'true';
       }
 
+      this.reportContextDiagnostics();
       return chain;
     } catch {
       return null;
@@ -224,22 +338,11 @@ class AudioEffectsEngine {
     compressor.release.value = 0.25;
 
     const master = ctx.createGain();
+    master.gain.value = 1;
 
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 2048;
     analyser.smoothingTimeConstant = 0.75;
-
-    source.connect(preAmp);
-    let head: AudioNode = preAmp;
-    for (const filter of eqFilters) {
-      head.connect(filter);
-      head = filter;
-    }
-    head.connect(bassBoost);
-    bassBoost.connect(compressor);
-    compressor.connect(master);
-    master.connect(analyser);
-    analyser.connect(ctx.destination);
 
     return {
       source,
@@ -249,7 +352,117 @@ class AudioEffectsEngine {
       compressor,
       master,
       analyser,
+      topologyKey: '',
+      activeNodeCount: 0,
+      graphMode: 'minimal-bypass',
     };
+  }
+
+  private rewireChainIfTopologyChanged(
+    chain: AudioChain,
+    activeBandIndices: number[],
+    usePreAmp: boolean,
+    useBassBoost: boolean,
+    useCompressor: boolean,
+    useAnalyser: boolean,
+  ): void {
+    const dspActive =
+      usePreAmp ||
+      activeBandIndices.length > 0 ||
+      useBassBoost ||
+      useCompressor ||
+      this.state.monoEnabled;
+    const key = [
+      dspActive ? 'dsp' : 'bypass',
+      usePreAmp ? 'p' : '-',
+      activeBandIndices.join(','),
+      useBassBoost ? 'b' : '-',
+      useCompressor ? 'c' : '-',
+      useAnalyser ? 'a' : '-',
+    ].join('|');
+
+    if (chain.topologyKey === key) {
+      return;
+    }
+
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    const nodesToReset: AudioNode[] = [
+      chain.source,
+      chain.preAmp,
+      ...chain.eqFilters,
+      chain.bassBoost,
+      chain.compressor,
+      chain.master,
+      chain.analyser,
+    ];
+    for (const node of nodesToReset) {
+      try {
+        node.disconnect();
+      } catch {
+        // Ignore if not connected
+      }
+    }
+
+    let head: AudioNode = chain.source;
+    let count = 1; // source node
+
+    if (!dspActive) {
+      head.connect(chain.master);
+      head = chain.master;
+      count += 1;
+      if (useAnalyser) {
+        head.connect(chain.analyser);
+        head = chain.analyser;
+        count += 1;
+      }
+      head.connect(ctx.destination);
+      chain.topologyKey = key;
+      chain.activeNodeCount = count;
+      chain.graphMode = 'minimal-bypass';
+      return;
+    }
+
+    if (usePreAmp) {
+      head.connect(chain.preAmp);
+      head = chain.preAmp;
+      count += 1;
+    }
+
+    for (const idx of activeBandIndices) {
+      const filter = chain.eqFilters[idx];
+      head.connect(filter);
+      head = filter;
+      count += 1;
+    }
+
+    if (useBassBoost) {
+      head.connect(chain.bassBoost);
+      head = chain.bassBoost;
+      count += 1;
+    }
+
+    if (useCompressor) {
+      head.connect(chain.compressor);
+      head = chain.compressor;
+      count += 1;
+    }
+
+    head.connect(chain.master);
+    head = chain.master;
+    count += 1;
+
+    if (useAnalyser) {
+      head.connect(chain.analyser);
+      head = chain.analyser;
+      count += 1;
+    }
+
+    head.connect(ctx.destination);
+    chain.topologyKey = key;
+    chain.activeNodeCount = count;
+    chain.graphMode = 'active-dsp';
   }
 
   public getActiveChain(): AudioChain | null {
@@ -257,20 +470,33 @@ class AudioEffectsEngine {
   }
 
   public getDiagnostics() {
+    const ctxAny = this.ctx as (AudioContext & { outputLatency?: number }) | null;
     return {
       mediaSourceCount: this.mediaSourceCount,
       hasActiveChain: Boolean(this.activeChain),
+      graphMode: (this.activeChain?.graphMode ?? 'native-unattached') as AudioGraphMode,
+      activeNodeCount: this.activeChain?.activeNodeCount ?? 0,
       contextState: this.ctx?.state ?? 'uninitialized',
+      sampleRate: this.ctx?.sampleRate ?? null,
+      baseLatencySec: typeof this.ctx?.baseLatency === 'number' ? this.ctx.baseLatency : null,
+      outputLatencySec: typeof ctxAny?.outputLatency === 'number' ? ctxAny.outputLatency : null,
       eqEnabled: this.state.eqEnabled,
       mode: this.state.mode,
       activePresetId: this.state.activePresetId,
       preampDb: this.state.preampDb,
       effectivePreampDb: this.state.effectivePreampDb,
+      normalizationEnabled: this.state.normalizationEnabled,
     };
   }
 
   public getAnalyser(): AnalyserNode | null {
-    return this.activeChain?.analyser ?? null;
+    if (!this.activeChain || !this.activeChain.analyser) {
+      return null;
+    }
+    if (this.analyserConsumers === 0 && !requiresDspProcessing(this.state)) {
+      return null;
+    }
+    return this.activeChain.analyser;
   }
 
   public getState(): AudioEffectsState {
@@ -288,7 +514,19 @@ class AudioEffectsEngine {
 
   private notify(): void {
     this.state = this.withComputedHeadroom(this.state);
-    this.applyStateToNodes();
+    // Attach lazily if user just turned DSP on while playing natively
+    if (
+      this.activeElement &&
+      !this.activeChain &&
+      requiresDspProcessing(this.state)
+    ) {
+      this.attach(this.activeElement);
+    } else {
+      this.applyStateToNodes();
+    }
+    if (this.activeElement && !this.activeElement.paused && requiresDspProcessing(this.state)) {
+      void this.unlock().catch(() => {});
+    }
     this.saveToStorage();
     const snapshot = this.getState();
     for (const listener of this.listeners) {
@@ -408,7 +646,6 @@ class AudioEffectsEngine {
     this.state.activePresetType = 'public';
     this.state.activePresetName = preset.name;
     this.state.customGains = [...preset.gains];
-    // Map 5-band preset onto 10-band graphic smoothly
     const g = preset.gains;
     const mapped10 = [g[0], g[0], g[1], g[1], g[2], g[2], g[3], g[3], g[4], g[4]];
     this.state.mode = 'graphic10';
@@ -475,15 +712,13 @@ class AudioEffectsEngine {
     if (!this.activeChain) return;
 
     const { preAmp, eqFilters, bassBoost, compressor, master } = this.activeChain;
+    const activeBandIndices: number[] = [];
 
-    // Apply Preamp with automatic headroom protection
-    preAmp.gain.value = dbToLinear(this.state.effectivePreampDb);
-
-    // Apply up to 16 BiquadFilterNodes; bypass unused slots
+    // Update filter params only for active slots; keep unused slots identity
     for (let i = 0; i < eqFilters.length; i++) {
       const filter = eqFilters[i];
       const band = this.state.bands[i];
-      if (this.state.eqEnabled && band && band.enabled !== false) {
+      if (this.state.eqEnabled && isNonIdentityBand(band)) {
         filter.type = band.type;
         filter.frequency.value = band.frequency;
         filter.Q.value = band.q;
@@ -491,19 +726,32 @@ class AudioEffectsEngine {
           band.type === 'lowpass' || band.type === 'highpass' || band.type === 'notch'
             ? 0
             : band.gainDb;
+        activeBandIndices.push(i);
       } else {
         filter.type = 'peaking';
         filter.gain.value = 0;
       }
     }
 
-    bassBoost.gain.value = this.state.bassBoostEnabled ? 6 : 0;
+    const usePreAmp =
+      this.state.eqEnabled && Math.abs(this.state.effectivePreampDb || 0) > 0.01;
+    preAmp.gain.value = usePreAmp ? dbToLinear(this.state.effectivePreampDb) : 1;
 
+    const useBassBoost = this.state.bassBoostEnabled;
+    bassBoost.gain.value = useBassBoost ? 6 : 0;
+
+    const hasPositiveBoost =
+      useBassBoost ||
+      (this.state.eqEnabled &&
+        (this.state.effectivePreampDb > 0.1 ||
+          activeBandIndices.some((idx) => (this.state.bands[idx]?.gainDb ?? 0) > 0.5)));
+
+    // Engage DynamicsCompressor only for Normalization or safety clipping protection under positive boost
+    const useCompressor = this.state.normalizationEnabled || hasPositiveBoost;
     if (this.state.normalizationEnabled) {
       compressor.threshold.value = -24;
       compressor.ratio.value = 4;
-    } else {
-      // Soft safety limiter at -1 dBFS to prevent digital clipping
+    } else if (useCompressor) {
       compressor.threshold.value = -1;
       compressor.ratio.value = 12;
     }
@@ -517,6 +765,42 @@ class AudioEffectsEngine {
       master.channelCountMode = 'max';
       master.channelInterpretation = 'speakers';
     }
+
+    const useAnalyser = this.analyserConsumers > 0;
+    this.rewireChainIfTopologyChanged(
+      this.activeChain,
+      activeBandIndices,
+      usePreAmp,
+      useBassBoost,
+      useCompressor,
+      useAnalyser,
+    );
+
+    if (this.activeElement?.dataset) {
+      this.activeElement.dataset.eqConnected = this.activeChain.graphMode;
+    }
+    this.reportContextDiagnostics();
+  }
+
+  public destroy(): void {
+    if (this.activeChain) {
+      try {
+        this.activeChain.source.disconnect();
+      } catch {
+        // Ignored
+      }
+    }
+    this.activeChain = null;
+    this.activeElement = null;
+    this.chains = new WeakMap<HTMLAudioElement, AudioChain>();
+    this.analyserConsumers = 0;
+    if (this.ctx) {
+      const closing = this.ctx;
+      this.ctx = null;
+      this.ctxStateBound = false;
+      void closing.close?.()?.catch?.(() => {});
+    }
+    this.reportContextDiagnostics();
   }
 
   private saveToStorage(): void {

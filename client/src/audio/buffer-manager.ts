@@ -4,6 +4,8 @@
  * old range eviction (>10s behind playhead), and playback drift telemetry.
  */
 
+import { playbackDiagnostics } from './playback-diagnostics';
+
 export interface BufferManagerCallbacks {
   onDriftUpdate?: (driftSec: number, bufferedEndSec: number, currentTimeSec: number) => void;
   onBufferedChange?: () => void;
@@ -62,10 +64,14 @@ export class BufferManager {
   private initSegmentAppends = 0;
   private mediaFragmentAppends = 0;
   private errorCount = 0;
+  private quotaRetryCount = 0;
+  private quotaRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // Preserve at least 10 seconds behind playhead on routine or quota evictions
+  // Preserve at least 10 seconds behind playhead on routine evictions
   private static readonly PRESERVE_BEHIND_SEC = 10;
   private static readonly EVICTION_INTERVAL_MS = 15000;
+  private static readonly MAX_QUOTA_RETRIES = 3;
+  private static readonly MAX_FORWARD_KEEP_SEC = 15;
   private lastEvictionTime = 0;
 
   constructor(callbacks?: BufferManagerCallbacks) {
@@ -133,6 +139,7 @@ export class BufferManager {
 
     if (!wasEvicting) {
       this.successfulAppends++;
+      this.quotaRetryCount = 0;
       if (this.currentItem?.isInit) {
         this.initSegmentAppends++;
       } else {
@@ -140,6 +147,16 @@ export class BufferManager {
       }
       this.currentItem = null;
     }
+
+    const currentTime = this.audio?.currentTime ?? 0;
+    const bufferedRanges = this.getBufferedRanges();
+    const bufferedEnd = this.sb ? resolveBufferedEndForPosition(this.sb.buffered, currentTime) : 0;
+    playbackDiagnostics.recordAppendEnd({
+      wasEvicting,
+      queueLen: this.queue.length,
+      bufferRunwaySec: Math.max(0, bufferedEnd - currentTime),
+      bufferedRanges,
+    });
 
     // Check drift and telemetry after every buffer update
     this.evaluateDrift();
@@ -168,6 +185,7 @@ export class BufferManager {
       this.resolveClearWaiters();
     }
     const err = new Error(`SourceBuffer error encountered: ${e.type}`);
+    playbackDiagnostics.recordSourceBufferError(err.message);
     this.callbacks.onError?.(err);
   };
 
@@ -213,6 +231,7 @@ export class BufferManager {
     try {
       this.isProcessing = true;
       this.currentItem = nextItem;
+      playbackDiagnostics.recordAppendStart(this.queue.length);
       this.sb.appendBuffer(nextItem.data);
     } catch (err: unknown) {
       this.isProcessing = false;
@@ -222,10 +241,35 @@ export class BufferManager {
       // Handle browser buffer memory pressure
       if (error.name === 'QuotaExceededError') {
         this.callbacks.onQuotaExceeded?.();
-        // Re-insert segment at front of queue
-        this.queue.unshift(nextItem);
-        // Force aggressive eviction of past ranges > 10s behind playhead
-        this.evictStaleRanges(true);
+        this.quotaRetryCount += 1;
+        const evicted = this.evictStaleRanges(true);
+        playbackDiagnostics.recordQuotaExceeded(evicted, this.quotaRetryCount);
+
+        if (evicted) {
+          // Re-insert segment at front of queue; updateend after sb.remove() will invoke processQueue()
+          this.queue.unshift(nextItem);
+          return;
+        }
+
+        if (this.quotaRetryCount <= BufferManager.MAX_QUOTA_RETRIES) {
+          this.queue.unshift(nextItem);
+          if (!this.quotaRetryTimer) {
+            const delayMs = 150 * this.quotaRetryCount;
+            this.quotaRetryTimer = setTimeout(() => {
+              this.quotaRetryTimer = null;
+              this.processQueue();
+            }, delayMs);
+          }
+          return;
+        }
+
+        // Bounded retry limit exhausted: drop stale fragment rather than wedging the entire queue forever
+        this.quotaRetryCount = 0;
+        if (nextItem.isInit) {
+          this.callbacks.onError?.(error);
+          return;
+        }
+        this.processQueue();
       } else {
         this.callbacks.onError?.(error);
       }
@@ -233,7 +277,9 @@ export class BufferManager {
   }
 
   /**
-   * Evict buffered audio ranges that are >10 seconds behind current playhead.
+   * Evict buffered audio ranges safely without removing the currently playing region.
+   * On aggressive/quota calls, falls back to tighter behind-playhead preservation (1.5s)
+   * or trimming far-ahead ranges (> 15s ahead) when behind-playhead is unavailable.
    */
   public evictStaleRanges(aggressive = false): boolean {
     if (!this.sb || this.sb.updating || this.isProcessing || this.isEvicting || this.isClearing) {
@@ -248,16 +294,36 @@ export class BufferManager {
       const currentTime = this.audio?.currentTime ?? 0;
       const preserveSec = aggressive ? 5 : BufferManager.PRESERVE_BEHIND_SEC;
       const evictionThreshold = currentTime - preserveSec;
+      const firstStart = this.sb.buffered.start(0);
 
-      if (evictionThreshold <= 0) {
-        return false;
+      if (evictionThreshold > 0 && firstStart < evictionThreshold) {
+        this.isEvicting = true;
+        this.sb.remove(firstStart, evictionThreshold);
+        return true;
       }
 
-      const start = this.sb.buffered.start(0);
-      if (start < evictionThreshold) {
-        this.isEvicting = true;
-        this.sb.remove(start, evictionThreshold);
-        return true;
+      if (aggressive) {
+        // Fallback 1: shrink behind-playhead safety window down to 1.5s while protecting active playhead
+        const tightThreshold = currentTime - 1.5;
+        if (tightThreshold > 0 && firstStart < tightThreshold - 0.1) {
+          this.isEvicting = true;
+          this.sb.remove(firstStart, tightThreshold);
+          return true;
+        }
+
+        // Fallback 2: trim excessive buffered audio far ahead (>15s) if currentTime <= 1.5s
+        const lastIdx = this.sb.buffered.length - 1;
+        const tailStart = this.sb.buffered.start(lastIdx);
+        const tailEnd = this.sb.buffered.end(lastIdx);
+        const forwardSafeEnd = currentTime + BufferManager.MAX_FORWARD_KEEP_SEC;
+        if (tailEnd > forwardSafeEnd + 0.5) {
+          const removeFrom = Math.max(tailStart, forwardSafeEnd);
+          if (tailEnd > removeFrom + 0.1) {
+            this.isEvicting = true;
+            this.sb.remove(removeFrom, tailEnd);
+            return true;
+          }
+        }
       }
     } catch {
       this.isEvicting = false;
@@ -341,7 +407,16 @@ export class BufferManager {
    * Serializes clearing so no queued segments can append until eviction completes
    * and targetTimestampOffsetSec is locked onto the SourceBuffer.
    */
+  private clearQuotaRetryTimer(): void {
+    if (this.quotaRetryTimer) {
+      clearTimeout(this.quotaRetryTimer);
+      this.quotaRetryTimer = null;
+    }
+    this.quotaRetryCount = 0;
+  }
+
   public async abortAndClear(targetTimestampOffsetSec?: number): Promise<void> {
+    this.clearQuotaRetryTimer();
     this.queue = [];
     this.isProcessing = false;
     this.currentItem = null;
@@ -434,6 +509,7 @@ export class BufferManager {
   }
 
   public clearQueue(): void {
+    this.clearQuotaRetryTimer();
     this.queue = [];
   }
 
@@ -442,6 +518,7 @@ export class BufferManager {
   }
 
   public destroy(): void {
+    this.clearQuotaRetryTimer();
     this.queue = [];
     if (this.sb) {
       this.removeEventListeners(this.sb);

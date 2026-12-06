@@ -19,8 +19,11 @@ import { ThemeSelectorPopover } from '../theme/ThemeSelectorPopover';
 
 export const TopBar: FC = () => {
   const navigate = useNavigate();
-  const { user, isAuthenticated } = useAuthStore();
-  const { activeRoomId, activeRoomTitle, openModal } = useUiStore();
+  const user = useAuthStore((s) => s.user);
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const activeRoomId = useUiStore((s) => s.activeRoomId);
+  const activeRoomTitle = useUiStore((s) => s.activeRoomTitle);
+  const openModal = useUiStore((s) => s.openModal);
   const [searchValue, setSearchValue] = useState('');
 
   const handleDismissOverlays = () => {

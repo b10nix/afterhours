@@ -34,6 +34,7 @@ import { playbackService } from '../services/playback.service';
 import { roomSocket } from '../realtime/room-socket';
 import { useUiStore } from '../stores/ui.store';
 import { audioEngine } from '../audio';
+import { playbackDiagnostics } from '../audio/playback-diagnostics';
 import { WsEvent, TwinCodeTheme, type RoomJoinRequestDto } from '../types';
 import { TWIN_THEME_OPTIONS } from '../utils/twin-phrase';
 import { getArtworkImageClass, normalizeTrackMetadata } from '../utils/title-cleaner';
@@ -42,7 +43,7 @@ export const RoomPage: React.FC = () => {
   const { id: roomId } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const currentUser = useAuthStore((s) => s.user);
-  const { addToast } = useUiStore();
+  const addToast = useUiStore((s) => s.addToast);
   const {
     currentTrack,
     playbackState: playerPlaybackState,
@@ -51,6 +52,8 @@ export const RoomPage: React.FC = () => {
     setFullPlayerOpen,
     resumeBlockedAudio,
   } = useAudioPlayer();
+
+  playbackDiagnostics.recordUiUpdate('RoomPage');
   const queueCount = useQueueStore((s) =>
     Math.max(0, s.currentIndex >= 0 ? s.items.length - (s.currentIndex + 1) : s.items.length),
   );

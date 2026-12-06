@@ -272,7 +272,13 @@ export const LibraryPage: FC = () => {
                       }}
                     >
                       {pl.coverUrl ? (
-                        <img src={pl.coverUrl} alt={pl.title} className="w-full h-full object-cover" />
+                        <img
+                          src={pl.coverUrl}
+                          alt={pl.title}
+                          loading="lazy"
+                          decoding="async"
+                          className="w-full h-full object-cover"
+                        />
                       ) : (
                         <ListMusic className="w-5 h-5" />
                       )}
@@ -351,7 +357,13 @@ export const LibraryPage: FC = () => {
                       }}
                     >
                       {track.coverUrl ? (
-                        <img src={track.coverUrl} alt={track.title} className="w-full h-full object-cover" />
+                        <img
+                          src={track.coverUrl}
+                          alt={track.title}
+                          loading="lazy"
+                          decoding="async"
+                          className="w-full h-full object-cover"
+                        />
                       ) : (
                         <Music2 className="w-4 h-4" style={{ color: 'var(--accent)' }} />
                       )}

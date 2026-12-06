@@ -513,31 +513,40 @@ export class RoomsController {
       throw new InternalServerErrorException('Playback service is not available');
     }
 
-    const { filePath, mimeType, sizeBytes } =
+    const { track, filePath, mimeType, sizeBytes } =
       await this.playbackService.resolveVaultAudioFileForRoom(id, user.id, trackId);
 
     reply.header('Accept-Ranges', 'bytes');
     reply.header('Content-Type', mimeType);
     reply.header('Cache-Control', 'private, no-store');
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('ETag', `"vault-${track?.id ?? trackId ?? id}-${sizeBytes}"`);
 
     if (!rangeHeader) {
       reply.code(HttpStatus.OK);
       reply.header('Content-Length', String(sizeBytes));
-      return reply.send(fs.createReadStream(filePath));
+      if (sizeBytes === 0) {
+        reply.send(Buffer.alloc(0));
+        return;
+      }
+      this.sendManagedAudioStream(reply, filePath);
+      return;
     }
 
     const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
     if (!match) {
       reply.code(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE);
       reply.header('Content-Range', `bytes */${sizeBytes}`);
-      return reply.send('');
+      reply.send('');
+      return;
     }
 
     const [, rawStart, rawEnd] = match;
     if (!rawStart && !rawEnd) {
       reply.code(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE);
       reply.header('Content-Range', `bytes */${sizeBytes}`);
-      return reply.send('');
+      reply.send('');
+      return;
     }
 
     let start: number;
@@ -547,7 +556,8 @@ export class RoomsController {
       if (!Number.isFinite(suffixLen) || suffixLen <= 0 || sizeBytes === 0) {
         reply.code(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE);
         reply.header('Content-Range', `bytes */${sizeBytes}`);
-        return reply.send('');
+        reply.send('');
+        return;
       }
       start = Math.max(0, sizeBytes - suffixLen);
       end = sizeBytes - 1;
@@ -565,14 +575,45 @@ export class RoomsController {
     ) {
       reply.code(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE);
       reply.header('Content-Range', `bytes */${sizeBytes}`);
-      return reply.send('');
+      reply.send('');
+      return;
     }
 
     const chunkSize = end - start + 1;
     reply.code(HttpStatus.PARTIAL_CONTENT);
     reply.header('Content-Range', `bytes ${start}-${end}/${sizeBytes}`);
     reply.header('Content-Length', String(chunkSize));
-    return reply.send(fs.createReadStream(filePath, { start, end }));
+    this.sendManagedAudioStream(reply, filePath, { start, end });
+  }
+
+  private sendManagedAudioStream(
+    reply: FastifyReply,
+    filePath: string,
+    range?: { start: number; end: number },
+  ): void {
+    const stream = fs.createReadStream(filePath, range);
+    const destroyStream = () => {
+      if (!stream.destroyed) {
+        stream.destroy();
+      }
+    };
+    const rawResponse = (reply as unknown as { raw?: { once?: any; off?: any; writableEnded?: boolean } }).raw;
+    rawResponse?.once?.('close', destroyStream);
+    stream.once('error', () => {
+      destroyStream();
+      if (!rawResponse?.writableEnded) {
+        try {
+          reply.code(HttpStatus.INTERNAL_SERVER_ERROR);
+          reply.send('');
+        } catch {
+          // Response may already be closed
+        }
+      }
+    });
+    stream.once('close', () => {
+      rawResponse?.off?.('close', destroyStream);
+    });
+    reply.send(stream);
   }
 
   @Delete(':id')

@@ -27,6 +27,7 @@ import {
 } from './frame-encoder';
 import { WsClient, WsConnectionStatus } from './ws-client';
 import { useRoomStore } from '../stores/room.store';
+import { playbackDiagnostics } from '../audio/playback-diagnostics';
 
 export type SystemEventHandler = (event: WsEvent | string, data: any) => void;
 export type ChatEventHandler = (msg: ChatMessagePayload) => void;
@@ -55,6 +56,7 @@ export class RoomSocket {
   private clockSyncListeners: Set<
     (info: { clockOffsetMs: number; rttMs: number; sampleCount: number }) => void
   > = new Set();
+  private lastVisibilityReconnectMs = 0;
 
   constructor() {
     this.client = new WsClient({
@@ -64,10 +66,29 @@ export class RoomSocket {
     });
 
     this.setupSocketHooks();
+    if (typeof (audioEngine as unknown as { setResyncNeededHandler?: Function }).setResyncNeededHandler === 'function') {
+      audioEngine.setResyncNeededHandler(() => {
+        if (this.currentRoomId && this.client.isConnected()) {
+          this.requestResync();
+        }
+      });
+    }
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('online', () => {
         if (this.currentRoomId && this.client.getStatus() === 'reconnecting') {
+          this.client.reconnectNow();
+        }
+      });
+    }
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible' || !this.currentRoomId) return;
+        const now = Date.now();
+        if (now - this.lastVisibilityReconnectMs < 1000) return;
+        if (!this.client.isConnected()) {
+          this.lastVisibilityReconnectMs = now;
           this.client.reconnectNow();
         }
       });
@@ -91,6 +112,7 @@ export class RoomSocket {
 
     // Status changes
     this.client.onStatusChange((status) => {
+      playbackDiagnostics.recordWsStatus(status);
       if (status !== 'connected') {
         try {
           useRoomStore.getState().setWsAuthJoined(false);

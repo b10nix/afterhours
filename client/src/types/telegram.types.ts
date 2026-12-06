@@ -120,7 +120,9 @@ export type TelegramEventType =
   | 'qrTextReceived'
   | 'clipboardTextReceived'
   | 'writeAccessRequested'
-  | 'contactRequested';
+  | 'contactRequested'
+  | 'activated'
+  | 'deactivated';
 
 export interface TelegramViewportChangedPayload {
   isStateStable: boolean;

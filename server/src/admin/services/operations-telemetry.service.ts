@@ -1,6 +1,18 @@
-import { Injectable, Optional } from '@nestjs/common';
+import { Injectable, OnModuleDestroy, Optional } from '@nestjs/common';
 import * as fs from 'fs';
 import * as os from 'os';
+import {
+  monitorEventLoopDelay,
+  performance,
+  EventLoopUtilization,
+  IntervalHistogram,
+} from 'perf_hooks';
+import { AudioService } from '../../audio/audio.service';
+import { AudioStreamingDiagnosticsSummary } from '../../audio/interfaces/audio-stream.interface';
+import {
+  WsBroadcasterDiagnosticsSummary,
+  WsBroadcasterService,
+} from '../../rooms/gateway/ws-broadcaster.service';
 import {
   HotCachePerformanceSnapshot,
   PlaybackPerformanceMetricsService,
@@ -44,14 +56,46 @@ export interface TelemetrySnapshot {
     limitation: string | null;
   };
   hotCachePerformance?: HotCachePerformanceSnapshot;
+  eventLoop?: {
+    lagMinMs: number;
+    lagMeanMs: number;
+    lagP95Ms: number;
+    lagMaxMs: number;
+    utilization: number;
+  };
+  streaming?: AudioStreamingDiagnosticsSummary;
+  websocket?: WsBroadcasterDiagnosticsSummary;
 }
 
 @Injectable()
-export class OperationsTelemetryService {
+export class OperationsTelemetryService implements OnModuleDestroy {
+  private readonly eld: IntervalHistogram | null;
+  private lastElu: EventLoopUtilization;
+
   constructor(
     @Optional()
     private readonly perfMetrics?: PlaybackPerformanceMetricsService,
-  ) {}
+    @Optional()
+    private readonly audioService?: AudioService,
+    @Optional()
+    private readonly wsBroadcaster?: WsBroadcasterService,
+  ) {
+    this.lastElu = performance.eventLoopUtilization();
+    try {
+      this.eld = monitorEventLoopDelay({ resolution: 20 });
+      this.eld.enable();
+    } catch {
+      this.eld = null;
+    }
+  }
+
+  public onModuleDestroy(): void {
+    try {
+      this.eld?.disable();
+    } catch {
+      // Safe cleanup
+    }
+  }
 
   public getSnapshot(): TelemetrySnapshot {
     const mem = process.memoryUsage();
@@ -91,7 +135,50 @@ export class OperationsTelemetryService {
         freeMemoryBytes: os.freemem(),
       },
       containerCgroup: cgroup,
+      eventLoop: this.readEventLoopMetrics(),
       ...(this.perfMetrics ? { hotCachePerformance: this.perfMetrics.getSnapshot() } : {}),
+      ...(this.audioService
+        ? { streaming: this.audioService.getStreamingDiagnosticsSummary() }
+        : {}),
+      ...(this.wsBroadcaster
+        ? { websocket: this.wsBroadcaster.getDiagnosticsSummary() }
+        : {}),
+    };
+  }
+
+  private readEventLoopMetrics(): NonNullable<TelemetrySnapshot['eventLoop']> {
+    const nsToMs = (ns: number): number => {
+      if (!Number.isFinite(ns) || ns < 0 || ns > 1e15) return 0;
+      return Number((ns / 1e6).toFixed(2));
+    };
+    const deltaElu = performance.eventLoopUtilization(this.lastElu);
+    this.lastElu = performance.eventLoopUtilization();
+    const utilization = Number.isFinite(deltaElu.utilization)
+      ? Math.min(1, Math.max(0, Number(deltaElu.utilization.toFixed(4))))
+      : 0;
+
+    if (!this.eld) {
+      return {
+        lagMinMs: 0,
+        lagMeanMs: 0,
+        lagP95Ms: 0,
+        lagMaxMs: 0,
+        utilization,
+      };
+    }
+
+    const lagMinMs = nsToMs(this.eld.min);
+    const lagMeanMs = nsToMs(this.eld.mean);
+    const lagP95Ms = nsToMs(this.eld.percentile(95));
+    const lagMaxMs = nsToMs(this.eld.max);
+    this.eld.reset();
+
+    return {
+      lagMinMs,
+      lagMeanMs,
+      lagP95Ms,
+      lagMaxMs,
+      utilization,
     };
   }
 

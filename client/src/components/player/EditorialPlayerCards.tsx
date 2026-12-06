@@ -33,12 +33,13 @@ export interface EditorialPlayerCardsProps {
   currentTrack: AudioMetadata | null;
   normalizedTitle: string;
   normalizedArtist: string;
-  currentPlayheadSec: number;
+  currentPlayheadSec?: number;
   detectedLyricsFormat: LyricsFormat | null;
   onLyricsFormatDetected: (format: LyricsFormat | null) => void;
   onOpenFullscreenLyrics: () => void;
   onOpenEqDrawer: () => void;
   isRoomPlayback: boolean;
+  isFullscreenLyricsOpen?: boolean;
 }
 
 export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
@@ -52,9 +53,10 @@ export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
   onOpenFullscreenLyrics,
   onOpenEqDrawer,
   isRoomPlayback,
+  isFullscreenLyricsOpen = false,
 }) => {
   const navigate = useNavigate();
-  const { addToast } = useUiStore();
+  const addToast = useUiStore((s) => s.addToast);
   const { activePresetId, eqEnabled, setPreset, setEQEnabled } = useEqualizer();
   const [artistBio, setArtistBio] = useState<string | null>(null);
 
@@ -194,6 +196,7 @@ export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
             currentPlayheadSec={currentPlayheadSec}
             onLyricsFormatDetected={onLyricsFormatDetected}
             collapsed
+            suspended={isFullscreenLyricsOpen}
             heightClassName="h-auto"
           />
         </div>

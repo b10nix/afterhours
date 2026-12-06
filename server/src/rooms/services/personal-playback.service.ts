@@ -128,6 +128,7 @@ export class PersonalPlaybackService {
     const t5 = Date.now();
     this.logger.log(`[PersonalPlayback] [T5] Spawning FFmpeg at +${t5 - t0}ms for gen=${nextGeneration}`);
     try {
+      this.audioService.markSessionType?.(userId, 'personal');
       await this.audioService.startStream(
         userId,
         source,
@@ -280,6 +281,7 @@ export class PersonalPlaybackService {
     await this.personalPlaybackRepository.save(playback);
 
     try {
+      this.audioService.markSessionType?.(userId, 'personal');
       await this.audioService.startStream(
         userId,
         source,
@@ -295,6 +297,10 @@ export class PersonalPlaybackService {
           );
         },
         (streamErr: Error) => {
+          if (this.roomsPlaybackService.canRecoverExpiredR2Url?.(streamErr, source, 0)) {
+            void this.attemptR2PersonalRecovery(userId, track, nextGeneration);
+            return;
+          }
           this.logger.error(`Personal audio stream error on resume for user ${userId}: ${streamErr.message}`);
           this.personalPlaybackRepository.update({ userId }, { isPlaying: false }).catch(() => {});
           this.wsBroadcaster.broadcastSystem(userId, WsEvent.PlaybackState, {
@@ -391,6 +397,7 @@ export class PersonalPlaybackService {
     await this.personalPlaybackRepository.save(playback);
 
     try {
+      this.audioService.markSessionType?.(userId, 'personal');
       await this.audioService.startStream(
         userId,
         source,
@@ -406,6 +413,10 @@ export class PersonalPlaybackService {
           );
         },
         (streamErr: Error) => {
+          if (this.roomsPlaybackService.canRecoverExpiredR2Url?.(streamErr, source, 0)) {
+            void this.attemptR2PersonalRecovery(userId, track, nextGeneration);
+            return;
+          }
           this.logger.error(`Personal audio stream error on seek for user ${userId}: ${streamErr.message}`);
           this.personalPlaybackRepository.update({ userId }, { isPlaying: false }).catch(() => {});
           this.wsBroadcaster.broadcastSystem(userId, WsEvent.PlaybackState, {
@@ -554,6 +565,7 @@ export class PersonalPlaybackService {
         `Recovering expired R2 presigned URL for personal playback user=${userId} track=${track.id} at ${resumePositionMs}ms (retry=1)`,
       );
 
+      this.audioService.markSessionType?.(userId, 'personal');
       await this.audioService.startStream(
         userId,
         resolved.source,

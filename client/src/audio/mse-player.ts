@@ -10,6 +10,7 @@ import type { AudioEngineType, PlaybackState } from '../types/player.types';
 import { AudioFrameFlags, type DecodedAudioFrame, type IAudioFrameConsumer } from '../types/ws.types';
 import { BufferManager } from './buffer-manager';
 import { DEFAULT_JAM_DRIFT_CONFIG } from './jam-sync-controller';
+import { playbackDiagnostics } from './playback-diagnostics';
 
 export const CODEC_MIME_QUOTED = 'audio/mp4; codecs="mp4a.40.2"';
 export const CODEC_MIME_UNQUOTED = 'audio/mp4; codecs=mp4a.40.2';
@@ -78,12 +79,18 @@ export class MsePlayer implements IAudioFrameConsumer {
   private stallStartedAtMs: number | null = null;
   private lastFragmentArrivalAtMs: number | null = null;
   private lastFragmentIntervalMs = 0;
-  private adaptiveJamBufferSec = 0.5;
+  private adaptiveJamBufferSec = 0.6;
+  private adaptivePersonalBufferSec = 1.0;
   private lastUnderrunAtMs = 0;
+  private lastAcceptedSeqPerGen = new Map<number, number>();
+  private objectUrl: string | null = null;
+  private needsReinitialize = false;
+  private recoveringMediaSource = false;
+  private onResyncNeeded: (() => void) | null = null;
 
   // Buffer thresholds (seconds)
   private static readonly BUFFER_STARTUP_THRESHOLD = 1.0;
-  private static readonly SYNC_DRIFT_THRESHOLD = 5.0;
+  private static readonly SYNC_DRIFT_THRESHOLD = 25.0;
 
   constructor(callbacks?: MsePlayerCallbacks) {
     if (callbacks) {
@@ -440,6 +447,7 @@ export class MsePlayer implements IAudioFrameConsumer {
     this.hasExplicitTransitionTarget = true;
     this.hasInitSegment = false;
     this.hasAppendedMedia = false;
+    this.lastAcceptedSeqPerGen.clear();
     if (this.activeGeneration >= 0) {
       this.minAcceptedGeneration = Math.max(this.minAcceptedGeneration, this.activeGeneration + 1);
     }
@@ -508,6 +516,7 @@ export class MsePlayer implements IAudioFrameConsumer {
     this.minAcceptedGeneration = Math.max(this.minAcceptedGeneration, options.generation);
     this.hasInitSegment = false;
     this.hasAppendedMedia = false;
+    this.lastAcceptedSeqPerGen.clear();
 
     if (this.audio) {
       if (!this.audio.paused) {
@@ -718,7 +727,7 @@ export class MsePlayer implements IAudioFrameConsumer {
    * duplicate Audio elements or MediaSource instances.
    */
   public async initialize(existingAudio?: HTMLAudioElement): Promise<HTMLAudioElement> {
-    if (this.audio && this.ms && this.ms.readyState === 'open') {
+    if (this.audio && this.ms && this.ms.readyState === 'open' && !this.needsReinitialize) {
       return this.audio;
     }
     if (this.initPromise) {
@@ -782,6 +791,15 @@ export class MsePlayer implements IAudioFrameConsumer {
       this.suppressPauseEvent = false;
       this.clearStartupWatchdog();
       this.isBuffering = false;
+      playbackDiagnostics.recordAudioState({
+        currentTimeSec: audio.currentTime,
+        readyState: audio.readyState,
+        paused: audio.paused,
+        playbackRate: audio.playbackRate,
+        bufferRunwaySec: this.computeBufferedAhead(audio),
+        mediaError: null,
+        eventType: 'playing',
+      });
       if (this.autoplayBlocked) {
         this.autoplayBlocked = false;
         this.callbacks.onAutoplayUnlocked?.();
@@ -812,17 +830,15 @@ export class MsePlayer implements IAudioFrameConsumer {
 
     audio.addEventListener('waiting', () => {
       if (!this.wantPlay && !isMediaReadyForEvents()) return;
-      let bufferedAhead = 0;
-      if (this.sb && this.sb.buffered.length > 0) {
-        const cur = audio.currentTime;
-        for (let i = 0; i < this.sb.buffered.length; i++) {
-          const s = this.sb.buffered.start(i);
-          const e = this.sb.buffered.end(i);
-          if (cur >= s - 0.05 && cur <= e) {
-            bufferedAhead = Math.max(bufferedAhead, e - cur);
-          }
-        }
-      }
+      const bufferedAhead = this.computeBufferedAhead(audio);
+      playbackDiagnostics.recordAudioState({
+        currentTimeSec: audio.currentTime,
+        readyState: audio.readyState,
+        paused: audio.paused,
+        playbackRate: audio.playbackRate,
+        bufferRunwaySec: bufferedAhead,
+        eventType: 'waiting',
+      });
       // Transient Chromium MSE decode hiccups with healthy buffer ahead shouldn't escalate threshold
       const isGenuineUnderrun = !this.hasAppendedMedia || bufferedAhead < 0.35;
       if (!isGenuineUnderrun) {
@@ -834,9 +850,22 @@ export class MsePlayer implements IAudioFrameConsumer {
         this.stallStartedAtMs = now;
         this.underrunCount += 1;
         this.lastUnderrunAtMs = now;
-        this.adaptiveJamBufferSec = Math.min(1.6, this.adaptiveJamBufferSec + 0.3);
+        this.adaptiveJamBufferSec = Math.min(1.8, this.adaptiveJamBufferSec + 0.3);
+        this.adaptivePersonalBufferSec = Math.min(2.2, this.adaptivePersonalBufferSec + 0.3);
       }
       this.callbacks.onPlaybackStateChange?.('buffering');
+    });
+
+    audio.addEventListener('stalled', () => {
+      if (!this.wantPlay && !isMediaReadyForEvents()) return;
+      playbackDiagnostics.recordAudioState({
+        currentTimeSec: audio.currentTime,
+        readyState: audio.readyState,
+        paused: audio.paused,
+        playbackRate: audio.playbackRate,
+        bufferRunwaySec: this.computeBufferedAhead(audio),
+        eventType: 'stalled',
+      });
     });
 
     audio.addEventListener('ended', () => {
@@ -850,6 +879,13 @@ export class MsePlayer implements IAudioFrameConsumer {
       const err = audio.error
         ? new Error(`HTMLAudioElement error: ${audio.error.message}`)
         : new Error('Audio playback error');
+      playbackDiagnostics.recordAudioState({
+        currentTimeSec: audio.currentTime,
+        readyState: audio.readyState,
+        paused: audio.paused,
+        mediaError: err.message,
+        eventType: 'error',
+      });
       this.callbacks.onError?.(err);
     });
 
@@ -891,7 +927,34 @@ export class MsePlayer implements IAudioFrameConsumer {
           : window.MediaSource;
 
       const ms = new MSClass();
+      this.revokeObjectUrl();
       this.ms = ms;
+      this.needsReinitialize = false;
+
+      if (typeof (ms as EventTarget).addEventListener === 'function') {
+        ms.addEventListener('sourceclose', () => {
+          if (this.ms === ms) {
+            this.needsReinitialize = true;
+            this.revokeObjectUrl();
+            playbackDiagnostics.recordAudioState({
+              currentTimeSec: this.audio?.currentTime ?? 0,
+              readyState: this.audio?.readyState,
+              paused: this.audio?.paused,
+              eventType: 'sourceclose',
+            });
+          }
+        });
+        ms.addEventListener('sourceended', () => {
+          if (this.ms === ms) {
+            playbackDiagnostics.recordAudioState({
+              currentTimeSec: this.audio?.currentTime ?? 0,
+              readyState: this.audio?.readyState,
+              paused: this.audio?.paused,
+              eventType: 'sourceended',
+            });
+          }
+        });
+      }
 
       // ManagedMediaSource streaming events
       if (this.engineType === 'mms') {
@@ -927,7 +990,8 @@ export class MsePlayer implements IAudioFrameConsumer {
       if (msWithHandle.handle) {
         (audio as unknown as { srcObject: MediaSourceHandle }).srcObject = msWithHandle.handle;
       } else {
-        audio.src = URL.createObjectURL(ms);
+        this.objectUrl = URL.createObjectURL(ms);
+        audio.src = this.objectUrl;
       }
     });
   }
@@ -1045,23 +1109,70 @@ export class MsePlayer implements IAudioFrameConsumer {
     const isInit =
       frame.isInitSegment || (frame.flags & AudioFrameFlags.IsInitSegment) !== 0;
 
+    // Recover closed MediaSource (e.g. after mobile OS background reclaim)
+    if (
+      !this.recoveringMediaSource &&
+      this.ms &&
+      this.ms.readyState === 'closed' &&
+      this.audio &&
+      !this.initPromise
+    ) {
+      this.needsReinitialize = true;
+      this.recoverClosedMediaSource(!isInit);
+    }
+
+    const isDiscontinuity =
+      frame.isDiscontinuity || (frame.flags & AudioFrameFlags.Discontinuity) !== 0;
+
+    // Deduplicate stale / duplicate non-init media fragments in the same generation
+    let hasSeqGap = false;
+    if (!isInit && !isDiscontinuity) {
+      const prevSeq = this.lastAcceptedSeqPerGen.get(frame.streamGeneration);
+      if (prevSeq !== undefined) {
+        if (frame.sequenceNumber <= prevSeq) {
+          playbackDiagnostics.recordFragmentArrival({
+            streamGeneration: frame.streamGeneration,
+            intervalMs: 0,
+            duplicate: true,
+          });
+          return;
+        }
+        if (frame.sequenceNumber > prevSeq + 1) {
+          hasSeqGap = true;
+        }
+      }
+      this.lastAcceptedSeqPerGen.set(frame.streamGeneration, frame.sequenceNumber);
+      if (this.lastAcceptedSeqPerGen.size > 8) {
+        const oldestKey = this.lastAcceptedSeqPerGen.keys().next().value;
+        if (typeof oldestKey === 'number' && oldestKey !== frame.streamGeneration) {
+          this.lastAcceptedSeqPerGen.delete(oldestKey);
+        }
+      }
+    }
+
     // Track fragment cadence for diagnostics & adaptive buffer decay
     if (!isInit) {
       const now = Date.now();
+      const intervalMs =
+        this.lastFragmentArrivalAtMs !== null ? now - this.lastFragmentArrivalAtMs : 0;
       if (this.lastFragmentArrivalAtMs !== null) {
-        this.lastFragmentIntervalMs = now - this.lastFragmentArrivalAtMs;
+        this.lastFragmentIntervalMs = intervalMs;
       }
       this.lastFragmentArrivalAtMs = now;
+      playbackDiagnostics.recordFragmentArrival({
+        streamGeneration: frame.streamGeneration,
+        intervalMs,
+        sequenceGap: hasSeqGap,
+      });
       if (this.lastUnderrunAtMs > 0 && now - this.lastUnderrunAtMs > 30_000) {
-        this.adaptiveJamBufferSec = Math.max(0.5, this.adaptiveJamBufferSec - 0.1);
+        this.adaptiveJamBufferSec = Math.max(0.6, this.adaptiveJamBufferSec - 0.1);
+        this.adaptivePersonalBufferSec = Math.max(1.0, this.adaptivePersonalBufferSec - 0.1);
         this.lastUnderrunAtMs = now;
       }
     }
 
     // Check discontinuity flag on media fragments
     // (Initialization segments carry stream setup flags and must be enqueued, not dropped)
-    const isDiscontinuity =
-      frame.isDiscontinuity || (frame.flags & AudioFrameFlags.Discontinuity) !== 0;
     if (isDiscontinuity && !isInit) {
       const preservedPosSec =
         !this.hasExplicitTransitionTarget &&
@@ -1083,6 +1194,11 @@ export class MsePlayer implements IAudioFrameConsumer {
     if (isInit) {
       if (this.hasInitSegment) {
         // Ignore duplicate init segment within the same active generation
+        playbackDiagnostics.recordFragmentArrival({
+          streamGeneration: frame.streamGeneration,
+          intervalMs: 0,
+          duplicate: true,
+        });
         return;
       }
       this.hasInitSegment = true;
@@ -1117,6 +1233,7 @@ export class MsePlayer implements IAudioFrameConsumer {
 
     this.hasInitSegment = false;
     this.hasAppendedMedia = false;
+    this.lastAcceptedSeqPerGen.clear();
     this.activeGeneration = generation;
     this.minAcceptedGeneration = Math.max(this.minAcceptedGeneration, generation);
 
@@ -1149,6 +1266,7 @@ export class MsePlayer implements IAudioFrameConsumer {
     this.minAcceptedGeneration = Math.max(this.minAcceptedGeneration, generation);
     this.hasInitSegment = false;
     this.hasAppendedMedia = false;
+    this.lastAcceptedSeqPerGen.clear();
     if (this.wantPlay && !this.autoplayBlocked) {
       this.isBuffering = true;
     }
@@ -1239,7 +1357,7 @@ export class MsePlayer implements IAudioFrameConsumer {
         const availableBuffer = end - this.audio.currentTime;
         const startupThreshold = this.jamModeSyncActive
           ? Math.min(this.adaptiveJamBufferSec, MsePlayer.BUFFER_STARTUP_THRESHOLD)
-          : MsePlayer.BUFFER_STARTUP_THRESHOLD;
+          : Math.max(MsePlayer.BUFFER_STARTUP_THRESHOLD, this.adaptivePersonalBufferSec);
         // Once minimum buffer startup threshold is satisfied, initiate playback
         if (
           availableBuffer >= startupThreshold ||
@@ -1321,11 +1439,89 @@ export class MsePlayer implements IAudioFrameConsumer {
     }
   }
 
+  public setResyncNeededHandler(handler: (() => void) | null): void {
+    this.onResyncNeeded = handler;
+  }
+
+  public isMediaSourceClosed(): boolean {
+    return this.needsReinitialize || Boolean(this.ms && this.ms.readyState === 'closed');
+  }
+
+  public recoverIfClosed(): boolean {
+    if (!this.isMediaSourceClosed() || !this.audio || this.recoveringMediaSource || this.initPromise) {
+      return false;
+    }
+    this.recoverClosedMediaSource(true);
+    return true;
+  }
+
+  private computeBufferedAhead(audio: HTMLAudioElement): number {
+    if (!this.sb || !this.sb.buffered || this.sb.buffered.length === 0) return 0;
+    const cur = audio.currentTime;
+    let bufferedAhead = 0;
+    for (let i = 0; i < this.sb.buffered.length; i++) {
+      const s = this.sb.buffered.start(i);
+      const e = this.sb.buffered.end(i);
+      if (cur >= s - 0.05 && cur <= e) {
+        bufferedAhead = Math.max(bufferedAhead, e - cur);
+      }
+    }
+    return bufferedAhead;
+  }
+
+  private revokeObjectUrl(): void {
+    if (this.objectUrl) {
+      try {
+        if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(this.objectUrl);
+        }
+      } catch {
+        // Ignored
+      }
+      this.objectUrl = null;
+    }
+  }
+
+  private recoverClosedMediaSource(requestResync: boolean): void {
+    if (this.recoveringMediaSource || !this.audio) return;
+    this.recoveringMediaSource = true;
+    const audio = this.audio;
+    const resumePos = Number.isFinite(audio.currentTime)
+      ? Math.max(this.basePositionSec, audio.currentTime)
+      : this.basePositionSec;
+    this.basePositionSec = resumePos;
+    this.hasInitSegment = false;
+    this.hasAppendedMedia = false;
+    this.lastAcceptedSeqPerGen.clear();
+    this.bufferManager.clearQueue();
+    this.bufferManager.setTimestampOffset(this.basePositionSec);
+    this.revokeObjectUrl();
+    this.ms = null;
+    this.sb = null;
+    void this.setupMediaSource(audio)
+      .then(() => {
+        this.needsReinitialize = false;
+        if (requestResync) {
+          this.onResyncNeeded?.();
+        }
+      })
+      .catch(() => {
+        // Ignored; startup watchdog or resync handles errors
+      })
+      .finally(() => {
+        this.recoveringMediaSource = false;
+      });
+  }
+
   public destroy(): void {
     this.clearStartupWatchdog();
     this.clearScheduledStart();
     this.stop();
     this.bufferManager.destroy();
+    this.revokeObjectUrl();
+    this.lastAcceptedSeqPerGen.clear();
+    this.needsReinitialize = false;
+    this.onResyncNeeded = null;
     if (this.audio) {
       this.audio.src = '';
       this.audio = null;

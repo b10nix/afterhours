@@ -17,6 +17,7 @@ import { roomSocket } from '../../realtime/room-socket';
 import { audioEngine } from '../../audio';
 import { playbackService } from '../../services/playback.service';
 import { useAuthStore } from '../../stores/auth.store';
+import { usePlayerStore } from '../../stores/player.store';
 import { useRoomStore } from '../../stores/room.store';
 import { useUiStore } from '../../stores/ui.store';
 import type { RoomDto, RoomJoinRequestDto, TwinCodeTheme } from '../../types/api.types';
@@ -39,7 +40,8 @@ export const TwinModal: React.FC<TwinModalProps> = ({ isOpen, onClose }) => {
   const storeRoom = useRoomStore((s) => s.room);
   const isJoined = useRoomStore((s) => s.isJoined);
   const setRoom = useRoomStore((s) => s.setRoom);
-  const { openModal, showToast, setFullPlayerOpen } = useUiStore();
+  const openModal = useUiStore((s) => s.openModal);
+  const showToast = useUiStore((s) => s.showToast);
 
   const [tab, setTab] = useState<'create' | 'join'>('create');
   const [titleInput, setTitleInput] = useState('');
@@ -139,7 +141,7 @@ export const TwinModal: React.FC<TwinModalProps> = ({ isOpen, onClose }) => {
           if (cancelled) return;
           showToast(`Joined "${snapshot.room.title}"`, 'success');
           onClose();
-          setFullPlayerOpen(false);
+          usePlayerStore.getState().setFullPlayerOpen(false);
           navigate(`/jam/${snapshot.room.id}`);
         } else if (snapshot.status === 'rejected') {
           setPendingJoin(null);
@@ -159,7 +161,7 @@ export const TwinModal: React.FC<TwinModalProps> = ({ isOpen, onClose }) => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [isOpen, pendingJoin, navigate, onClose, setFullPlayerOpen, showToast]);
+  }, [isOpen, pendingJoin, navigate, onClose, showToast]);
 
   if (!isOpen) return null;
 
@@ -243,7 +245,7 @@ export const TwinModal: React.FC<TwinModalProps> = ({ isOpen, onClose }) => {
       await playbackService.hydrateJoinedJam(result);
       showToast(`Joined "${result.title}"`, 'success');
       onClose();
-      setFullPlayerOpen(false);
+      usePlayerStore.getState().setFullPlayerOpen(false);
       navigate(`/jam/${result.id}`);
     } catch (err: any) {
       const msg =
@@ -306,7 +308,7 @@ export const TwinModal: React.FC<TwinModalProps> = ({ isOpen, onClose }) => {
   const handleOpenRoom = () => {
     if (!activeTwin) return;
     onClose();
-    setFullPlayerOpen(false);
+    usePlayerStore.getState().setFullPlayerOpen(false);
     navigate(`/jam/${activeTwin.id}`);
   };
 

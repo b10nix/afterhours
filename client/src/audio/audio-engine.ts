@@ -11,6 +11,8 @@ import { audioEffects } from './audio-effects';
 import { MediaSessionManager } from './media-session';
 import { MsePlayer } from './mse-player';
 import { isExperimentalNativeAudioEnabled, NativeJamAudioPlayer } from './native-jam-audio';
+import { playbackDiagnostics } from './playback-diagnostics';
+import { telegramService } from '../services/telegram.service';
 
 class AudioEngine implements IAudioFrameConsumer {
   private msePlayer: MsePlayer;
@@ -20,6 +22,10 @@ class AudioEngine implements IAudioFrameConsumer {
   private mediaSession: MediaSessionManager;
   private isInitialized = false;
   private initPromise: Promise<void> | null = null;
+  private lifecycleBound = false;
+  private boundVisibilityHandler: (() => void) | null = null;
+  private unsubTmaActivated: (() => void) | null = null;
+  private unsubTmaDeactivated: (() => void) | null = null;
   private transitionReadyListeners = new Set<
     (info: { transitionId: string; generation: number; bufferedSec: number }) => void
   >();
@@ -47,6 +53,7 @@ class AudioEngine implements IAudioFrameConsumer {
         if (activeGen === null) return;
         usePlayerStore.getState().setPlaybackState(state, activeGen);
         this.mediaSession.updatePlaybackState(state === 'playing' ? 'playing' : 'paused');
+        playbackDiagnostics.recordSessionContext({ playbackState: state });
       },
       onDriftUpdate: (driftSec, bufferedEnd, currentTime) => {
         if (this.useNativeJam) return;
@@ -134,6 +141,7 @@ class AudioEngine implements IAudioFrameConsumer {
         if (activeGen === null) return;
         usePlayerStore.getState().setPlaybackState(state, activeGen);
         this.mediaSession.updatePlaybackState(state === 'playing' ? 'playing' : 'paused');
+        playbackDiagnostics.recordSessionContext({ playbackState: state });
       },
       onDriftUpdate: (bufferedEnd, currentTime, clientGen, bufferedRanges) => {
         if (!this.useNativeJam) return;
@@ -241,6 +249,52 @@ class AudioEngine implements IAudioFrameConsumer {
     usePlayerStore.getState().updateTelemetry({
       engineType: this.msePlayer.getEngineType(),
     });
+    this.bindLifecycleListeners();
+  }
+
+  private bindLifecycleListeners(): void {
+    if (this.lifecycleBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+      return;
+    }
+    this.lifecycleBound = true;
+    this.boundVisibilityHandler = () => {
+      if (document.hidden) {
+        const state = usePlayerStore.getState().playbackState;
+        if (state !== 'playing') {
+          void audioEffects.suspendIfIdle().catch(() => {});
+        }
+      } else {
+        this.handleForegroundResume();
+      }
+    };
+    document.addEventListener('visibilitychange', this.boundVisibilityHandler);
+    this.unsubTmaActivated = telegramService.onActivated(() => {
+      this.handleForegroundResume();
+    });
+    this.unsubTmaDeactivated = telegramService.onDeactivated(() => {
+      const state = usePlayerStore.getState().playbackState;
+      if (state !== 'playing') {
+        void audioEffects.suspendIfIdle().catch(() => {});
+      }
+    });
+  }
+
+  public setResyncNeededHandler(handler: (() => void) | null): void {
+    this.msePlayer.setResyncNeededHandler(handler);
+  }
+
+  public isMediaSourceClosed(): boolean {
+    return this.msePlayer.isMediaSourceClosed();
+  }
+
+  public handleForegroundResume(): void {
+    const state = usePlayerStore.getState().playbackState;
+    if (!this.useNativeJam && (state === 'playing' || state === 'buffering')) {
+      this.msePlayer.recoverIfClosed();
+    }
+    if (state === 'playing' && !this.isAutoplayBlocked()) {
+      void audioEffects.unlock().catch(() => {});
+    }
   }
 
   /**
@@ -255,8 +309,8 @@ class AudioEngine implements IAudioFrameConsumer {
       try {
         const audio = await this.msePlayer.initialize(existingAudio);
 
-        // Attach Web Audio effects graph memoized to this audio element
-        audioEffects.attach(audio);
+        // Defer MediaElementAudioSourceNode creation until DSP is needed (native OS audio by default)
+        audioEffects.attachOrDefer(audio);
 
         // Set initial volume & mute from store
         const { volume, isMuted } = usePlayerStore.getState();
@@ -343,14 +397,17 @@ class AudioEngine implements IAudioFrameConsumer {
   public pause(): void {
     if (this.useNativeJam && this.nativeJamPlayer.isActive()) {
       this.nativeJamPlayer.pause();
+      void audioEffects.suspendIfIdle().catch(() => {});
       return;
     }
     this.msePlayer.pause();
+    void audioEffects.suspendIfIdle().catch(() => {});
   }
 
   public stop(): void {
     this.deactivateNativeJamMode();
     this.msePlayer.stop();
+    void audioEffects.suspendIfIdle().catch(() => {});
   }
 
   public setVolume(volume: number): void {
@@ -405,7 +462,10 @@ class AudioEngine implements IAudioFrameConsumer {
       frame.streamGeneration >= diag.minAcceptedGeneration
     ) {
       const activeGen = this.resolveActiveClientGeneration(this.msePlayer.getClientGeneration());
-      if (activeGen !== null) {
+      if (
+        activeGen !== null &&
+        usePlayerStore.getState().telemetry.activeGeneration !== frame.streamGeneration
+      ) {
         usePlayerStore.getState().updateTelemetry(
           {
             activeGeneration: frame.streamGeneration,
@@ -426,7 +486,7 @@ class AudioEngine implements IAudioFrameConsumer {
     this.nativeJamPlayer.deactivate();
     const mseAudio = this.msePlayer.getAudioElement();
     if (mseAudio) {
-      audioEffects.attach(mseAudio);
+      audioEffects.attachOrDefer(mseAudio);
     }
     usePlayerStore.getState().updateTelemetry({
       engineType: this.msePlayer.getEngineType(),
@@ -492,7 +552,7 @@ class AudioEngine implements IAudioFrameConsumer {
     const { volume, isMuted } = usePlayerStore.getState();
     this.nativeJamPlayer.setVolume(volume);
     this.nativeJamPlayer.setMuted(isMuted);
-    audioEffects.attach(nativeAudio);
+    audioEffects.attachOrDefer(nativeAudio);
     void audioEffects.unlock().catch(() => {});
     usePlayerStore.getState().updateTelemetry(
       {
@@ -699,8 +759,22 @@ class AudioEngine implements IAudioFrameConsumer {
   }
 
   public destroy(): void {
+    if (
+      this.boundVisibilityHandler &&
+      typeof document !== 'undefined' &&
+      typeof document.removeEventListener === 'function'
+    ) {
+      document.removeEventListener('visibilitychange', this.boundVisibilityHandler);
+      this.boundVisibilityHandler = null;
+      this.lifecycleBound = false;
+    }
+    this.unsubTmaActivated?.();
+    this.unsubTmaActivated = null;
+    this.unsubTmaDeactivated?.();
+    this.unsubTmaDeactivated = null;
     this.msePlayer.destroy();
     this.mediaSession.destroy();
+    audioEffects.destroy();
     this.isInitialized = false;
   }
 }

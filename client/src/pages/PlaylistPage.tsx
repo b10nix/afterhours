@@ -356,7 +356,13 @@ export const PlaylistPage: FC = () => {
                           title="Play track"
                         >
                           {t?.coverUrl ? (
-                            <img src={t.coverUrl} alt={t.title} className="w-full h-full object-cover" />
+                            <img
+                              src={t.coverUrl}
+                              alt={t.title}
+                              loading="lazy"
+                              decoding="async"
+                              className="w-full h-full object-cover"
+                            />
                           ) : (
                             <Play className="w-4 h-4" style={{ color: 'var(--accent)' }} />
                           )}

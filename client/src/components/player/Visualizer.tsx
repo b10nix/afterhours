@@ -30,47 +30,59 @@ export const Visualizer: React.FC<VisualizerProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    let animId: number;
+    let animId = 0;
+    let active = true;
     let dataArray: Uint8Array<ArrayBuffer> | null = null;
 
-    const render = () => {
-      animId = requestAnimationFrame(render);
-
-      const analyser = audioEngine.getAnalyserNode();
+    const drawIdle = () => {
       const width = canvas.width;
       const height = canvas.height;
-
       ctx.clearRect(0, 0, width, height);
-
-      if (!analyser || !isPlaying) {
-        // Render idle state: subtle flat or gently resting bars in soft lavender
-        if (variant === 'minimal') {
-          ctx.fillStyle = 'rgba(182, 161, 255, 0.25)';
-          const barW = width / 4;
-          for (let i = 0; i < 4; i++) {
-            const h = 3;
-            ctx.fillRect(i * (barW + 2), height - h, barW - 2, h);
-          }
-        } else if (variant === 'wave') {
-          ctx.strokeStyle = 'rgba(182, 161, 255, 0.25)';
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.moveTo(0, height / 2);
-          ctx.lineTo(width, height / 2);
-          ctx.stroke();
-        } else {
-          ctx.fillStyle = 'rgba(182, 161, 255, 0.18)';
-          const totalBars = Math.min(barCount, 32);
-          const gap = 2;
-          const barWidth = (width - gap * (totalBars - 1)) / totalBars;
-          for (let i = 0; i < totalBars; i++) {
-            const h = 4;
-            const x = i * (barWidth + gap);
-            ctx.fillRect(x, height - h, barWidth, h);
-          }
+      if (variant === 'minimal') {
+        ctx.fillStyle = 'rgba(182, 161, 255, 0.25)';
+        const barW = width / 4;
+        for (let i = 0; i < 4; i++) {
+          const h = 3;
+          ctx.fillRect(i * (barW + 2), height - h, barW - 2, h);
         }
+      } else if (variant === 'wave') {
+        ctx.strokeStyle = 'rgba(182, 161, 255, 0.25)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(0, height / 2);
+        ctx.lineTo(width, height / 2);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = 'rgba(182, 161, 255, 0.18)';
+        const totalBars = Math.min(barCount, 32);
+        const gap = 2;
+        const barWidth = (width - gap * (totalBars - 1)) / totalBars;
+        for (let i = 0; i < totalBars; i++) {
+          const h = 4;
+          const x = i * (barWidth + gap);
+          ctx.fillRect(x, height - h, barWidth, h);
+        }
+      }
+    };
+
+    const render = () => {
+      if (!active) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        animId = 0;
         return;
       }
+
+      const analyser = audioEngine.getAnalyserNode();
+      if (!analyser || !isPlaying) {
+        drawIdle();
+        animId = 0;
+        return;
+      }
+
+      animId = requestAnimationFrame(render);
+      const width = canvas.width;
+      const height = canvas.height;
+      ctx.clearRect(0, 0, width, height);
 
       if (!dataArray || dataArray.length !== analyser.frequencyBinCount) {
         dataArray = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
@@ -151,10 +163,24 @@ export const Visualizer: React.FC<VisualizerProps> = ({
       }
     };
 
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden && active && !animId && isPlaying) {
+        render();
+      }
+    };
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
     render();
 
     return () => {
-      cancelAnimationFrame(animId);
+      active = false;
+      if (animId) cancelAnimationFrame(animId);
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
     };
   }, [isPlaying, variant, barCount]);
 

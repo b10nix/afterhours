@@ -3,15 +3,18 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  OnModuleInit,
   OnModuleDestroy,
   BeforeApplicationShutdown,
   Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { spawn, ChildProcess } from 'child_process';
+import { spawn, execFile, ChildProcess } from 'child_process';
+import { performance } from 'perf_hooks';
 import {
   AudioSourceDescriptor,
   AudioStreamState,
+  AudioStreamingDiagnosticsSummary,
   CachedInitSegment,
   IAudioService,
 } from './interfaces/audio-stream.interface';
@@ -55,6 +58,9 @@ interface RoomAudioState {
   lastFragmentAtMs?: number | null;
   maxFragmentGapMs?: number;
   lastFragmentSizeBytes?: number;
+  sessionType?: 'personal' | 'jam';
+  idleGraceTimer?: ReturnType<typeof setTimeout> | null;
+  audioCopyActive?: boolean;
 }
 
 export interface ActiveStreamMonitorItem {
@@ -89,7 +95,13 @@ export interface AudioStreamDiagnostics {
   lastFragmentAtMs?: number | null;
   maxFragmentGapMs?: number;
   lastFragmentSizeBytes?: number;
+  sessionType?: 'personal' | 'jam';
+  audioCopyActive?: boolean;
 }
+
+const DEFAULT_PERSONAL_IDLE_GRACE_MS = 45_000;
+const DEFAULT_READRATE_INITIAL_BURST_SEC = 4;
+const MAX_DIAG_SAMPLES = 128;
 
 /**
  * AudioService
@@ -102,17 +114,117 @@ export interface AudioStreamDiagnostics {
  */
 @Injectable()
 export class AudioService
-  implements IAudioService, OnModuleDestroy, BeforeApplicationShutdown
+  implements IAudioService, OnModuleInit, OnModuleDestroy, BeforeApplicationShutdown
 {
   private readonly logger = new Logger(AudioService.name);
   private readonly rooms = new Map<string, RoomAudioState>();
+  private destroyed = false;
+  private probeProcess: ChildProcess | null = null;
+  private supportsReadrateInitialBurstFlag = false;
+  private readrateInitialBurstSec = DEFAULT_READRATE_INITIAL_BURST_SEC;
+  private allowAudioCopyEnabled = false;
+  private personalIdleGraceMs = DEFAULT_PERSONAL_IDLE_GRACE_MS;
+
+  private spawnCount = 0;
+  private readonly spawnDurationsMs: number[] = [];
+  private initSegmentCount = 0;
+  private readonly ffmpegStartupDurationsMs: number[] = [];
+  private totalFragmentCount = 0;
+  private readonly fragmentIntervalsMs: number[] = [];
+  private abnormalExitCount = 0;
+  private graceReapedCount = 0;
+  private readonly cleanupDurationsMs: number[] = [];
+  private audioCopyStreamsCount = 0;
+  private transcodedStreamsCount = 0;
 
   constructor(
     private readonly vpsSettingsService: VpsSettingsService,
     @Optional() private readonly configService?: ConfigService,
     @Optional() private readonly activeStreamRegistry?: ActiveStreamRegistry,
     @Optional() private readonly perfMetrics?: PlaybackPerformanceMetricsService,
-  ) {}
+  ) {
+    const burstEnv = Number(
+      this.configService?.get<number>('streaming.readrateInitialBurstSec') ??
+        process.env.STREAMING_READRATE_INITIAL_BURST_SEC ??
+        DEFAULT_READRATE_INITIAL_BURST_SEC,
+    );
+    if (Number.isFinite(burstEnv) && burstEnv >= 0 && burstEnv <= 15) {
+      this.readrateInitialBurstSec = burstEnv;
+    }
+
+    const graceEnv = Number(
+      this.configService?.get<number>('streaming.personalIdleGraceMs') ??
+        process.env.PERSONAL_IDLE_GRACE_MS ??
+        DEFAULT_PERSONAL_IDLE_GRACE_MS,
+    );
+    if (Number.isFinite(graceEnv) && graceEnv >= 50 && graceEnv <= 600_000) {
+      this.personalIdleGraceMs = graceEnv;
+    }
+
+    const copyConfig = this.configService?.get<boolean>('streaming.allowAudioCopy');
+    this.allowAudioCopyEnabled =
+      copyConfig !== undefined
+        ? Boolean(copyConfig)
+        : process.env.STREAMING_ALLOW_AUDIO_COPY === 'true';
+  }
+
+  public async onModuleInit(): Promise<void> {
+    await this.probeFfmpegCapabilities();
+  }
+
+  public async probeFfmpegCapabilities(): Promise<boolean> {
+    if (this.destroyed || typeof execFile !== 'function') {
+      return false;
+    }
+
+    const ffmpegBin =
+      process.env.FFMPEG_PATH ||
+      this.configService?.get<string>('streaming.ffmpegPath') ||
+      'ffmpeg';
+
+    return new Promise((resolve) => {
+      try {
+        const proc = execFile(
+          ffmpegBin,
+          ['-h', 'full'],
+          { timeout: 3000, maxBuffer: 16 * 1024 * 1024 },
+          (err, stdout) => {
+            this.probeProcess = null;
+            if (this.destroyed || err || !stdout) {
+              resolve(false);
+              return;
+            }
+            const supported = stdout.includes('readrate_initial_burst');
+            this.supportsReadrateInitialBurstFlag = supported;
+            resolve(supported);
+          },
+        );
+        this.probeProcess = proc;
+        proc.unref?.();
+      } catch {
+        this.probeProcess = null;
+        resolve(false);
+      }
+    });
+  }
+
+  public supportsReadrateInitialBurst(): boolean {
+    return this.supportsReadrateInitialBurstFlag;
+  }
+
+  public setPersonalIdleGraceMs(ms: number): void {
+    if (Number.isFinite(ms) && ms >= 0) {
+      this.personalIdleGraceMs = ms;
+    }
+  }
+
+  public markSessionType(roomId: string, sessionType: 'personal' | 'jam'): void {
+    const room = this.getOrCreateRoom(roomId);
+    room.sessionType = sessionType;
+    if (sessionType === 'jam') {
+      this.clearPersonalIdleGraceTimer(room);
+    }
+  }
 
   /**
    * Starts an FFmpeg streaming process for a room.
@@ -147,6 +259,7 @@ export class AudioService
 
     // Stop and clean up any existing process for this room
     if (existing) {
+      this.clearPersonalIdleGraceTimer(existing);
       if (existing.ffmpegProcess) {
         existing.intentionalStop = true;
         this.killProcess(existing.ffmpegProcess);
@@ -171,6 +284,12 @@ export class AudioService
     }
 
     const room = this.getOrCreateRoom(roomId);
+    this.clearPersonalIdleGraceTimer(room);
+    if (source.sessionType) {
+      room.sessionType = source.sessionType;
+    } else if (!room.sessionType && roomId.startsWith('personal:')) {
+      room.sessionType = 'personal';
+    }
     if (!existing) {
       room.streamGeneration = targetGeneration !== undefined ? targetGeneration : 1;
     } else if (targetGeneration !== undefined) {
@@ -219,6 +338,8 @@ export class AudioService
       if (currentRoom.initSegmentAtMs === null) {
         currentRoom.initSegmentAtMs = now;
         currentRoom.ffmpegStartupMs = elapsed;
+        this.initSegmentCount += 1;
+        this.pushSample(this.ffmpegStartupDurationsMs, elapsed);
         this.perfMetrics?.recordTiming('playbackStartupMs', elapsed);
       }
       this.logger.log(
@@ -284,10 +405,12 @@ export class AudioService
       const fragNow = Date.now();
       if (currentRoom.lastFragmentAtMs) {
         const gapMs = fragNow - currentRoom.lastFragmentAtMs;
+        this.pushSample(this.fragmentIntervalsMs, gapMs);
         if (gapMs > (currentRoom.maxFragmentGapMs ?? 0)) {
           currentRoom.maxFragmentGapMs = gapMs;
         }
       }
+      this.totalFragmentCount += 1;
       currentRoom.lastFragmentAtMs = fragNow;
       currentRoom.fragmentCount = (currentRoom.fragmentCount ?? 0) + 1;
       currentRoom.lastFragmentSizeBytes = fragment.length;
@@ -319,6 +442,14 @@ export class AudioService
       this.logger.warn(`Mp4BoxParser error for room ${roomId}: ${err.message}`);
     });
 
+    const useAudioCopy = this.canRemuxAudioCopy(source);
+    room.audioCopyActive = useAudioCopy;
+    if (useAudioCopy) {
+      this.audioCopyStreamsCount += 1;
+    } else {
+      this.transcodedStreamsCount += 1;
+    }
+
     const args = this.buildFfmpegArgs(source, bitrate);
 
     const ffmpegBin =
@@ -326,7 +457,11 @@ export class AudioService
       this.configService?.get<string>('streaming.ffmpegPath') ||
       'ffmpeg';
 
+    const spawnStartedAt = performance.now();
     const child = spawn(ffmpegBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const spawnDurationMs = Math.max(0, Number((performance.now() - spawnStartedAt).toFixed(3)));
+    this.spawnCount += 1;
+    this.pushSample(this.spawnDurationsMs, spawnDurationMs);
     room.ffmpegProcess = child;
     room.ffmpegPid = child.pid ?? null;
     room.ffmpegArgsSummary = this.sanitizeStderr(`${ffmpegBin} ${args.join(' ')}`).slice(0, 240);
@@ -358,6 +493,10 @@ export class AudioService
       this.logger.error(`FFmpeg process error for room ${roomId}: ${err.message}`);
       const r = this.rooms.get(roomId);
       if (r && r.streamGeneration === generation) {
+        this.clearPersonalIdleGraceTimer(r);
+        if (!r.intentionalStop) {
+          this.abnormalExitCount += 1;
+        }
         r.isPlaying = false;
         r.ffmpegProcess = null;
         if (r.hotCacheEntryId) {
@@ -373,6 +512,7 @@ export class AudioService
       if (!r || r.streamGeneration !== generation) return;
 
       const wasIntentional = r.intentionalStop;
+      this.clearPersonalIdleGraceTimer(r);
       r.isPlaying = false;
       r.ffmpegProcess = null;
       if (r.hotCacheEntryId) {
@@ -388,10 +528,13 @@ export class AudioService
           this.logger.error(`onTrackEnd threw an error: ${msg}`);
         }
       } else if (!wasIntentional) {
+        this.abnormalExitCount += 1;
         const httpStatusMatch = lastStderrTail.match(/HTTP error (\d{3})/i);
         const httpHint = httpStatusMatch ? ` (HTTP ${httpStatusMatch[1]})` : '';
+        const stderrSummary = lastStderrTail.trim().replace(/\s+/g, ' ').slice(-400);
+        const stderrHint = stderrSummary ? ` | stderr=${stderrSummary}` : '';
         this.logger.warn(
-          `FFmpeg process exited abnormally with code ${code}, signal ${signal}${httpHint} for room ${roomId}`,
+          `FFmpeg process exited abnormally with code ${code}, signal ${signal}${httpHint} for room ${roomId}${stderrHint}`,
         );
         const err = new Error(`FFmpeg exited with code ${code}, signal ${signal}${httpHint}`);
         if (httpStatusMatch) {
@@ -409,10 +552,13 @@ export class AudioService
     const room = this.rooms.get(roomId);
     if (!room) return;
 
+    const cleanupStartedAt = performance.now();
+    this.clearPersonalIdleGraceTimer(room);
     room.intentionalStop = true;
     room.isPlaying = false;
     room.isPaused = false;
     room.startedAt = null;
+    room.audioCopyActive = false;
 
     if (room.ffmpegProcess) {
       this.killProcess(room.ffmpegProcess);
@@ -435,6 +581,9 @@ export class AudioService
     for (const listener of room.listeners.values()) {
       listener.synced = false;
     }
+
+    const cleanupMs = Math.max(0, Number((performance.now() - cleanupStartedAt).toFixed(3)));
+    this.pushSample(this.cleanupDurationsMs, cleanupMs);
   }
 
   /**
@@ -468,6 +617,7 @@ export class AudioService
     callback: (chunk: Buffer) => void,
   ): void {
     const room = this.getOrCreateRoom(roomId);
+    this.clearPersonalIdleGraceTimer(room);
     const listener: RegisteredListener = {
       id: listenerId,
       callback,
@@ -506,8 +656,15 @@ export class AudioService
    */
   public removeListener(roomId: string, listenerId: string): void {
     const room = this.rooms.get(roomId);
-    if (room) {
-      room.listeners.delete(listenerId);
+    if (!room) return;
+
+    room.listeners.delete(listenerId);
+    if (
+      room.listeners.size === 0 &&
+      room.isPlaying &&
+      this.isPersonalRoom(room)
+    ) {
+      this.schedulePersonalIdleGraceReap(room);
     }
   }
 
@@ -611,6 +768,37 @@ export class AudioService
       firstMediaFragmentAtMs: room.firstMediaFragmentAtMs,
       ffmpegStartupMs: room.ffmpegStartupMs,
       firstFrameMs: room.firstFrameMs,
+      fragmentCount: room.fragmentCount ?? 0,
+      lastFragmentAtMs: room.lastFragmentAtMs ?? null,
+      maxFragmentGapMs: room.maxFragmentGapMs ?? 0,
+      lastFragmentSizeBytes: room.lastFragmentSizeBytes ?? 0,
+      sessionType: this.getRoomSessionType(room),
+      audioCopyActive: Boolean(room.audioCopyActive),
+    };
+  }
+
+  public getStreamingDiagnosticsSummary(): AudioStreamingDiagnosticsSummary {
+    return {
+      supportsReadrateInitialBurst: this.supportsReadrateInitialBurstFlag,
+      readrateInitialBurstSec: this.readrateInitialBurstSec,
+      allowAudioCopyEnabled: this.allowAudioCopyEnabled,
+      personalIdleGraceMs: this.personalIdleGraceMs,
+      spawnCount: this.spawnCount,
+      avgSpawnDurationMs: this.computeAvg(this.spawnDurationsMs),
+      maxSpawnDurationMs: this.computeMax(this.spawnDurationsMs),
+      initSegmentCount: this.initSegmentCount,
+      avgFfmpegStartupMs: this.computeAvg(this.ffmpegStartupDurationsMs),
+      maxFfmpegStartupMs: this.computeMax(this.ffmpegStartupDurationsMs),
+      fragmentCount: this.totalFragmentCount,
+      avgFragmentIntervalMs: this.computeAvg(this.fragmentIntervalsMs),
+      p95FragmentIntervalMs: this.computePercentile(this.fragmentIntervalsMs, 0.95),
+      maxFragmentIntervalMs: this.computeMax(this.fragmentIntervalsMs),
+      abnormalExitCount: this.abnormalExitCount,
+      graceReapedCount: this.graceReapedCount,
+      avgCleanupDurationMs: this.computeAvg(this.cleanupDurationsMs),
+      maxCleanupDurationMs: this.computeMax(this.cleanupDurationsMs),
+      audioCopyStreamsCount: this.audioCopyStreamsCount,
+      transcodedStreamsCount: this.transcodedStreamsCount,
     };
   }
 
@@ -621,6 +809,7 @@ export class AudioService
     const room = this.rooms.get(roomId);
     if (!room) return;
 
+    this.clearPersonalIdleGraceTimer(room);
     this.stopStream(roomId);
     room.listeners.clear();
     this.rooms.delete(roomId);
@@ -654,6 +843,13 @@ export class AudioService
   }
 
   private shutdown(): void {
+    this.destroyed = true;
+    if (this.probeProcess && !this.probeProcess.killed) {
+      try {
+        this.probeProcess.kill('SIGTERM');
+      } catch {}
+      this.probeProcess = null;
+    }
     this.logger.log('Shutting down AudioService, terminating all room streams...');
     for (const roomId of Array.from(this.rooms.keys())) {
       this.destroyRoom(roomId);
@@ -684,6 +880,13 @@ export class AudioService
         ffmpegArgsSummary: null,
         ffmpegStartupMs: null,
         firstFrameMs: null,
+        fragmentCount: 0,
+        lastFragmentAtMs: null,
+        maxFragmentGapMs: 0,
+        lastFragmentSizeBytes: 0,
+        sessionType: roomId.startsWith('personal:') ? 'personal' : undefined,
+        idleGraceTimer: null,
+        audioCopyActive: false,
       };
       this.rooms.set(roomId, room);
     }
@@ -718,7 +921,7 @@ export class AudioService
 
       items.push({
         roomId: room.roomId,
-        sessionType: room.roomId.startsWith('personal:') ? 'personal' : 'jam',
+        sessionType: this.getRoomSessionType(room),
         pid: room.ffmpegProcess?.pid ?? room.ffmpegPid ?? null,
         streamGeneration: room.streamGeneration,
         bitrateKbps: room.bitrateKbps,
@@ -773,6 +976,7 @@ export class AudioService
       throw new NotFoundException(`FFmpeg process PID ${pid} is no longer running`);
     }
 
+    this.clearPersonalIdleGraceTimer(room);
     room.intentionalStop = true;
     room.isPlaying = false;
     room.isPaused = false;
@@ -798,10 +1002,42 @@ export class AudioService
     };
   }
 
+  public canRemuxAudioCopy(
+    source: AudioSourceDescriptor,
+    allowAudioCopyOverride?: boolean,
+  ): boolean {
+    const enabled =
+      allowAudioCopyOverride ??
+      source.allowAudioCopy ??
+      this.allowAudioCopyEnabled;
+    if (!enabled) return false;
+    if (source.sourceType !== 'file') return false;
+    if (/^https?:\/\//i.test(source.uri)) return false;
+
+    const cleanPath = source.uri.split('?')[0].split('#')[0];
+    const ext = cleanPath.includes('.')
+      ? cleanPath.split('.').pop()?.toLowerCase()
+      : undefined;
+    const container = source.container?.toLowerCase() ?? ext;
+    if (container !== 'm4a' && container !== 'mp4') return false;
+
+    if (source.codec?.toLowerCase() !== 'aac') return false;
+    if (source.sampleRateHz !== 48000) return false;
+    if (source.channels !== 2) return false;
+    return true;
+  }
+
   /**
    * Builds FFmpeg input and fMP4 output arguments for a given AudioSourceDescriptor.
    */
-  public buildFfmpegArgs(source: AudioSourceDescriptor, bitrate: number): string[] {
+  public buildFfmpegArgs(
+    source: AudioSourceDescriptor,
+    bitrate: number,
+    options?: {
+      enableInitialBurst?: boolean;
+      allowAudioCopy?: boolean;
+    },
+  ): string[] {
     const args: string[] = [];
     const isUrl = source.sourceType === 'url' || /^https?:\/\//i.test(source.uri);
     const isR2Url = isUrl && source.storageBackend === 'cloudflare_r2';
@@ -832,20 +1068,22 @@ export class AudioService
       args.push('-ss', (source.seekPositionMs / 1000).toFixed(3));
     }
     args.push('-re');
-    args.push('-thread_queue_size', '512');
+    const enableBurst =
+      options?.enableInitialBurst ?? this.supportsReadrateInitialBurstFlag;
+    if (enableBurst && this.readrateInitialBurstSec > 0) {
+      args.push('-readrate_initial_burst', String(this.readrateInitialBurstSec));
+    }
     args.push('-i', source.uri);
+
+    const codecArgs = this.canRemuxAudioCopy(source, options?.allowAudioCopy)
+      ? ['-c:a', 'copy']
+      : ['-c:a', 'aac', '-b:a', `${bitrate}k`, '-ar', '48000', '-ac', '2'];
+
     args.push(
       '-vn',
       '-map',
       '0:a:0',
-      '-c:a',
-      'aac',
-      '-b:a',
-      `${bitrate}k`,
-      '-ar',
-      '48000',
-      '-ac',
-      '2',
+      ...codecArgs,
       '-movflags',
       'empty_moov+default_base_moof',
       '-frag_duration',
@@ -857,6 +1095,78 @@ export class AudioService
       'pipe:1',
     );
     return args;
+  }
+
+  private getRoomSessionType(room: RoomAudioState): 'personal' | 'jam' {
+    if (room.sessionType) return room.sessionType;
+    return room.roomId.startsWith('personal:') ? 'personal' : 'jam';
+  }
+
+  private isPersonalRoom(room: RoomAudioState): boolean {
+    return this.getRoomSessionType(room) === 'personal';
+  }
+
+  private clearPersonalIdleGraceTimer(room: RoomAudioState): void {
+    if (room.idleGraceTimer) {
+      clearTimeout(room.idleGraceTimer);
+      room.idleGraceTimer = null;
+    }
+  }
+
+  private schedulePersonalIdleGraceReap(room: RoomAudioState): void {
+    this.clearPersonalIdleGraceTimer(room);
+    if (this.destroyed || this.personalIdleGraceMs <= 0) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      const current = this.rooms.get(room.roomId);
+      if (!current) return;
+      current.idleGraceTimer = null;
+      if (
+        this.destroyed ||
+        current.listeners.size > 0 ||
+        !current.isPlaying ||
+        !this.isPersonalRoom(current)
+      ) {
+        return;
+      }
+      this.graceReapedCount += 1;
+      this.logger.log(
+        `[AudioService room=${current.roomId}] Personal stream had 0 listeners for ${this.personalIdleGraceMs}ms — stopping idle FFmpeg`,
+      );
+      this.stopStream(current.roomId);
+    }, this.personalIdleGraceMs);
+    timer.unref?.();
+    room.idleGraceTimer = timer;
+  }
+
+  private pushSample(samples: number[], value: number): void {
+    if (!Number.isFinite(value) || value < 0) return;
+    samples.push(value);
+    if (samples.length > MAX_DIAG_SAMPLES) {
+      samples.shift();
+    }
+  }
+
+  private computeAvg(samples: number[]): number {
+    if (samples.length === 0) return 0;
+    const sum = samples.reduce((acc, v) => acc + v, 0);
+    return Number((sum / samples.length).toFixed(2));
+  }
+
+  private computeMax(samples: number[]): number {
+    if (samples.length === 0) return 0;
+    return Number(Math.max(...samples).toFixed(2));
+  }
+
+  private computePercentile(samples: number[], ratio: number): number {
+    if (samples.length === 0) return 0;
+    const sorted = [...samples].sort((a, b) => a - b);
+    const idx = Math.min(
+      sorted.length - 1,
+      Math.max(0, Math.ceil(ratio * sorted.length) - 1),
+    );
+    return Number(sorted[idx].toFixed(2));
   }
 
   /**
