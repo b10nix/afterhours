@@ -886,7 +886,8 @@ describe('Rooms Domain & Host Watchdog System', () => {
       expect(result.isPrivate).toBe(true);
       expect(result.maxMembers).toBe(2);
       expect(result.inviteCode.length).toBeGreaterThanOrEqual(12);
-      expect(result.inviteCode).toMatch(/^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]+$/);
+      expect(result.inviteCode.length).toBeLessThanOrEqual(58);
+      expect(result.inviteCode).toMatch(/^[A-Z]+(-[A-Z]+){5}$/);
       expect(result.inviteExpiresAt).toBeInstanceOf(Date);
     });
 
@@ -909,7 +910,7 @@ describe('Rooms Domain & Host Watchdog System', () => {
       mockMemberRepo.save.mockImplementation(async (d: any) => d);
 
       const joined = await roomsService.joinRoom(roomId, regularId, 'VALID_INVITE_12');
-      expect(joined.id).toBe(roomId);
+      expect('id' in joined ? joined.id : joined.roomId).toBe(roomId);
       expect(mockMemberRepo.create).toHaveBeenCalledWith(
         expect.objectContaining({ roomId, userId: regularId, role: RoomRole.Listener }),
       );
@@ -942,22 +943,22 @@ describe('Rooms Domain & Host Watchdog System', () => {
       mockRoomRepo.findOne.mockResolvedValue(activeRoom);
       mockMemberRepo.findOne.mockResolvedValue(null);
 
-      // Missing / wrong invite code
+      // Missing / wrong invite code -> uniform anti-enumeration 404
       await expect(roomsService.joinRoom(roomId, regularId, 'WRONG')).rejects.toThrow(
-        ForbiddenException,
+        NotFoundException,
       );
 
-      // Expired invite
+      // Expired invite -> uniform anti-enumeration 404
       activeRoom.inviteExpiresAt = new Date(Date.now() - 1000);
       await expect(roomsService.joinRoom(roomId, regularId, 'SECRET_TOKEN_1')).rejects.toThrow(
-        BadRequestException,
+        NotFoundException,
       );
 
-      // Valid invite, but Jam already has 2 participants -> ConflictException
+      // Valid invite, but Jam already has 2 participants -> uniform anti-enumeration 404
       activeRoom.inviteExpiresAt = new Date(Date.now() + 60000);
       mockMemberRepo.count.mockResolvedValueOnce(2);
       await expect(roomsService.joinRoom(roomId, 'third-user-id', 'SECRET_TOKEN_1')).rejects.toThrow(
-        ConflictException,
+        NotFoundException,
       );
     });
 
@@ -1306,7 +1307,7 @@ describe('Rooms Domain & Host Watchdog System', () => {
       for (let i = 0; i < 10; i++) {
         await expect(
           roomsService.joinByInviteCode(`BADCODE${i}`, attackerId),
-        ).rejects.toThrow('Invalid Jam invite code');
+        ).rejects.toThrow('Invalid or unavailable Twin code');
       }
       await expect(
         roomsService.joinByInviteCode('BADCODE10', attackerId),

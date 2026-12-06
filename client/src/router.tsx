@@ -87,6 +87,14 @@ export const router = createBrowserRouter([
         element: <RoomPage />,
       },
       {
+        path: 'twin',
+        element: <RoomsListPage />,
+      },
+      {
+        path: 'twin/:id',
+        element: <RoomPage />,
+      },
+      {
         path: 'join/:inviteCode',
         element: <JoinJamPage />,
       },

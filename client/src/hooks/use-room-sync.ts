@@ -4,7 +4,7 @@
  */
 
 import { useCallback, useEffect } from 'react';
-import { roomsApi } from '../api/rooms.api';
+import { isPendingJoinTwinResponse, roomsApi } from '../api/rooms.api';
 import { playbackService } from '../services/playback.service';
 import { roomSocket } from '../realtime/room-socket';
 import { useRoomStore } from '../stores/room.store';
@@ -74,7 +74,10 @@ export function useRoomSync(
       let roomData = await roomsApi.getRoomById(id);
       if (useAuthStore.getState().isAuthenticated) {
         try {
-          roomData = await roomsApi.joinRoom(id);
+          const joinRes = await roomsApi.joinRoom(id);
+          if (!isPendingJoinTwinResponse(joinRes)) {
+            roomData = joinRes;
+          }
         } catch (joinErr: any) {
           console.warn('[useRoomSync] REST joinRoom failed:', joinErr);
         }
@@ -114,7 +117,7 @@ export function useRoomSync(
     if (!isAuthenticated) {
       if (authInitCompleted) {
         setLoading(false);
-        setError('Please sign in to connect to this private Jam.');
+        setError('Please sign in to connect to this private Twin.');
       }
       return;
     }

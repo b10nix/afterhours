@@ -91,7 +91,7 @@ export const AdminLoginPage: React.FC = () => {
           style={{ color: 'var(--text-secondary)' }}
         >
           <ArrowLeft className="w-3.5 h-3.5" />
-          Back to Jam
+          Back to Twin
         </button>
         <ShieldCheck className="w-4 h-4" style={{ color: 'var(--accent)' }} />
       </div>

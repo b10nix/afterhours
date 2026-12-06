@@ -44,8 +44,11 @@ export class Room {
   title!: string;
 
   @Index({ unique: true })
-  @Column({ type: 'varchar', length: 32, name: 'invite_code' })
+  @Column({ type: 'varchar', length: 64, name: 'invite_code' })
   inviteCode!: string;
+
+  @Column({ type: 'boolean', default: false, name: 'is_custom_invite' })
+  isCustomInvite!: boolean;
 
   @Column({ type: 'timestamptz', nullable: true, name: 'invite_expires_at' })
   inviteExpiresAt!: Date | null;

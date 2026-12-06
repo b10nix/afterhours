@@ -59,6 +59,8 @@ export interface RoomHandoffDto {
   queue?: RoomHandoffQueueItemDto[];
 }
 
+export type TwinCodeTheme = 'mixed' | 'romantic' | 'cosmic' | 'late_night' | 'warm_memory';
+
 export interface CreateRoomDto {
   title?: string;
   isPrivate?: boolean;
@@ -67,6 +69,8 @@ export interface CreateRoomDto {
   emptyTimeoutSec?: number;
   hostGraceSec?: number;
   handoff?: RoomHandoffDto;
+  codeTheme?: TwinCodeTheme;
+  customCode?: string;
 }
 
 export interface TransferHostDto {
@@ -462,6 +466,7 @@ export interface RoomDto {
   host?: SafeUserDto | null;
   title: string;
   inviteCode: string;
+  isCustomInvite?: boolean;
   inviteUrl?: string | null;
   inviteUrlError?: string | null;
   inviteExpiresAt?: string | null;
@@ -481,6 +486,33 @@ export interface RoomDto {
     basePositionMs?: number;
     error?: string;
   };
+}
+
+export interface PendingJoinTwinResponseDto {
+  joinStatus: 'pending_approval';
+  requestId: string;
+  roomId: string;
+  expiresAt: string;
+}
+
+export type JoinTwinResultDto = RoomDto | PendingJoinTwinResponseDto;
+
+export interface RoomJoinRequestDto {
+  id: string;
+  roomId: string;
+  requesterUserId: string;
+  requester?: SafeUserDto;
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled' | 'expired';
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface JoinRequestStatusSnapshotDto {
+  requestId: string;
+  roomId: string;
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled' | 'expired';
+  expiresAt: string;
+  room?: RoomDto;
 }
 
 export interface ApiErrorResponse {

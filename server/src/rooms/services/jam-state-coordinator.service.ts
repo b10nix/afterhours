@@ -59,9 +59,9 @@ export interface JamTransitionState {
   updatedByUserId: string;
 }
 
-export const DEFAULT_SCHEDULED_START_LEAD_MS = 180;
+export const DEFAULT_SCHEDULED_START_LEAD_MS = 450;
 export const MIN_SCHEDULED_START_LEAD_MS = 100;
-export const MAX_SCHEDULED_START_LEAD_MS = 450;
+export const MAX_SCHEDULED_START_LEAD_MS = 850;
 
 /**
  * Serializes authoritative Jam state transitions per room, tracks monotonic command

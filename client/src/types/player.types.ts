@@ -53,6 +53,10 @@ export interface PlayerTelemetry {
   longestStallMs?: number;
   unexpectedRegressionCount?: number;
   lastFragmentIntervalMs?: number;
+  rateNudgeCount?: number;
+  seekCorrectionCount?: number;
+  resyncCount?: number;
+  bufferedAheadSec?: number;
 }
 
 export interface QueueItem {

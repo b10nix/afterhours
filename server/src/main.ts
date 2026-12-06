@@ -22,7 +22,9 @@ async function bootstrap() {
 
   const fastifyAdapter = new FastifyAdapter({
     logger: false, // Using our own structured logger
-    trustProxy: true,
+    // Trust only loopback/private reverse-proxy hops (e.g. Caddy inside Docker)
+    // so client-spoofed leftmost X-Forwarded-For values are never trusted blindly.
+    trustProxy: 'loopback, linklocal, uniquelocal',
     bodyLimit: 10 * 1024 * 1024, // 10MB limit
     requestIdHeader: 'x-request-id',
   });

@@ -31,6 +31,7 @@ import {
   MoreHorizontal,
   Share2,
   Check,
+  Users,
 } from 'lucide-react';
 import { useAudioPlayer } from '../../hooks/use-audio-player';
 import { overlayHistory } from '../../services/overlay-history';
@@ -71,6 +72,7 @@ import { EqDrawerModal } from './EqDrawerModal';
 import { LyricsViewer } from './LyricsViewer';
 import { PlayerControls } from './PlayerControls';
 import { ProgressBar } from './ProgressBar';
+import { TwinModal } from './TwinModal';
 
 export const FullPlayer: React.FC = () => {
   const {
@@ -93,7 +95,7 @@ export const FullPlayer: React.FC = () => {
   const fullscreenLyricsDialogRef = useRef<HTMLDivElement | null>(null);
 
   const [activeSheet, setActiveSheet] = useState<
-    'none' | 'queue' | 'eq' | 'lyrics_fullscreen' | 'aura' | 'track_menu'
+    'none' | 'queue' | 'eq' | 'lyrics_fullscreen' | 'aura' | 'track_menu' | 'twin'
   >('none');
   const [detectedLyricsFormat, setDetectedLyricsFormat] = useState<LyricsFormat | null>(null);
   const [previewLines, setPreviewLines] = useState<LyricsLineSegmentDto[]>([]);
@@ -262,11 +264,11 @@ export const FullPlayer: React.FC = () => {
   const artist = normalizedCurrent
     ? normalizedCurrent.artist
     : isRoomPlayback
-      ? currentRoom?.title || 'Pick a track to start the Jam'
+      ? currentRoom?.title || 'Pick a track to start Twin'
       : 'Afterhours';
   const artworkUrl = currentTrack?.artworkUrl;
   const contextSubtitle = isRoomPlayback
-    ? currentRoom?.title || 'Private Jam'
+    ? currentRoom?.title || 'Private Twin'
     : 'Personal Listening';
 
   const activeLineIdx =
@@ -563,8 +565,8 @@ export const FullPlayer: React.FC = () => {
           <PlayerControls />
         </div>
 
-        {/* 4.8 Sleek 5-Column Icon-Only Utility Row: Aura | (empty) | (empty) | Share | Queue */}
-        <div className="grid grid-cols-5 items-center justify-items-center w-full max-w-[300px] mx-auto pt-0">
+        {/* 4.8 Sleek Utility Row: Aura | Twin | Share | Queue */}
+        <div className="flex items-center justify-between gap-2 w-full max-w-[320px] mx-auto pt-0">
           {(() => {
             const isLightHighLum =
               theme === 'editorial-paper' &&
@@ -614,8 +616,37 @@ export const FullPlayer: React.FC = () => {
             );
           })()}
 
-          <div aria-hidden="true" />
-          <div aria-hidden="true" />
+          <button
+            type="button"
+            data-testid="fullplayer-twin-btn"
+            onClick={() => setActiveSheet('twin')}
+            aria-label={isRoomPlayback ? 'Manage active Twin session' : 'Start or join Twin'}
+            title={isRoomPlayback ? 'Active Twin session' : 'Listen together in Twin'}
+            className="h-9 px-3.5 rounded-full inline-flex items-center justify-center gap-1.5 text-xs font-semibold transition-all hover:bg-[var(--bg-active)] active:scale-95"
+            style={
+              isRoomPlayback
+                ? {
+                    backgroundColor: 'var(--jam-soft)',
+                    color: 'var(--jam-indicator)',
+                    border: '1.25px solid var(--jam-indicator)',
+                  }
+                : {
+                    backgroundColor: 'var(--bg-surface)',
+                    color: 'var(--text-primary)',
+                    border: 'var(--border-width) solid var(--border-default)',
+                  }
+            }
+          >
+            {isRoomPlayback && (
+              <span
+                aria-hidden="true"
+                className="w-1.5 h-1.5 rounded-full status-dot-pulse"
+                style={{ backgroundColor: 'var(--jam-indicator)' }}
+              />
+            )}
+            <Users className="w-3.5 h-3.5 shrink-0" />
+            <span>Twin</span>
+          </button>
 
           <button
             type="button"
@@ -1100,6 +1131,12 @@ export const FullPlayer: React.FC = () => {
           onClose={() => setActiveSheet('none')}
         />
       )}
+
+      {/* Interactive Twin Create / Join / Active Share Modal */}
+      <TwinModal
+        isOpen={activeSheet === 'twin'}
+        onClose={() => setActiveSheet('none')}
+      />
     </div>
   );
 };

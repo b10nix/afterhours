@@ -399,11 +399,11 @@ export class ProviderManagerService {
     );
 
     const scTimeoutMs = Math.min(
-      8500,
-      Math.max(8000, this.soundcloudProvider?.getSearchTimeoutMs?.() ?? 8000),
+      15000,
+      Math.max(8000, this.soundcloudProvider?.getSearchTimeoutMs?.() ?? 12000),
     );
     const dzLimit = Math.min(Math.max(1, limit), 15);
-    const scLimit = Math.min(Math.max(1, limit), 12);
+    const scLimit = Math.min(Math.max(1, limit), 15);
 
     const [scOutcome, dzOutcome, ytOutcome] = await Promise.all([
       shouldRunSc

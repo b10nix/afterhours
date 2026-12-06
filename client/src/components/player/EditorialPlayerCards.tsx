@@ -98,7 +98,7 @@ export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
     }
     try {
       const room = await roomsApi.createRoom({
-        title: `${normalizedArtist} Jam`,
+        title: `${normalizedArtist} Twin`,
         isPrivate: true,
         handoff: currentTrack
           ? {
@@ -235,7 +235,7 @@ export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
               Listen together
             </p>
             <p className="text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
-              {isRoomPlayback ? 'Private Jam is active' : 'Invite a friend to a private 2-person Jam'}
+              {isRoomPlayback ? 'Private Twin is active' : 'Invite a partner to a private 2-person Twin'}
             </p>
           </div>
         </div>
@@ -250,7 +250,7 @@ export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
             border: '1.25px solid var(--jam-indicator)',
           }}
         >
-          <span>Jam</span>
+          <span>Twin</span>
           <ArrowUpRight className="w-3.5 h-3.5" />
         </button>
       </section>

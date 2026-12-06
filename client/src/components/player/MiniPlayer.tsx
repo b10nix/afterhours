@@ -17,6 +17,7 @@ import {
   SkipBack,
   SkipForward,
   ListMusic,
+  Users,
 } from 'lucide-react';
 import { useAudioPlayer } from '../../hooks/use-audio-player';
 import { ProgressBar, formatTime } from './ProgressBar';
@@ -91,7 +92,7 @@ export const MiniPlayer: React.FC = () => {
   const artist = normalizedTrack
     ? normalizedTrack.artist
     : isRoomPlayback
-      ? currentRoom?.title || 'Ready to Jam'
+      ? currentRoom?.title || 'Ready to Twin'
       : 'Personal Library';
   const artworkUrl = currentTrack?.artworkUrl;
   const statusInfo = getMiniPlayerStatus(playbackState, isAutoplayBlocked);
@@ -169,13 +170,14 @@ export const MiniPlayer: React.FC = () => {
 
               {isRoomPlayback && currentTrack && (
                 <span
+                  data-testid="miniplayer-twin-badge"
                   className="flex-shrink-0 px-1.5 py-0.5 rounded-full text-[9px] font-semibold uppercase tracking-wider"
                   style={{
                     backgroundColor: 'var(--jam-soft)',
                     color: 'var(--jam-indicator)',
                   }}
                 >
-                  Jam
+                  Twin
                 </span>
               )}
 
@@ -380,6 +382,33 @@ export const MiniPlayer: React.FC = () => {
               <SkipForward className="w-4 h-4 fill-current" />
             </button>
           </div>
+
+          {/* Desktop Twin Quick Entry */}
+          <button
+            type="button"
+            data-testid="miniplayer-twin-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              useUiStore.getState().openModal('twin-session');
+            }}
+            className="hidden md:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-semibold transition-colors hover:bg-[var(--bg-active)]"
+            style={
+              isRoomPlayback
+                ? {
+                    backgroundColor: 'var(--jam-soft)',
+                    color: 'var(--jam-indicator)',
+                    border: '1px solid var(--jam-indicator)',
+                  }
+                : {
+                    color: 'var(--text-secondary)',
+                  }
+            }
+            title={isRoomPlayback ? 'Manage active Twin' : 'Listen together in Twin'}
+            aria-label={isRoomPlayback ? 'Manage active Twin session' : 'Start or join Twin'}
+          >
+            <Users className="w-3.5 h-3.5" />
+            <span>Twin</span>
+          </button>
 
           {/* Desktop Queue / Lyrics / EQ Expand Button */}
           <button

@@ -5,6 +5,7 @@
 
 export interface JamDriftCorrectionConfig {
   deadbandMs: number;
+  exitDeadbandMs?: number;
   nudgeMaxDriftMs: number;
   nudgeSoftRateDelta: number;
   nudgeFirmRateDelta: number;
@@ -13,18 +14,21 @@ export interface JamDriftCorrectionConfig {
   resyncFallbackMs: number;
   minReadyBufferedSec: number;
   minCatchupBufferSec?: number;
+  minSeekHeadroomSec?: number;
 }
 
 export const DEFAULT_JAM_DRIFT_CONFIG: JamDriftCorrectionConfig = {
-  deadbandMs: 120,
-  nudgeMaxDriftMs: 450,
-  nudgeSoftRateDelta: 0.02,
-  nudgeFirmRateDelta: 0.035,
-  nudgeFirmThresholdMs: 250,
-  seekCooldownMs: 3000,
+  deadbandMs: 140,
+  exitDeadbandMs: 65,
+  nudgeMaxDriftMs: 650,
+  nudgeSoftRateDelta: 0.015,
+  nudgeFirmRateDelta: 0.025,
+  nudgeFirmThresholdMs: 260,
+  seekCooldownMs: 3500,
   resyncFallbackMs: 6000,
-  minReadyBufferedSec: 0.15,
+  minReadyBufferedSec: 0.35,
   minCatchupBufferSec: 0.8,
+  minSeekHeadroomSec: 0.55,
 };
 
 export type JamDriftAction = 'none' | 'rate_nudge' | 'seek' | 'resync';
@@ -72,6 +76,19 @@ export function isPositionBuffered(
   return false;
 }
 
+export function computeBufferedAheadSec(
+  posSec: number,
+  bufferedRanges: Array<[number, number]>,
+): number {
+  let bufferedAheadSec = 0;
+  for (const [start, end] of bufferedRanges) {
+    if (posSec >= Math.max(0, start - 0.05) && posSec <= end) {
+      bufferedAheadSec = Math.max(bufferedAheadSec, end - posSec);
+    }
+  }
+  return bufferedAheadSec;
+}
+
 /**
  * Evaluates local vs server-expected Jam position and recommends smooth
  * playbackRate nudging for small drift or controlled seeking for larger drift.
@@ -82,6 +99,7 @@ export function evaluateJamDriftCorrection(params: {
   bufferedRanges: Array<[number, number]>;
   lastSeekAtMs: number;
   nowMs: number;
+  currentRate?: number;
   config?: JamDriftCorrectionConfig;
 }): JamDriftEvaluation {
   const cfg = params.config ?? DEFAULT_JAM_DRIFT_CONFIG;
@@ -89,9 +107,14 @@ export function evaluateJamDriftCorrection(params: {
 
   const driftMs = Math.round((expectedPosSec - localPosSec) * 1000);
   const absDriftMs = Math.abs(driftMs);
+  const isCurrentlyNudging =
+    typeof params.currentRate === 'number' && Math.abs(params.currentRate - 1.0) > 0.005;
+  const effectiveDeadbandMs = isCurrentlyNudging
+    ? (cfg.exitDeadbandMs ?? Math.round(cfg.deadbandMs * 0.5))
+    : cfg.deadbandMs;
 
-  // Within healthy deadband -> restore normal playback rate
-  if (absDriftMs <= cfg.deadbandMs) {
+  // Hysteresis deadband prevents rapid WSOLA rate toggling on minor clock jitter
+  if (absDriftMs <= effectiveDeadbandMs) {
     return {
       driftMs,
       expectedPosSec,
@@ -100,24 +123,19 @@ export function evaluateJamDriftCorrection(params: {
     };
   }
 
+  const minCatchupSec = cfg.minCatchupBufferSec ?? 0;
+  const bufferedAheadSec = computeBufferedAheadSec(localPosSec, bufferedRanges);
+  const canNudgeSpeedUp = driftMs <= 0 || minCatchupSec <= 0 || bufferedAheadSec >= minCatchupSec;
+
   // Moderate drift -> apply smooth pitch-preserved playbackRate nudge
-  // Guard: never speed up (> 1.0x) when buffered ahead is thin, or MSE will underrun & stutter
   if (absDriftMs <= cfg.nudgeMaxDriftMs) {
-    if (driftMs > 0 && cfg.minCatchupBufferSec && cfg.minCatchupBufferSec > 0) {
-      let bufferedAheadSec = 0;
-      for (const [start, end] of bufferedRanges) {
-        if (localPosSec >= Math.max(0, start - 0.05) && localPosSec <= end) {
-          bufferedAheadSec = Math.max(bufferedAheadSec, end - localPosSec);
-        }
-      }
-      if (bufferedAheadSec < cfg.minCatchupBufferSec) {
-        return {
-          driftMs,
-          expectedPosSec,
-          action: 'none',
-          targetRate: 1.0,
-        };
-      }
+    if (!canNudgeSpeedUp) {
+      return {
+        driftMs,
+        expectedPosSec,
+        action: 'none',
+        targetRate: 1.0,
+      };
     }
     const delta =
       absDriftMs >= cfg.nudgeFirmThresholdMs
@@ -132,8 +150,9 @@ export function evaluateJamDriftCorrection(params: {
     };
   }
 
-  // Larger drift -> prefer controlled seek if target is safely inside MSE buffer & cooldown passed
-  const canSeekTarget = isPositionBuffered(expectedPosSec, bufferedRanges);
+  // Larger drift -> require safe headroom ahead of targetSeekSec so seeks never land on buffer cliff edge
+  const requiredSeekMarginSec = driftMs > 0 ? (cfg.minSeekHeadroomSec ?? 0.55) : 0.08;
+  const canSeekTarget = isPositionBuffered(expectedPosSec, bufferedRanges, requiredSeekMarginSec);
   const cooldownElapsed = nowMs - lastSeekAtMs >= cfg.seekCooldownMs;
 
   if (canSeekTarget && cooldownElapsed) {
@@ -171,8 +190,16 @@ export function evaluateJamDriftCorrection(params: {
     }
   }
 
-  if (canSeekTarget) {
-    // Still inside seek cooldown: keep nudging smoothly rather than thrashing
+  if (canSeekTarget || isPositionBuffered(expectedPosSec, bufferedRanges)) {
+    if (!canNudgeSpeedUp) {
+      return {
+        driftMs,
+        expectedPosSec,
+        action: 'none',
+        targetRate: 1.0,
+      };
+    }
+    // Still inside seek cooldown or insufficient forward seek headroom: nudge smoothly only when cushion allows
     return {
       driftMs,
       expectedPosSec,

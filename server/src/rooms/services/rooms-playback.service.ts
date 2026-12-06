@@ -220,9 +220,9 @@ export class RoomsPlaybackService {
     const val = Number(
       this.configService?.get('JAM_SCHEDULED_START_LEAD_MS') ??
         process.env.JAM_SCHEDULED_START_LEAD_MS ??
-        180,
+        450,
     );
-    return Number.isFinite(val) && val > 0 ? val : 180;
+    return Number.isFinite(val) && val > 0 ? val : 450;
   }
 
   private getConnectedParticipantIds(roomId: string): string[] {
@@ -1899,7 +1899,8 @@ export class RoomsPlaybackService {
     this.logger.log(
       `[JamTransition room=${roomId} transitionId=${transition.transitionId} gen=${transition.generation} rev=${playback.revision}] ` +
         `announce=${d.announcementLatencyMs ?? 0}ms resolve=${d.sourceResolutionMs ?? 0}ms ffmpeg=${d.ffmpegStartupMs ?? 0}ms ` +
-        `lead=${leadTimeMs}ms ready=${d.readyUserIds.length}/${d.requiredUserIds.length}`,
+        `lead=${leadTimeMs}ms ready=${d.readyUserIds.length}/${d.requiredUserIds.length} ` +
+        `frags=${audioDiag?.fragmentCount ?? 0} fragGapMax=${audioDiag?.maxFragmentGapMs ?? 0}ms`,
     );
 
     return playback;

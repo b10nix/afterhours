@@ -3,6 +3,7 @@ import { Type } from 'class-transformer';
 import {
   IsArray,
   IsBoolean,
+  IsIn,
   IsInt,
   IsNotEmpty,
   IsNumber,
@@ -13,6 +14,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
+import { TwinCodeTheme } from '../services/twin-code.generator';
 
 export class RoomHandoffQueueItemDto {
   @IsString()
@@ -179,16 +181,32 @@ export class CreateRoomDto {
   @Type(() => RoomHandoffDto)
   @IsOptional()
   handoff?: RoomHandoffDto;
+
+  @ApiPropertyOptional({
+    description: 'Meaningful Twin code theme for automatic phrase generation',
+    enum: ['mixed', 'romantic', 'cosmic', 'late_night', 'warm_memory'],
+  })
+  @IsOptional()
+  @IsIn(['mixed', 'romantic', 'cosmic', 'late_night', 'warm_memory'])
+  codeTheme?: TwinCodeTheme;
+
+  @ApiPropertyOptional({
+    description: 'Optional user-defined custom Twin invite phrase (6-64 alphanumeric chars once normalized)',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  customCode?: string;
 }
 
 export class JoinByInviteDto {
   @ApiProperty({
     description: 'Non-guessable Jam invite code',
-    example: 'k9X_2mPqR7tL',
+    example: 'QUIET-HEARTS-ALWAYS-FIND-GENTLE-PLACES',
   })
   @IsString()
   @IsNotEmpty()
-  @MaxLength(64)
+  @MaxLength(128)
   inviteCode!: string;
 }
 
@@ -198,7 +216,7 @@ export class JoinRoomDto {
   })
   @IsString()
   @IsOptional()
-  @MaxLength(64)
+  @MaxLength(128)
   inviteCode?: string;
 }
 
@@ -213,4 +231,20 @@ export class RegenerateInviteDto {
   @Max(604800)
   @IsOptional()
   inviteTtlSec?: number;
+
+  @ApiPropertyOptional({
+    description: 'Meaningful Twin code theme for automatic phrase generation',
+    enum: ['mixed', 'romantic', 'cosmic', 'late_night', 'warm_memory'],
+  })
+  @IsOptional()
+  @IsIn(['mixed', 'romantic', 'cosmic', 'late_night', 'warm_memory'])
+  codeTheme?: TwinCodeTheme;
+
+  @ApiPropertyOptional({
+    description: 'Optional user-defined custom Twin invite phrase',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  customCode?: string;
 }

@@ -430,7 +430,7 @@ export const LibraryPage: FC = () => {
               Recently played will appear here
             </h3>
             <p className="text-xs font-editorial-serif mt-1" style={{ color: 'var(--text-secondary)' }}>
-              Listen to songs across Jam sessions and discover tracks to populate your history.
+              Listen to songs across Twin sessions and discover tracks to populate your history.
             </p>
           </div>
         </div>

@@ -263,7 +263,7 @@ export const TrackActionSheet: React.FC<TrackActionSheetProps> = ({
       navigate('/rooms');
     } catch (err: any) {
       if (playbackService.isSelectionIntentCurrent(selectionIntent)) {
-        addToast({ type: 'error', message: err?.message || 'Unable to start Jam.' });
+        addToast({ type: 'error', message: err?.message || 'Unable to start Twin.' });
       }
     } finally {
       setBusyAction(null);
@@ -620,7 +620,7 @@ export const TrackActionSheet: React.FC<TrackActionSheetProps> = ({
                   className="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left text-sm font-medium hover:bg-[var(--bg-elevated)] transition-colors"
                 >
                   <Radio className="w-4 h-4" style={{ color: 'var(--jam-indicator)' }} />
-                  <span>Start a Jam</span>
+                  <span>Start a Twin</span>
                 </button>
               </div>
             )}

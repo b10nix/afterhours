@@ -483,7 +483,7 @@ describe('PlaybackContext & Membership Verification', () => {
   it('enforces private 2-person Jam defaults and cleans up on handleJamTerminated', async () => {
     const createSpy = vi.spyOn(roomsApi, 'createRoom').mockResolvedValueOnce({
       id: 'jam-priv-1',
-      title: 'Jam Session',
+      title: 'Twin Session',
       isPrivate: true,
       maxMembers: 2,
       handoffResult: { status: 'idle' },
@@ -494,7 +494,7 @@ describe('PlaybackContext & Membership Verification', () => {
     await playbackService.createRoomWithHandoff({ isPrivate: false, maxMembers: 20 });
     expect(createSpy).toHaveBeenCalledWith(
       expect.objectContaining({
-        title: 'Jam Session',
+        title: 'Twin Session',
         isPrivate: true,
         maxMembers: 2,
       }),

@@ -438,9 +438,15 @@ export const telegramService = new TelegramService();
 export function parseJamStartParam(startParam: string | null | undefined): string | null {
   if (typeof startParam !== 'string') return null;
   const trimmed = startParam.trim();
-  if (!trimmed.startsWith('jam_')) return null;
-  const inviteCode = trimmed.slice(4).trim();
-  return inviteCode.length > 0 ? inviteCode : null;
+  if (trimmed.startsWith('jam_')) {
+    const inviteCode = trimmed.slice(4).trim();
+    return inviteCode.length > 0 ? inviteCode : null;
+  }
+  if (trimmed.startsWith('twin_')) {
+    const inviteCode = trimmed.slice(5).trim();
+    return inviteCode.length > 0 ? inviteCode : null;
+  }
+  return null;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

@@ -28,7 +28,7 @@ import { TelegramBackButton } from '../telegram/TelegramBackButton';
 import { TelegramLoginModal } from '../telegram/TelegramLoginModal';
 import { ThemeOnboardingModal } from '../theme/ThemeOnboardingModal';
 import { Toaster } from '../common/Toaster';
-import { MiniPlayer, FullPlayer, PlayerErrorBoundary } from '../player';
+import { MiniPlayer, FullPlayer, PlayerErrorBoundary, TwinModal } from '../player';
 
 export interface RootLayoutProps {
   children?: ReactNode;
@@ -161,14 +161,14 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
   useEffect(() => {
     const unsub = roomSocket.onSystemEvent((event, data) => {
       if (event === WsEvent.RoomEnded) {
-        playbackService.handleJamTerminated('Host ended the Jam.');
+        playbackService.handleJamTerminated('Host ended the Twin session.');
         return;
       }
 
       if (event === WsEvent.MemberRemoved) {
         const myId = useAuthStore.getState().user?.id;
         if (data?.userId && myId && data.userId === myId) {
-          playbackService.handleJamTerminated('You were removed from the Jam.');
+          playbackService.handleJamTerminated('You were removed from the Twin session.');
         }
         return;
       }
@@ -481,6 +481,12 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
       {/* Telegram / Desktop Auth Modal */}
       <TelegramLoginModal
         isOpen={activeModal === 'telegram-login'}
+        onClose={closeModal}
+      />
+
+      {/* Global Twin Session Modal */}
+      <TwinModal
+        isOpen={activeModal === 'twin-session'}
         onClose={closeModal}
       />
 

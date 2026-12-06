@@ -51,12 +51,29 @@ export class RateLimitGuard implements CanActivate {
 
     const userId = req?.user?.id || this.extractVerifiedUserId(req);
     const ip = req?.ip || req?.raw?.socket?.remoteAddress || 'unknown';
-    const subjectKey =
-      category === 'auth' || category === 'admin_auth' || !userId
-        ? `ip:${ip}`
-        : `user:${userId}`;
 
-    const result = await this.rateLimitService.consume(category, subjectKey);
+    let result: Awaited<ReturnType<RateLimitService['consume']>>;
+    if (category === 'room_join') {
+      const ipResult = await this.rateLimitService.consume(category, `ip:${ip}`);
+      if (!ipResult.allowed || !userId) {
+        result = ipResult;
+      } else {
+        const userResult = await this.rateLimitService.consume(category, `user:${userId}`);
+        result = userResult.allowed
+          ? {
+              ...userResult,
+              remaining: Math.min(ipResult.remaining, userResult.remaining),
+              resetInSec: Math.max(ipResult.resetInSec, userResult.resetInSec),
+            }
+          : userResult;
+      }
+    } else {
+      const subjectKey =
+        category === 'auth' || category === 'admin_auth' || !userId
+          ? `ip:${ip}`
+          : `user:${userId}`;
+      result = await this.rateLimitService.consume(category, subjectKey);
+    }
 
     if (typeof reply?.header === 'function') {
       reply.header('X-RateLimit-Limit', String(result.limit));

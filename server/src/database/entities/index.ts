@@ -13,6 +13,7 @@ export * from './track-source.entity';
 export * from './media-asset.entity';
 export * from './room.entity';
 export * from './room-member.entity';
+export * from './room-join-request.entity';
 export * from './room-playback.entity';
 export * from './room-queue-item.entity';
 export * from './playlist.entity';
@@ -54,6 +55,7 @@ import { TrackSource } from './track-source.entity';
 import { MediaAsset } from './media-asset.entity';
 import { Room } from './room.entity';
 import { RoomMember } from './room-member.entity';
+import { RoomJoinRequest } from './room-join-request.entity';
 import { RoomPlayback } from './room-playback.entity';
 import { RoomQueueItem } from './room-queue-item.entity';
 import { Playlist } from './playlist.entity';
@@ -93,6 +95,7 @@ export const DOMAIN_ENTITIES = [
   MediaAsset,
   Room,
   RoomMember,
+  RoomJoinRequest,
   RoomPlayback,
   RoomQueueItem,
   Playlist,

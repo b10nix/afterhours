@@ -78,6 +78,16 @@ function normalizeTrackSignature(title?: string | null, artist?: string | null):
   return `${cleanTitle}|${cleanArtist}`;
 }
 
+const PINNED_TOP_RESULTS = 2;
+
+function formatProviderLabel(providerId: string): string {
+  const lower = (providerId || '').toLowerCase();
+  if (lower === 'soundcloud') return 'SoundCloud';
+  if (lower === 'deezer') return 'Deezer';
+  if (lower === 'youtube') return 'YouTube';
+  return providerId;
+}
+
 function mergeProgressiveSearchResults(
   prev: CatalogSearchResultDto,
   incoming: CatalogSearchResultDto,
@@ -85,11 +95,18 @@ function mergeProgressiveSearchResults(
 ): CatalogSearchResultDto {
   const mergedExternal = [...(prev.externalTracks || [])];
   const seenIds = new Set(mergedExternal.map((t) => t.id));
-  const sigIndex = new Map<string, number>();
-  mergedExternal.forEach((t, idx) => {
-    const sig = normalizeTrackSignature(t.title, t.artistName);
-    if (sig !== '|') sigIndex.set(sig, idx);
-  });
+  const rebuildSigIndex = () => {
+    const map = new Map<string, number>();
+    mergedExternal.forEach((t, idx) => {
+      const sig = normalizeTrackSignature(t.title, t.artistName);
+      if (sig !== '|') map.set(sig, idx);
+    });
+    return map;
+  };
+  let sigIndex = rebuildSigIndex();
+
+  const distinctSoundCloud: ExternalTrackDto[] = [];
+  const distinctOthers: ExternalTrackDto[] = [];
 
   for (const item of incoming.externalTracks || []) {
     if (seenIds.has(item.id)) continue;
@@ -104,11 +121,32 @@ function mergeProgressiveSearchResults(
       continue;
     }
     seenIds.add(item.id);
-    if (sig !== '|') sigIndex.set(sig, mergedExternal.length);
-    mergedExternal.push({
+    const normalizedItem: ExternalTrackDto = {
       ...item,
       sourceProviders: item.sourceProviders?.length ? item.sourceProviders : [item.provider],
-    });
+    };
+    if (normalizedItem.provider === 'soundcloud') {
+      distinctSoundCloud.push(normalizedItem);
+    } else {
+      distinctOthers.push(normalizedItem);
+    }
+  }
+
+  // Preserve Top-2 pinned rows, while surfacing late-arriving distinct SoundCloud tracks
+  // directly beneath Top-2 (ahead of long-tail / YouTube results) rather than burying at bottom.
+  if (distinctSoundCloud.length > 0) {
+    let insertAt = Math.min(PINNED_TOP_RESULTS, mergedExternal.length);
+    while (insertAt < mergedExternal.length && mergedExternal[insertAt]?.provider === 'soundcloud') {
+      insertAt += 1;
+    }
+    mergedExternal.splice(insertAt, 0, ...distinctSoundCloud);
+    sigIndex = rebuildSigIndex();
+  }
+
+  for (const item of distinctOthers) {
+    const sig = normalizeTrackSignature(item.title, item.artistName);
+    if (sig !== '|') sigIndex.set(sig, mergedExternal.length);
+    mergedExternal.push(item);
   }
 
   const mergedPlaylists = [...(prev.externalPlaylists || [])];
@@ -962,7 +1000,9 @@ export const SearchPage: FC<SearchPageProps> = ({
                             border: '1px solid var(--border-default)',
                           }}
                         >
-                          {ext.sourceAttribution || (ext.provider === 'soundcloud' ? 'SoundCloud' : 'YouTube')}
+                          {ext.sourceProviders && ext.sourceProviders.length > 1
+                            ? ext.sourceProviders.map(formatProviderLabel).join(' · ')
+                            : ext.sourceAttribution || formatProviderLabel(ext.provider)}
                         </span>
                       </div>
                     </div>

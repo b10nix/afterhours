@@ -80,7 +80,7 @@
     border: var(--border-width) solid var(--border-strong);
     box-shadow: var(--pill-shadow);
     font-weight: 600;
-    transition: background-color 150ms ease, transform 150ms ease, box-shadow 150ms ease;
+    transition: background-color 150ms ease, color 150ms ease, transform 150ms ease, box-shadow 150ms ease;
   }
 
   .aurora-gradient-button:hover:not(:disabled),

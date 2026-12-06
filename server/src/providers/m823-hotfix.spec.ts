@@ -85,7 +85,7 @@ describe('M8.2.3 Provider & Search Hotfix Regression Tests', () => {
     const result = await manager.searchDiscovery('fast song', 10);
     expect(result.tracks).toHaveLength(1);
     expect(result.tracks[0].externalId).toBe('yt1');
-  }, 10_000);
+  }, 20_000);
 
   it('never writes preview-only results to Redis stream cache and ignores stale cached previews', async () => {
     const makeDisabled = (id: string) =>

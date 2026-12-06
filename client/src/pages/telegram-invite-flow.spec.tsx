@@ -38,6 +38,14 @@ describe('Telegram Jam Invite Flow (C1)', () => {
     expect(code).toBe('aI24hcsh6loh');
     const joined = await roomsApi.joinByInvite(code!);
     expect(postSpy).toHaveBeenCalledWith('aI24hcsh6loh');
-    expect(joined.inviteUrl).toBe('https://t.me/afterhours_demo_bot?startapp=jam_aI24hcsh6loh');
+    expect((joined as any).inviteUrl).toBe('https://t.me/afterhours_demo_bot?startapp=jam_aI24hcsh6loh');
+  });
+
+  it('supports 6-word hyphenated Twin phrases up to 58 chars in both twin_ and jam_ Telegram deep links', () => {
+    const phrase = 'QUIET-HEARTS-ALWAYS-FIND-GENTLE-PLACES';
+    expect(parseJamStartParam(`twin_${phrase}`)).toBe(phrase);
+    expect(parseJamStartParam(`jam_${phrase}`)).toBe(phrase);
+    expect(extractInviteCode(`https://t.me/afterhours_demo_bot?startapp=twin_${phrase}`)).toBe(phrase);
+    expect(extractInviteCode(`https://t.me/afterhours_demo_bot?startapp=jam_${phrase}`)).toBe(phrase);
   });
 });

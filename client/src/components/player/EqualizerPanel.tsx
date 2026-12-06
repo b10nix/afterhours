@@ -145,7 +145,7 @@ export const EqualizerPanel: React.FC = () => {
               <span
                 className="text-[10px] px-1.5 py-0.5 rounded-full font-semibold"
                 style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
-                title="EQ is processed locally in your browser and never alters other Jam participants"
+                title="EQ is processed locally in your browser and never alters other Twin participants"
               >
                 Local Device
               </span>

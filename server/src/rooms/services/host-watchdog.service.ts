@@ -10,6 +10,8 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, IsNull, Not, Repository } from 'typeorm';
 import {
   Room,
+  RoomJoinRequest,
+  RoomJoinRequestStatus,
   RoomMember,
   RoomPlayback,
   RoomRole,
@@ -113,6 +115,9 @@ export class HostWatchdogService implements OnApplicationBootstrap, OnModuleDest
     @Inject(ROOM_PRESENCE_PROVIDER)
     @Optional()
     injectedPresenceProvider?: IRoomPresenceProvider,
+    @Optional()
+    @InjectRepository(RoomJoinRequest)
+    private readonly joinRequestRepository?: Repository<RoomJoinRequest>,
   ) {
     this.presenceProvider = injectedPresenceProvider || new InMemoryRoomPresenceProvider();
   }
@@ -374,6 +379,14 @@ export class HostWatchdogService implements OnApplicationBootstrap, OnModuleDest
           { id: roomId, status: RoomStatus.Idle },
           { status: RoomStatus.Closed },
         );
+        if (this.joinRequestRepository) {
+          await this.joinRequestRepository
+            .update(
+              { roomId, status: RoomJoinRequestStatus.Pending },
+              { status: RoomJoinRequestStatus.Cancelled, decidedAt: new Date() },
+            )
+            .catch(() => {});
+        }
       }
     }, timeoutSec * 1000);
 

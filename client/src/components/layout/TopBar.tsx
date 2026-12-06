@@ -86,7 +86,7 @@ export const TopBar: FC = () => {
               border: 'var(--border-width) solid var(--border-default)',
               color: activeRoomId ? 'var(--jam-indicator)' : 'var(--text-primary)',
             }}
-            title={activeRoomId ? activeRoomTitle || 'Active Jam' : 'Private Jam'}
+            title={activeRoomId ? activeRoomTitle || 'Active Twin' : 'Private Twin'}
           >
             <span
               className={`w-2 h-2 rounded-full shrink-0 ${activeRoomId ? 'status-dot-pulse' : ''}`}
@@ -95,7 +95,7 @@ export const TopBar: FC = () => {
               }}
             />
             <Radio className="w-3.5 h-3.5 shrink-0 hidden sm:block" />
-            <span className="truncate">{activeRoomId ? (activeRoomTitle || 'Jam') : 'Jam'}</span>
+            <span className="truncate">{activeRoomId ? (activeRoomTitle || 'Twin') : 'Twin'}</span>
           </Link>
 
           <ThemeSelectorPopover />

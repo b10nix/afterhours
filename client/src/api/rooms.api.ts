@@ -7,11 +7,22 @@ import { apiClient } from './client';
 import {
   CreateRoomDto,
   JamStateSnapshotDto,
+  JoinRequestStatusSnapshotDto,
+  JoinTwinResultDto,
+  PendingJoinTwinResponseDto,
   PlaybackPlayDto,
   RoomDto,
+  RoomJoinRequestDto,
   RoomPlaybackDto,
   TransferHostDto,
+  TwinCodeTheme,
 } from '../types/api.types';
+
+export function isPendingJoinTwinResponse(
+  result: JoinTwinResultDto | null | undefined,
+): result is PendingJoinTwinResponseDto {
+  return Boolean(result && typeof result === 'object' && 'joinStatus' in result && result.joinStatus === 'pending_approval');
+}
 
 export const roomsApi = {
   /**
@@ -44,27 +55,60 @@ export const roomsApi = {
   },
 
   /**
-   * Join a private Jam by invite code
+   * Join a private Twin by invite code or phrase
    */
-  async joinByInvite(inviteCode: string): Promise<RoomDto> {
-    return apiClient.post<RoomDto>('/rooms/join', { inviteCode });
+  async joinByInvite(inviteCode: string): Promise<JoinTwinResultDto> {
+    return apiClient.post<JoinTwinResultDto>('/rooms/join', { inviteCode });
   },
 
   /**
-   * Join or reconnect to an active Jam
+   * Join or reconnect to an active Twin
    */
-  async joinRoom(id: string, inviteCode?: string): Promise<RoomDto> {
-    return apiClient.post<RoomDto>(`/rooms/${id}/join`, inviteCode ? { inviteCode } : {});
+  async joinRoom(id: string, inviteCode?: string): Promise<JoinTwinResultDto> {
+    return apiClient.post<JoinTwinResultDto>(`/rooms/${id}/join`, inviteCode ? { inviteCode } : {});
   },
 
   /**
-   * Regenerate invite code and reset expiration (host only)
+   * Poll requester's own custom-phrase join request status
    */
-  async regenerateInvite(id: string, inviteTtlSec?: number): Promise<RoomDto> {
-    return apiClient.post<RoomDto>(
-      `/rooms/${id}/invite/regenerate`,
-      inviteTtlSec ? { inviteTtlSec } : {},
-    );
+  async getMyJoinRequestStatus(requestId: string): Promise<JoinRequestStatusSnapshotDto> {
+    return apiClient.get<JoinRequestStatusSnapshotDto>(`/rooms/join-requests/${requestId}`);
+  },
+
+  /**
+   * List pending custom-phrase join requests (Host only)
+   */
+  async getJoinRequests(roomId: string): Promise<RoomJoinRequestDto[]> {
+    return apiClient.get<RoomJoinRequestDto[]>(`/rooms/${roomId}/join-requests`);
+  },
+
+  /**
+   * Approve a pending custom-phrase join request (Host only)
+   */
+  async approveJoinRequest(roomId: string, requestId: string): Promise<RoomJoinRequestDto> {
+    return apiClient.post<RoomJoinRequestDto>(`/rooms/${roomId}/join-requests/${requestId}/approve`);
+  },
+
+  /**
+   * Decline a pending custom-phrase join request (Host only)
+   */
+  async rejectJoinRequest(roomId: string, requestId: string): Promise<RoomJoinRequestDto> {
+    return apiClient.post<RoomJoinRequestDto>(`/rooms/${roomId}/join-requests/${requestId}/reject`);
+  },
+
+  /**
+   * Regenerate Twin invite phrase/code and reset expiration (host only)
+   */
+  async regenerateInvite(
+    id: string,
+    inviteTtlSec?: number,
+    options?: { codeTheme?: TwinCodeTheme; customCode?: string },
+  ): Promise<RoomDto> {
+    const body: Record<string, unknown> = {};
+    if (inviteTtlSec) body.inviteTtlSec = inviteTtlSec;
+    if (options?.codeTheme) body.codeTheme = options.codeTheme;
+    if (options?.customCode) body.customCode = options.customCode;
+    return apiClient.post<RoomDto>(`/rooms/${id}/invite/regenerate`, body);
   },
 
   /**

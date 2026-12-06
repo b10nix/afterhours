@@ -34,7 +34,8 @@ import { playbackService } from '../services/playback.service';
 import { roomSocket } from '../realtime/room-socket';
 import { useUiStore } from '../stores/ui.store';
 import { audioEngine } from '../audio';
-import { WsEvent } from '../types';
+import { WsEvent, TwinCodeTheme, type RoomJoinRequestDto } from '../types';
+import { TWIN_THEME_OPTIONS } from '../utils/twin-phrase';
 import { getArtworkImageClass, normalizeTrackMetadata } from '../utils/title-cleaner';
 
 export const RoomPage: React.FC = () => {
@@ -57,10 +58,13 @@ export const RoomPage: React.FC = () => {
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [isRegenerating, setIsRegenerating] = useState(false);
+  const [regenTheme, setRegenTheme] = useState<TwinCodeTheme>('mixed');
   const [removingUserId, setRemovingUserId] = useState<string | null>(null);
   const [isLeaving, setIsLeaving] = useState(false);
   const [isClosing, setIsClosing] = useState(false);
   const [confirmEndOpen, setConfirmEndOpen] = useState(false);
+  const [pendingRequests, setPendingRequests] = useState<RoomJoinRequestDto[]>([]);
+  const [decidingRequestId, setDecidingRequestId] = useState<string | null>(null);
 
   const {
     room,
@@ -73,8 +77,22 @@ export const RoomPage: React.FC = () => {
     refreshRoom,
   } = useRoomSync(roomId, audioEngine);
 
-  // Exit Jam view immediately if Host ends the Jam or removes this Guest
+  // Exit Jam view immediately if Host ends the Jam or removes this Guest; reload join requests on WS notify
   useEffect(() => {
+    const loadPendingRequests = () => {
+      if (!roomId || !isOwner) return;
+      roomsApi
+        .getJoinRequests(roomId)
+        .then((reqs) => setPendingRequests(Array.isArray(reqs) ? reqs : []))
+        .catch(() => {});
+    };
+
+    if (roomId && isOwner) {
+      loadPendingRequests();
+    } else {
+      setPendingRequests([]);
+    }
+
     const unsub = roomSocket.onSystemEvent((event, data) => {
       if (event === WsEvent.RoomEnded && (!data?.roomId || data.roomId === roomId)) {
         navigate('/jam', { replace: true });
@@ -85,10 +103,16 @@ export const RoomPage: React.FC = () => {
         data.userId === currentUser.id
       ) {
         navigate('/jam', { replace: true });
+      } else if (
+        (event === WsEvent.JoinRequestPending || event === WsEvent.JoinRequestResolved) &&
+        isOwner &&
+        (!data?.roomId || data.roomId === roomId)
+      ) {
+        loadPendingRequests();
       }
     });
     return unsub;
-  }, [roomId, currentUser?.id, navigate]);
+  }, [roomId, currentUser?.id, isOwner, navigate]);
 
   const inviteUrl = room?.inviteUrl || '';
   const inviteUrlError =
@@ -127,17 +151,19 @@ export const RoomPage: React.FC = () => {
     }
   };
 
-  const handleRegenerateInvite = async () => {
+  const handleRegenerateInvite = async (nextTheme?: TwinCodeTheme) => {
     if (!room) return;
     setIsRegenerating(true);
     try {
-      const updated = await roomsApi.regenerateInvite(room.id);
+      const updated = await roomsApi.regenerateInvite(room.id, undefined, {
+        codeTheme: nextTheme ?? regenTheme,
+      });
       useRoomStore.getState().setRoom(updated);
-      addToast({ type: 'success', message: 'Generated new invite link.' });
+      addToast({ type: 'success', message: 'Generated new Twin phrase and link.' });
     } catch (err: any) {
       addToast({
         type: 'error',
-        message: err?.response?.data?.message || err?.message || 'Could not refresh invite.',
+        message: err?.response?.data?.message || err?.message || 'Could not refresh Twin phrase.',
       });
     } finally {
       setIsRegenerating(false);
@@ -151,7 +177,7 @@ export const RoomPage: React.FC = () => {
       const updated = await roomsApi.removeMember(room.id, targetUserId);
       useRoomStore.getState().setRoom(updated);
       useRoomStore.getState().setMembers(updated.members || []);
-      addToast({ type: 'info', message: 'Guest removed from Jam.' });
+      addToast({ type: 'info', message: 'Guest removed from Twin.' });
     } catch (err: any) {
       addToast({
         type: 'error',
@@ -182,7 +208,7 @@ export const RoomPage: React.FC = () => {
     } catch (err: any) {
       addToast({
         type: 'error',
-        message: err?.response?.data?.message || err?.message || 'Failed to end Jam.',
+        message: err?.response?.data?.message || err?.message || 'Failed to end Twin.',
       });
     } finally {
       setIsClosing(false);
@@ -196,7 +222,7 @@ export const RoomPage: React.FC = () => {
         <div className="flex flex-col items-center gap-3">
           <Loader2 className="w-7 h-7 animate-spin" style={{ color: 'var(--jam-indicator)' }} />
           <span className="text-sm" style={{ color: 'var(--text-secondary)' }}>
-            Connecting to Jam...
+            Connecting to Twin...
           </span>
         </div>
       </div>
@@ -214,10 +240,10 @@ export const RoomPage: React.FC = () => {
             <AlertCircle className="w-5 h-5" />
           </div>
           <h2 className="text-lg font-bold font-editorial-display" style={{ color: 'var(--text-primary)' }}>
-            Jam Unavailable
+            Twin Unavailable
           </h2>
           <p className="text-sm font-editorial-serif leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-            {error || 'This Jam requires a valid invite or has been ended by the host.'}
+            {error || 'This Twin requires a valid invite or has been ended by the host.'}
           </p>
           <div className="flex flex-col sm:flex-row w-full gap-2.5 pt-2">
             <button
@@ -237,7 +263,7 @@ export const RoomPage: React.FC = () => {
                 color: 'var(--text-primary)',
               }}
             >
-              Back to Jam
+              Back to Twin
             </button>
           </div>
         </div>
@@ -367,7 +393,7 @@ export const RoomPage: React.FC = () => {
             disabled={removingUserId === member.userId}
             className="p-1.5 rounded-lg transition-colors shrink-0 hover:bg-[var(--danger-soft)]"
             style={{ color: 'var(--text-secondary)' }}
-            title="Remove guest from Jam"
+            title="Remove guest from Twin"
             aria-label="Remove guest"
           >
             {removingUserId === member.userId ? (
@@ -395,8 +421,8 @@ export const RoomPage: React.FC = () => {
               border: 'var(--border-width) solid var(--border-default)',
               color: 'var(--text-secondary)',
             }}
-            title="Back to Jam"
-            aria-label="Back to Jam"
+            title="Back to Twin"
+            aria-label="Back to Twin"
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
@@ -442,55 +468,176 @@ export const RoomPage: React.FC = () => {
 
       {/* Invite Share Strip */}
       {room.inviteCode && (
-        <div className="theme-card-soft p-3 flex flex-wrap items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={handleCopyInviteCode}
-            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium transition-colors"
-            style={{
-              backgroundColor: 'var(--bg-elevated)',
-              border: '1px solid var(--border-default)',
-              color: 'var(--text-primary)',
-            }}
-            title="Copy invite code"
-          >
-            <span style={{ color: 'var(--text-secondary)' }}>Code:</span>
-            <span className="font-mono tracking-wider">{room.inviteCode}</span>
-            {copiedCode ? (
-              <Check className="w-3.5 h-3.5" style={{ color: 'var(--jam-indicator)' }} />
-            ) : (
-              <Copy className="w-3.5 h-3.5" style={{ color: 'var(--text-muted)' }} />
-            )}
-          </button>
-
-          <div className="flex items-center gap-2">
+        <div className="theme-card-soft p-3 flex flex-col gap-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
-              onClick={handleCopyInviteLink}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-bold theme-btn-primary"
+              onClick={handleCopyInviteCode}
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium transition-colors"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                border: '1px solid var(--border-default)',
+                color: 'var(--text-primary)',
+              }}
+              title="Copy Twin phrase"
             >
-              {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Link2 className="w-3.5 h-3.5" />}
-              <span>{copiedLink ? 'Copied Link' : 'Copy Invite Link'}</span>
+              <span style={{ color: 'var(--text-secondary)' }}>Phrase:</span>
+              <span className="font-mono tracking-wider">{room.inviteCode}</span>
+              {copiedCode ? (
+                <Check className="w-3.5 h-3.5" style={{ color: 'var(--jam-indicator)' }} />
+              ) : (
+                <Copy className="w-3.5 h-3.5" style={{ color: 'var(--text-muted)' }} />
+              )}
             </button>
 
-            {isOwner && (
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={handleRegenerateInvite}
-                disabled={isRegenerating}
-                className="p-1.5 rounded-full transition-colors disabled:opacity-50"
+                onClick={handleCopyInviteLink}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-bold theme-btn-primary"
+              >
+                {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Link2 className="w-3.5 h-3.5" />}
+                <span>{copiedLink ? 'Copied Link' : 'Copy Twin Link'}</span>
+              </button>
+
+              {isOwner && (
+                <button
+                  type="button"
+                  onClick={() => void handleRegenerateInvite()}
+                  disabled={isRegenerating}
+                  className="p-1.5 rounded-full transition-colors disabled:opacity-50"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    border: '1px solid var(--border-default)',
+                    color: 'var(--text-secondary)',
+                  }}
+                  title="Generate new Twin phrase and link"
+                  aria-label="Regenerate Twin phrase"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRegenerating ? 'animate-spin' : ''}`} />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {isOwner && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+              <span className="text-[11px] font-medium mr-1" style={{ color: 'var(--text-muted)' }}>
+                Phrase mood:
+              </span>
+              {TWIN_THEME_OPTIONS.map((opt) => {
+                const active = regenTheme === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setRegenTheme(opt.id)}
+                    className="px-2 py-0.5 rounded-full text-[11px] font-medium transition-colors"
+                    style={{
+                      backgroundColor: active ? 'var(--jam-soft)' : 'var(--bg-elevated)',
+                      color: active ? 'var(--jam-indicator)' : 'var(--text-secondary)',
+                      border: `1px solid ${active ? 'var(--jam-indicator)' : 'var(--border-default)'}`,
+                    }}
+                    title={opt.hint}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Host Approval Queue for Custom Phrase Requests */}
+      {isOwner && pendingRequests.length > 0 && (
+        <div
+          data-testid="twin-join-requests-panel"
+          className="theme-card-soft p-3.5 flex flex-col gap-2.5"
+          style={{ borderColor: 'var(--jam-indicator)' }}
+        >
+          <div className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--jam-indicator)' }}>
+            <span>Pending Join Requests ({pendingRequests.length})</span>
+            <span className="text-[11px] font-normal normal-case" style={{ color: 'var(--text-muted)' }}>
+              Custom phrase approval
+            </span>
+          </div>
+          {pendingRequests.map((req) => {
+            const requesterName =
+              req.requester?.profile?.displayName ||
+              req.requester?.profile?.username ||
+              'Guest Listener';
+            return (
+              <div
+                key={req.id}
+                className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl"
                 style={{
                   backgroundColor: 'var(--bg-elevated)',
                   border: '1px solid var(--border-default)',
-                  color: 'var(--text-secondary)',
                 }}
-                title="Generate new invite link"
-                aria-label="Regenerate invite link"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${isRegenerating ? 'animate-spin' : ''}`} />
-              </button>
-            )}
-          </div>
+                <span className="text-xs font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                  {requesterName} wants to join
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="twin-approve-request-btn"
+                    disabled={decidingRequestId === req.id}
+                    onClick={() => {
+                      setDecidingRequestId(req.id);
+                      void roomsApi
+                        .approveJoinRequest(room.id, req.id)
+                        .then(() => {
+                          setPendingRequests((prev) => prev.filter((r) => r.id !== req.id));
+                          addToast({ type: 'success', message: 'Guest approved and added to Twin.' });
+                          void refreshRoom();
+                        })
+                        .catch((err: any) => {
+                          addToast({
+                            type: 'error',
+                            message: err?.response?.data?.message || 'Failed to approve join request.',
+                          });
+                        })
+                        .finally(() => setDecidingRequestId(null));
+                    }}
+                    className="px-3 py-1 rounded-full text-xs font-bold theme-btn-primary disabled:opacity-50"
+                  >
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="twin-reject-request-btn"
+                    disabled={decidingRequestId === req.id}
+                    onClick={() => {
+                      setDecidingRequestId(req.id);
+                      void roomsApi
+                        .rejectJoinRequest(room.id, req.id)
+                        .then(() => {
+                          setPendingRequests((prev) => prev.filter((r) => r.id !== req.id));
+                          addToast({ type: 'info', message: 'Join request declined.' });
+                        })
+                        .catch((err: any) => {
+                          addToast({
+                            type: 'error',
+                            message: err?.response?.data?.message || 'Failed to decline join request.',
+                          });
+                        })
+                        .finally(() => setDecidingRequestId(null));
+                    }}
+                    className="px-3 py-1 rounded-full text-xs font-semibold disabled:opacity-50"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      border: '1px solid var(--border-default)',
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    Decline
+                  </button>
+                </div>
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -612,7 +759,7 @@ export const RoomPage: React.FC = () => {
             </div>
             <div className="flex flex-col gap-1 max-w-xs">
               <h2 className="text-lg font-bold font-editorial-display" style={{ color: 'var(--text-primary)' }}>
-                Ready to Jam
+                Ready to Twin
               </h2>
               <p className="text-sm font-editorial-serif" style={{ color: 'var(--text-secondary)' }}>
                 Pick a track from Discover or Search to play in sync.
@@ -660,7 +807,7 @@ export const RoomPage: React.FC = () => {
             }}
           >
             {isLeaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <LogOut className="w-4 h-4" />}
-            <span>Leave Jam</span>
+            <span>Leave Twin</span>
           </button>
         )}
 
@@ -676,7 +823,7 @@ export const RoomPage: React.FC = () => {
             }}
           >
             <Trash2 className="w-4 h-4" />
-            <span>End Jam</span>
+            <span>End Twin</span>
           </button>
         )}
 
@@ -703,7 +850,7 @@ export const RoomPage: React.FC = () => {
               style={{ backgroundColor: 'var(--danger)' }}
             >
               {isClosing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              <span>Confirm End Jam</span>
+              <span>Confirm End Twin</span>
             </button>
           </div>
         )}

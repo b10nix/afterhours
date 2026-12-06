@@ -1,13 +1,14 @@
 /**
  * ProgressBar Component
- * Theme-aware Spotify-inspired 3-layer consumer timeline:
+ * Interactive theme-aware Spotify-inspired 3-layer timeline:
  * A. Track background (full duration rail)
  * B. Buffered audio progress (actual MSE/HTMLMediaElement range ahead of playhead,
  *    or subtle indeterminate sweep before first audio fragment / during unmeasured stall)
- * C. Played progress (strictly reflects actual currentPlayheadSec, never fabricated)
+ * C. Played / Scrubbing preview progress with mouse & touch drag, desktop hover tooltip,
+ *    single seek dispatch on release, pointer capture/cancel, and keyboard accessibility.
  */
 
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { usePlayerStore } from '../../stores/player.store';
 import { playbackService } from '../../services/playback.service';
 
@@ -24,14 +25,62 @@ export function formatTime(seconds: number): string {
   return `${minsStr}:${secsStr}`;
 }
 
+export function clampSeekRatio(clientX: number, rect: Pick<DOMRect, 'left' | 'width'>): number {
+  if (!rect || rect.width <= 0 || !Number.isFinite(clientX)) return 0;
+  return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+}
+
 export const ProgressBar: React.FC<ProgressBarProps> = ({ compact = false }) => {
   const currentTrack = usePlayerStore((s) => s.currentTrack);
   const playbackState = usePlayerStore((s) => s.playbackState);
+  const playbackGeneration = usePlayerStore((s) => s.playbackGeneration);
   const telemetry = usePlayerStore((s) => s.telemetry);
 
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const activePointerIdRef = useRef<number | null>(null);
+  const activeDragKeyRef = useRef<string | null>(null);
+  const suppressClickUntilRef = useRef<number>(0);
+
+  const [dragRatio, setDragRatio] = useState<number | null>(null);
+  const [hoverRatio, setHoverRatio] = useState<number | null>(null);
+
+  const trackIdentity = currentTrack?.trackId ?? currentTrack?.id ?? 'none';
+  const trackSessionKey = `${trackIdentity}:${playbackGeneration}`;
   const duration = currentTrack?.durationSec ?? 0;
   const isLive = currentTrack?.isLiveStream === true;
   const hasKnownDuration = duration > 0;
+  const isSeekable = !compact && !isLive && hasKnownDuration;
+
+  const cancelActiveScrub = () => {
+    const pointerId = activePointerIdRef.current;
+    if (pointerId !== null && trackRef.current) {
+      try {
+        if (typeof trackRef.current.hasPointerCapture === 'function' && trackRef.current.hasPointerCapture(pointerId)) {
+          trackRef.current.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignored
+      }
+    }
+    activePointerIdRef.current = null;
+    activeDragKeyRef.current = null;
+    setDragRatio(null);
+  };
+
+  // Cancel any in-progress scrub immediately on track switch, generation change, or loss of seekability
+  useEffect(() => {
+    cancelActiveScrub();
+    setHoverRatio(null);
+    suppressClickUntilRef.current = 0;
+  }, [trackSessionKey, isSeekable]);
+
+  useEffect(() => {
+    return () => {
+      activePointerIdRef.current = null;
+      activeDragKeyRef.current = null;
+    };
+  }, []);
+
   const current = telemetry.currentPlayheadSec;
   const bufferAhead = Math.max(0, telemetry.bufferedEndSec - current);
 
@@ -49,16 +98,13 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({ compact = false }) => 
   const bufferedRatio = hasMeasurableBuffer
     ? Math.min(1, Math.max(progressRatio, telemetry.bufferedEndSec / duration))
     : 0;
-  const isSeekable = !isLive && hasKnownDuration;
 
-  const handleSeek = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!isSeekable) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const ratio = Math.max(0, Math.min(1, clickX / rect.width));
-    const targetSec = ratio * duration;
-    playbackService.seekTo(targetSec);
-  };
+  const isDragging =
+    dragRatio !== null &&
+    isSeekable &&
+    activeDragKeyRef.current === trackSessionKey;
+  const displayRatio = isDragging ? dragRatio : progressRatio;
+  const displaySec = isDragging ? displayRatio * duration : currentTrack ? current : 0;
 
   if (compact) {
     return (
@@ -108,78 +154,252 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({ compact = false }) => 
     );
   }
 
+  const getRatioFromClientX = (clientX: number, target?: HTMLElement | null): number => {
+    const el = target ?? trackRef.current;
+    if (!el) return 0;
+    return clampSeekRatio(clientX, el.getBoundingClientRect());
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isSeekable) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    const ratio = getRatioFromClientX(e.clientX, e.currentTarget);
+    activePointerIdRef.current = e.pointerId;
+    activeDragKeyRef.current = trackSessionKey;
+    suppressClickUntilRef.current = 0;
+    setDragRatio(ratio);
+    setHoverRatio(null);
+
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // jsdom or unsupported pointer capture
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isSeekable) return;
+    const ratio = getRatioFromClientX(e.clientX, e.currentTarget);
+
+    if (
+      activePointerIdRef.current === e.pointerId &&
+      activeDragKeyRef.current === trackSessionKey
+    ) {
+      setDragRatio(ratio);
+      return;
+    }
+
+    if (e.pointerType === 'mouse' && activePointerIdRef.current === null) {
+      setHoverRatio(ratio);
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (activePointerIdRef.current !== e.pointerId) return;
+    const matchesTrackSession = activeDragKeyRef.current === trackSessionKey;
+    const finalRatio = getRatioFromClientX(e.clientX, e.currentTarget);
+
+    cancelActiveScrub();
+    suppressClickUntilRef.current = Date.now() + 300;
+
+    if (!isSeekable || !matchesTrackSession) return;
+    void playbackService.seekTo(finalRatio * duration);
+  };
+
+  const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (activePointerIdRef.current !== e.pointerId) return;
+    cancelActiveScrub();
+    suppressClickUntilRef.current = Date.now() + 300;
+  };
+
+  const handlePointerLeave = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (activePointerIdRef.current === e.pointerId) return;
+    setHoverRatio(null);
+  };
+
+  const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (!isSeekable) return;
+    if (suppressClickUntilRef.current > Date.now()) {
+      suppressClickUntilRef.current = 0;
+      return;
+    }
+    const ratio = getRatioFromClientX(e.clientX, e.currentTarget);
+    void playbackService.seekTo(ratio * duration);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!isSeekable) return;
+    let delta: number | null = null;
+    let absoluteTarget: number | null = null;
+
+    switch (e.key) {
+      case 'ArrowRight':
+      case 'ArrowUp':
+        delta = 5;
+        break;
+      case 'ArrowLeft':
+      case 'ArrowDown':
+        delta = -5;
+        break;
+      case 'PageUp':
+        delta = 15;
+        break;
+      case 'PageDown':
+        delta = -15;
+        break;
+      case 'Home':
+        absoluteTarget = 0;
+        break;
+      case 'End':
+        absoluteTarget = duration;
+        break;
+      default:
+        return;
+    }
+
+    e.preventDefault();
+    const baseSec = isDragging ? dragRatio * duration : current;
+    const rawTarget = absoluteTarget !== null ? absoluteTarget : baseSec + (delta ?? 0);
+    const clampedTarget = Math.max(0, Math.min(duration, rawTarget));
+    void playbackService.seekTo(clampedTarget);
+  };
+
+  const activePreviewRatio = isDragging ? dragRatio : hoverRatio;
+  const activePreviewSec =
+    activePreviewRatio !== null && hasKnownDuration ? activePreviewRatio * duration : null;
+
   return (
-    <div className="w-full flex flex-col gap-1.5 py-1 select-none">
-      {/* Track progress / Seek bar (3 distinct layers: Track Background -> Buffered Audio -> Played Progress) */}
+    <div className="w-full flex flex-col gap-1 py-0.5 select-none">
+      {/* Interactive Scrub Target (>= 28px touch area around sleek visual rail) */}
       <div
+        ref={trackRef}
         data-testid="progress-bar-track"
-        onClick={handleSeek}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
+        onPointerLeave={handlePointerLeave}
+        onMouseLeave={() => {
+          if (activePointerIdRef.current === null) setHoverRatio(null);
+        }}
+        onClick={handleClick}
+        onKeyDown={handleKeyDown}
+        tabIndex={isSeekable ? 0 : undefined}
         role={isSeekable ? 'slider' : undefined}
         aria-label="Track progress"
-        aria-valuemin={0}
-        aria-valuemax={duration}
-        aria-valuenow={current}
-        className={`group relative w-full h-1.5 hover:h-2 rounded-full overflow-hidden transition-all duration-150 ${
-          isSeekable ? 'cursor-pointer' : ''
+        aria-valuemin={isSeekable ? 0 : undefined}
+        aria-valuemax={isSeekable ? duration : undefined}
+        aria-valuenow={isSeekable ? displaySec : undefined}
+        aria-valuetext={
+          isSeekable ? `${formatTime(displaySec)} of ${formatTime(duration)}` : undefined
+        }
+        className={`group relative w-full h-7 flex items-center outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] rounded-md ${
+          isSeekable ? 'cursor-pointer touch-none' : ''
         }`}
-        style={{ backgroundColor: 'var(--progress-track)' }}
       >
-        {isLive ? (
+        {/* Hover or Active Scrub Floating Preview Tooltip */}
+        {isSeekable && activePreviewRatio !== null && activePreviewSec !== null && (
           <div
-            className="h-full rounded-full transition-all duration-300"
+            data-testid={isDragging ? 'progress-preview-time' : 'progress-hover-tooltip'}
+            className="pointer-events-none absolute -top-7 -translate-x-1/2 px-2 py-0.5 rounded-md text-[11px] font-mono font-semibold tabular-nums shadow-md whitespace-nowrap z-20"
             style={{
-              width: `${Math.min(100, Math.max(5, (bufferAhead / 5.0) * 100))}%`,
-              backgroundColor: 'var(--jam-indicator)',
+              left: `clamp(22px, ${activePreviewRatio * 100}%, calc(100% - 22px))`,
+              backgroundColor: 'var(--bg-elevated)',
+              color: isDragging ? 'var(--accent)' : 'var(--text-primary)',
+              border: '1px solid var(--border-strong)',
             }}
-          />
-        ) : (
-          <>
-            {/* Layer B1: Measurable Buffered Audio Progress ahead of playhead */}
-            {hasMeasurableBuffer && (
-              <div
-                data-testid="progress-buffered-bar"
-                className="absolute inset-y-0 left-0 rounded-full transition-all duration-300 opacity-35"
-                style={{
-                  width: `${bufferedRatio * 100}%`,
-                  backgroundColor: 'var(--text-muted)',
-                }}
-              />
-            )}
+          >
+            {formatTime(activePreviewSec)}
+          </div>
+        )}
 
-            {/* Layer B2: Indeterminate subtle sweep when initial load or stall has no measurable buffer yet */}
-            {showIndeterminateSweep && (
-              <div
-                data-testid="progress-indeterminate-sweep"
-                className="progress-buffer-sweep absolute inset-y-0 left-0 w-1/3 rounded-full opacity-45"
-                style={{ backgroundColor: 'var(--text-muted)' }}
-              />
-            )}
-
-            {/* Layer C: Played Progress (authoritative playback clock only) */}
+        {/* Inner visual 3-layer rail */}
+        <div
+          className={`relative w-full rounded-full overflow-hidden transition-all duration-150 ${
+            isDragging ? 'h-2' : 'h-1.5 group-hover:h-2 group-focus-visible:h-2'
+          }`}
+          style={{ backgroundColor: 'var(--progress-track)' }}
+        >
+          {isLive ? (
             <div
-              data-testid="progress-played-bar"
-              className="absolute inset-y-0 left-0 rounded-full transition-all duration-150"
+              className="h-full rounded-full transition-all duration-300"
               style={{
-                width: `${progressRatio * 100}%`,
-                backgroundColor: 'var(--progress-fill)',
+                width: `${Math.min(100, Math.max(5, (bufferAhead / 5.0) * 100))}%`,
+                backgroundColor: 'var(--jam-indicator)',
               }}
             />
+          ) : (
+            <>
+              {/* Layer B1: Measurable Buffered Audio Progress ahead of playhead */}
+              {hasMeasurableBuffer && (
+                <div
+                  data-testid="progress-buffered-bar"
+                  className="absolute inset-y-0 left-0 rounded-full transition-all duration-300 opacity-35"
+                  style={{
+                    width: `${bufferedRatio * 100}%`,
+                    backgroundColor: 'var(--text-muted)',
+                  }}
+                />
+              )}
 
-            {/* Hover thumb */}
-            {isSeekable && (
+              {/* Layer B2: Indeterminate subtle sweep when initial load or stall has no measurable buffer yet */}
+              {showIndeterminateSweep && (
+                <div
+                  data-testid="progress-indeterminate-sweep"
+                  className="progress-buffer-sweep absolute inset-y-0 left-0 w-1/3 rounded-full opacity-45"
+                  style={{ backgroundColor: 'var(--text-muted)' }}
+                />
+              )}
+
+              {/* Hover ghost target indicator */}
+              {isSeekable && !isDragging && hoverRatio !== null && (
+                <div
+                  aria-hidden="true"
+                  className="absolute inset-y-0 left-0 rounded-full opacity-20 pointer-events-none"
+                  style={{
+                    width: `${hoverRatio * 100}%`,
+                    backgroundColor: 'var(--progress-fill)',
+                  }}
+                />
+              )}
+
+              {/* Layer C: Played Progress / Active Scrubbing Preview */}
               <div
-                className="absolute top-1/2 -translate-y-1/2 w-3 h-3 rounded-full shadow-md opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none -ml-1.5"
+                data-testid="progress-played-bar"
+                className={`absolute inset-y-0 left-0 rounded-full ${
+                  isDragging ? 'transition-none' : 'transition-all duration-150'
+                }`}
                 style={{
-                  left: `${progressRatio * 100}%`,
+                  width: `${displayRatio * 100}%`,
                   backgroundColor: 'var(--progress-fill)',
                 }}
               />
-            )}
-          </>
+            </>
+          )}
+        </div>
+
+        {/* Interactive Scrub Thumb (visible on hover, keyboard focus, active drag, and touch) */}
+        {isSeekable && (
+          <div
+            data-testid="progress-thumb"
+            aria-hidden="true"
+            className={`pointer-events-none absolute top-1/2 -translate-y-1/2 -ml-2 w-4 h-4 rounded-full shadow-md transition-transform duration-100 ${
+              isDragging
+                ? 'opacity-100 scale-110 ring-4 ring-[var(--accent-soft)]'
+                : 'opacity-80 sm:opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 scale-90 group-hover:scale-100'
+            }`}
+            style={{
+              left: `${displayRatio * 100}%`,
+              backgroundColor: 'var(--progress-fill)',
+              border: '2px solid var(--bg-base)',
+            }}
+          />
         )}
       </div>
 
-      {/* Time row: Elapsed on left, Total duration on right */}
+      {/* Time row: Elapsed (or active drag preview time) on left, Total duration on right */}
       <div className="flex items-center justify-between text-xs font-mono tabular-nums px-0.5">
         {isLive ? (
           <>
@@ -207,8 +427,12 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({ compact = false }) => 
           </>
         ) : (
           <>
-            <span className="font-medium" style={{ color: 'var(--text-secondary)' }}>
-              {formatTime(currentTrack ? current : 0)}
+            <span
+              data-testid="progress-elapsed-time"
+              className="font-medium"
+              style={{ color: isDragging ? 'var(--accent)' : 'var(--text-secondary)' }}
+            >
+              {formatTime(displaySec)}
             </span>
             <span className="font-medium" style={{ color: 'var(--text-muted)' }}>
               {hasKnownDuration ? formatTime(duration) : '--:--'}

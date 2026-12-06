@@ -173,10 +173,13 @@ export class SoundCloudProvider implements IMusicProvider {
   /**
    * Executes yt-dlp with argument arrays (never shell interpolation) and optional
    * restrictive temp cookie copy cleaned up in finally.
+   * When cookies fail (auth/rate-limit/timeout), falls back once to cookie-less public mode
+   * before tripping rate-limit breakers.
    */
   public async runYtdlp(
     args: string[],
     timeoutMs: number,
+    options?: { skipCookies?: boolean; allowCookieFallback?: boolean },
   ): Promise<string> {
     this.assertCircuitClosed();
     await this.acquireSlot();
@@ -184,7 +187,8 @@ export class SoundCloudProvider implements IMusicProvider {
     let tempCookiePath: string | null = null;
     try {
       const baseArgs = ['--no-warnings', ...args];
-      if (this.hasCookieFile()) {
+      const useCookies = !options?.skipCookies && this.hasCookieFile();
+      if (useCookies) {
         tempCookiePath = path.join(os.tmpdir(), `afterhours-sc-cookie-${randomUUID()}.tmp`);
         const content = await fs.promises.readFile(this.cookiesFile, 'utf8');
         await fs.promises.writeFile(tempCookiePath, content, { mode: 0o600 });
@@ -196,10 +200,14 @@ export class SoundCloudProvider implements IMusicProvider {
       const execArgs = tempCookiePath
         ? ['--cookies', tempCookiePath, ...baseArgs]
         : baseArgs;
+      const primaryTimeoutMs =
+        tempCookiePath && options?.allowCookieFallback !== false
+          ? Math.max(4000, Math.min(timeoutMs, Math.round(timeoutMs * 0.55)))
+          : timeoutMs;
 
       try {
         const { stdout } = await execFileAsync(this.ytdlpPath, execArgs, {
-          timeout: timeoutMs,
+          timeout: primaryTimeoutMs,
           maxBuffer: 10 * 1024 * 1024,
         });
         this.consecutiveRateLimits = 0;
@@ -208,8 +216,39 @@ export class SoundCloudProvider implements IMusicProvider {
         const rawErr = this.sanitizeOutput(
           `${err?.stderr || ''} ${err?.message || ''}`,
         );
+        const isRateLimit = /429|rate.?limit|too many requests/i.test(rawErr);
 
-        if (/429|rate.?limit|too many requests/i.test(rawErr)) {
+        // If cookie-authenticated execution failed (401/403/429/timeout), retry once without cookies
+        if (tempCookiePath && options?.allowCookieFallback !== false) {
+          this.logger.warn(
+            `SoundCloud cookie request failed (${isRateLimit ? 'rate_limit' : 'fallback'}); retrying in public cookie-less mode`,
+          );
+          try {
+            const fallbackTimeoutMs = Math.max(4000, timeoutMs - Math.min(primaryTimeoutMs, 4000));
+            const { stdout } = await execFileAsync(this.ytdlpPath, baseArgs, {
+              timeout: fallbackTimeoutMs,
+              maxBuffer: 10 * 1024 * 1024,
+            });
+            this.consecutiveRateLimits = 0;
+            return stdout;
+          } catch (publicErr: any) {
+            const publicRawErr = this.sanitizeOutput(
+              `${publicErr?.stderr || ''} ${publicErr?.message || ''}`,
+            );
+            if (/429|rate.?limit|too many requests/i.test(publicRawErr)) {
+              this.consecutiveRateLimits += 1;
+              if (this.consecutiveRateLimits >= 2) {
+                this.circuitOpenUntilMs = Date.now() + 60_000;
+              }
+              throw new SoundCloudRateLimitError(
+                'SoundCloud temporarily rate-limited requests',
+              );
+            }
+            throw new Error(`SoundCloud yt-dlp error: ${publicRawErr.slice(0, 240)}`);
+          }
+        }
+
+        if (isRateLimit) {
           this.consecutiveRateLimits += 1;
           if (this.consecutiveRateLimits >= 2) {
             this.circuitOpenUntilMs = Date.now() + 60_000;
@@ -217,19 +256,6 @@ export class SoundCloudProvider implements IMusicProvider {
           throw new SoundCloudRateLimitError(
             'SoundCloud temporarily rate-limited requests',
           );
-        }
-
-        // If cookie auth failed/expired, gracefully fall back to public/free mode once
-        if (tempCookiePath && /cookie|sign in|login|401|403/i.test(rawErr)) {
-          this.logger.warn(
-            'SoundCloud cookie request failed; retrying in public/free mode',
-          );
-          const { stdout } = await execFileAsync(this.ytdlpPath, baseArgs, {
-            timeout: timeoutMs,
-            maxBuffer: 10 * 1024 * 1024,
-          });
-          this.consecutiveRateLimits = 0;
-          return stdout;
         }
 
         throw new Error(`SoundCloud yt-dlp error: ${rawErr.slice(0, 240)}`);
@@ -281,19 +307,38 @@ export class SoundCloudProvider implements IMusicProvider {
       } catch {}
     }
 
+    const startedAt = Date.now();
     try {
       const fetchCount = Math.min(Math.max(clampedLimit + 5, 12), 15);
-      const stdout = await this.runYtdlp(
-        ['--dump-json', '--flat-playlist', '--ignore-errors', `scsearch${fetchCount}:${q}`],
-        this.searchTimeoutMs,
-      );
-      const rawItems = parseSoundCloudJsonLines(stdout);
-      const candidates = rawItems
-        .filter((item) => !isSoundCloudPreview(item))
+      const searchArgs = [
+        '--socket-timeout',
+        '8',
+        '--dump-json',
+        '--flat-playlist',
+        '--ignore-errors',
+        `scsearch${fetchCount}:${q}`,
+      ];
+      let stdout = await this.runYtdlp(searchArgs, this.searchTimeoutMs);
+      let rawItems = parseSoundCloudJsonLines(stdout);
+      if (rawItems.length === 0 && this.hasCookieFile()) {
+        stdout = await this.runYtdlp(searchArgs, Math.min(this.searchTimeoutMs, 8000), {
+          skipCookies: true,
+          allowCookieFallback: false,
+        });
+        rawItems = parseSoundCloudJsonLines(stdout);
+      }
+
+      const playableRaw = rawItems.filter((item) => !isSoundCloudPreview(item));
+      const previewFilteredCount = rawItems.length - playableRaw.length;
+      const candidates = playableRaw
         .map((item) => this.normalizeTrack(item))
         .filter((t): t is NormalizedTrack => t !== null);
 
       const normalized = this.rankSearchResults(candidates, q).slice(0, clampedLimit);
+      const status: ProviderSearchStatus = normalized.length > 0 ? 'ok' : 'zero_results';
+      this.logger.debug(
+        `[SoundCloudTelemetry] status=${status} ms=${Date.now() - startedAt} raw=${rawItems.length} previewsFiltered=${previewFilteredCount} normalized=${candidates.length} out=${normalized.length} cookies=${this.getCookieStatus()}`,
+      );
       if (this.cache && normalized.length > 0) {
         await this.cache.set(cacheKey, normalized, this.searchCacheTtlSec).catch(() => {});
       }
@@ -301,7 +346,7 @@ export class SoundCloudProvider implements IMusicProvider {
         tracks: normalized,
         rawCount: rawItems.length,
         normalizedCount: candidates.length,
-        status: normalized.length > 0 ? 'ok' : 'zero_results',
+        status,
       };
     } catch (err: any) {
       const sanitized = this.sanitizeOutput(err?.message || 'SoundCloud search failed');
@@ -490,9 +535,10 @@ export class SoundCloudProvider implements IMusicProvider {
     if (!externalId || !title) return null;
 
     const artistName = String(raw.artist || raw.uploader || 'Unknown Artist').trim();
+    const numericDuration = Number(raw.duration);
     const durationMs =
-      typeof raw.duration === 'number' && raw.duration > 0
-        ? Math.round(raw.duration * 1000)
+      Number.isFinite(numericDuration) && numericDuration > 0
+        ? Math.round(numericDuration * 1000)
         : 0;
     const artworkUrl =
       raw.thumbnail ||

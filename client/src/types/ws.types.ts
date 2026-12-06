@@ -52,6 +52,8 @@ export enum WsEvent {
   UserJoined = 'room:user_joined',
   UserLeft = 'room:user_left',
   ResyncRequired = 'room:resync_required',
+  JoinRequestPending = 'room:join_request_pending',
+  JoinRequestResolved = 'room:join_request_resolved',
   Error = 'room:error',
 }
 

@@ -227,22 +227,29 @@ function evaluateJamDriftTick(): void {
     bufferedRanges,
     lastSeekAtMs: lastJamDriftSeekAtMs,
     nowMs,
+    currentRate: audio.playbackRate,
   });
 
   const clockSync = roomSocket.getClockSync();
-  const prevCount = usePlayerStore.getState().telemetry.driftCorrectionCount ?? 0;
+  const prevTelemetry = usePlayerStore.getState().telemetry;
+  const prevCount = prevTelemetry.driftCorrectionCount ?? 0;
   let nextCount = prevCount;
+  let nextRateNudgeCount = prevTelemetry.rateNudgeCount ?? 0;
+  let nextSeekCorrectionCount = prevTelemetry.seekCorrectionCount ?? 0;
+  let nextResyncCount = prevTelemetry.resyncCount ?? 0;
 
   if (evaluation.action === 'seek') {
     if (audioEngine.applyJamPlaybackAdjustment({ targetRate: 1.0, targetSeekSec: evaluation.targetSeekSec })) {
       lastJamDriftSeekAtMs = nowMs;
       consecutiveJamResyncs = 0;
       nextCount += 1;
+      nextSeekCorrectionCount += 1;
     }
   } else if (evaluation.action === 'rate_nudge') {
     const applied = audioEngine.applyJamPlaybackAdjustment({ targetRate: evaluation.targetRate });
-    if (applied && usePlayerStore.getState().telemetry.lastDriftAction === 'none') {
+    if (applied && prevTelemetry.lastDriftAction === 'none') {
       nextCount += 1;
+      nextRateNudgeCount += 1;
     }
   } else if (evaluation.action === 'resync') {
     if (
@@ -254,6 +261,7 @@ function evaluateJamDriftTick(): void {
       lastJamResyncAtMs = nowMs;
       consecutiveJamResyncs += 1;
       nextCount += 1;
+      nextResyncCount += 1;
       roomSocket.requestResync();
     }
   } else {
@@ -264,6 +272,12 @@ function evaluateJamDriftTick(): void {
   const mseMetrics = !isNativeJam && mse && typeof mse.getStabilityMetrics === 'function'
     ? mse.getStabilityMetrics()
     : null;
+  let bufferedAheadSec = 0;
+  for (const [start, end] of bufferedRanges) {
+    if (audio.currentTime >= Math.max(0, start - 0.05) && audio.currentTime <= end) {
+      bufferedAheadSec = Math.max(bufferedAheadSec, end - audio.currentTime);
+    }
+  }
 
   usePlayerStore.getState().updateTelemetry({
     measuredDriftMs: evaluation.driftMs,
@@ -271,6 +285,10 @@ function evaluateJamDriftTick(): void {
     clockOffsetMs: clockSync.clockOffsetMs,
     rttMs: clockSync.rttMs,
     driftCorrectionCount: nextCount,
+    rateNudgeCount: nextRateNudgeCount,
+    seekCorrectionCount: nextSeekCorrectionCount,
+    resyncCount: nextResyncCount,
+    bufferedAheadSec: Number(bufferedAheadSec.toFixed(3)),
     lastDriftAction: evaluation.action,
     ...(mseMetrics
       ? {
@@ -424,7 +442,7 @@ export const playbackService = {
 
     useUiStore.getState().addToast({
       type: 'info',
-      message: 'Left Jam — switched to Solo Mode.',
+      message: 'Left Twin — switched to Solo Mode.',
     });
   },
 
@@ -1011,7 +1029,7 @@ export const playbackService = {
 
     const newRoom = await roomsApi.createRoom({
       ...dto,
-      title: (dto.title || '').trim() || 'Jam Session',
+      title: (dto.title || '').trim() || 'Twin Session',
       isPrivate: true,
       maxMembers: 2,
       handoff: handoffPayload,
@@ -1426,7 +1444,7 @@ export const playbackService = {
           if (fresh) {
             this.applyAuthoritativeJamState(fresh, { force: true, source: 'conflict_resync' });
           }
-          addToast({ type: 'info', message: 'Jam state updated — please retry.' });
+          addToast({ type: 'info', message: 'Twin state updated — please retry.' });
           return false;
         }
         console.error('[PlaybackService] Room playback request failed:', err);
@@ -1708,7 +1726,7 @@ export const playbackService = {
         if (isConflictError(err)) {
           const fresh = await roomsApi.getJamState(roomCtx.room.id).catch(() => null);
           if (fresh) this.applyAuthoritativeJamState(fresh, { force: true, source: 'conflict_resync' });
-          useUiStore.getState().addToast({ type: 'info', message: 'Jam state synced with latest update.' });
+          useUiStore.getState().addToast({ type: 'info', message: 'Twin state synced with latest update.' });
           return false;
         }
         useUiStore.getState().addToast({
@@ -1746,7 +1764,7 @@ export const playbackService = {
         if (isConflictError(err)) {
           const fresh = await roomsApi.getJamState(roomCtx.room.id).catch(() => null);
           if (fresh) this.applyAuthoritativeJamState(fresh, { force: true, source: 'conflict_resync' });
-          useUiStore.getState().addToast({ type: 'info', message: 'Jam state synced with latest update.' });
+          useUiStore.getState().addToast({ type: 'info', message: 'Twin state synced with latest update.' });
           return false;
         }
         useUiStore.getState().addToast({
@@ -1822,15 +1840,15 @@ export const playbackService = {
           const fresh = await roomsApi.getJamState(roomCtx.room.id).catch(() => null);
           if (currentGen !== usePlayerStore.getState().playbackGeneration) return false;
           if (fresh) this.applyAuthoritativeJamState(fresh, { force: true, source: 'conflict_resync' });
-          useUiStore.getState().addToast({ type: 'info', message: 'Jam state synced with latest update.' });
+          useUiStore.getState().addToast({ type: 'info', message: 'Twin state synced with latest update.' });
           return false;
         }
         useUiStore.getState().addToast({
           type: 'error',
-          message: extractApiErrorMessage(err, 'Failed to seek Jam playback.'),
+          message: extractApiErrorMessage(err, 'Failed to seek Twin playback.'),
         });
         console.warn('[PlaybackService] Room seek failed:', err);
-        const msg = extractApiErrorMessage(err, 'Failed to seek Jam playback.');
+        const msg = extractApiErrorMessage(err, 'Failed to seek Twin playback.');
         usePlayerStore.getState().setSeeking(false, currentGen);
         usePlayerStore.getState().setPlaybackError(msg, currentGen);
         usePlayerStore.getState().setPlaybackState('error', currentGen);
@@ -2257,7 +2275,7 @@ export const playbackService = {
           if (isConflictError(err)) {
             const fresh = await roomsApi.getJamState(roomCtx.room.id).catch(() => null);
             if (fresh) this.applyAuthoritativeJamState(fresh, { force: true, source: 'conflict_resync' });
-            useUiStore.getState().addToast({ type: 'info', message: 'Jam state synced with latest update.' });
+            useUiStore.getState().addToast({ type: 'info', message: 'Twin state synced with latest update.' });
             return false;
           }
           useUiStore.getState().addToast({
@@ -2377,7 +2395,7 @@ export const playbackService = {
           const fresh = await roomsApi.getJamState(roomCtx.room.id).catch(() => null);
           if (currentGen !== usePlayerStore.getState().playbackGeneration) return;
           if (fresh) this.applyAuthoritativeJamState(fresh, { force: true, source: 'conflict_resync' });
-          useUiStore.getState().addToast({ type: 'info', message: 'Jam state synced with latest update.' });
+          useUiStore.getState().addToast({ type: 'info', message: 'Twin state synced with latest update.' });
           return;
         }
         const msg = extractApiErrorMessage(err, 'Room playback action failed.');

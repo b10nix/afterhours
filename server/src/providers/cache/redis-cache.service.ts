@@ -194,6 +194,33 @@ export class RedisCacheService implements OnModuleDestroy {
     const safeTtl = Math.max(1, Math.floor(ttlSec));
     if (this.client && this.isConnected) {
       try {
+        const clientAny = this.client as unknown as {
+          eval?: (script: string, numKeys: number, ...args: Array<string | number>) => Promise<[number, number]>;
+        };
+        if (typeof clientAny.eval === 'function') {
+          const result = await clientAny.eval(
+            `local current = redis.call('INCR', KEYS[1])
+if current == 1 then
+  redis.call('EXPIRE', KEYS[1], ARGV[1])
+  return {current, tonumber(ARGV[1])}
+end
+local ttl = redis.call('TTL', KEYS[1])
+if ttl < 0 then
+  redis.call('EXPIRE', KEYS[1], ARGV[1])
+  ttl = tonumber(ARGV[1])
+end
+return {current, ttl}`,
+            1,
+            key,
+            safeTtl,
+          );
+          if (Array.isArray(result) && result.length >= 2) {
+            return {
+              count: Number(result[0]) || 1,
+              resetInSec: Math.max(1, Number(result[1]) || safeTtl),
+            };
+          }
+        }
         const count = await this.client.incr(key);
         let ttl = await this.client.ttl(key);
         if (count === 1 || ttl < 0) {

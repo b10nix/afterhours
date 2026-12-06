@@ -110,6 +110,20 @@ export class WsBroadcasterService {
   }
 
   /**
+   * Sends a JSON-wrapped system control event (OpCode 0x03) directly to one user in a room.
+   */
+  public sendSystemToUser(
+    roomId: string,
+    userId: string,
+    event: WsEvent | string,
+    data?: any,
+  ): void {
+    const payload = { event, ...(data !== undefined ? { data } : {}) };
+    const controlBuffer = buildControlMessage(WsOpCode.System, payload);
+    this.sendToUser(roomId, userId, controlBuffer);
+  }
+
+  /**
    * Sends binary buffer directly to all active sockets belonging to a specific user in the room.
    */
   public sendToUser(roomId: string, userId: string, data: Buffer | string): void {

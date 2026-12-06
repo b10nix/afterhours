@@ -593,13 +593,25 @@ export class MsePlayer implements IAudioFrameConsumer {
           params.expectedPositionSec !== undefined && elapsedSec > 0.05
             ? Math.max(params.expectedPositionSec, params.basePositionSec + elapsedSec)
             : params.basePositionSec + elapsedSec;
-        const clampedPos = Math.max(start, Math.min(desiredPos, Math.max(start, end - 0.05)));
+        const safeTailMargin = Math.min(0.35, Math.max(0.05, (end - start) * 0.5));
+        const clampedPos = Math.max(
+          start,
+          Math.min(desiredPos, Math.max(start, end - safeTailMargin)),
+        );
+        const alreadyActivelyPlaying =
+          !this.audio.paused &&
+          this.hasAppendedMedia &&
+          this.activeGeneration === params.generation;
         try {
-          if (Math.abs(this.audio.currentTime - clampedPos) > 0.05) {
+          if (
+            Math.abs(this.audio.currentTime - clampedPos) > (alreadyActivelyPlaying ? 0.75 : 0.05)
+          ) {
             this.audio.currentTime = clampedPos;
           }
-          (this.audio as unknown as { preservesPitch?: boolean }).preservesPitch = true;
-          this.audio.playbackRate = 1.0;
+          if (!alreadyActivelyPlaying) {
+            (this.audio as unknown as { preservesPitch?: boolean }).preservesPitch = true;
+            this.audio.playbackRate = 1.0;
+          }
         } catch {
           // Ignored
         }
@@ -800,13 +812,29 @@ export class MsePlayer implements IAudioFrameConsumer {
 
     audio.addEventListener('waiting', () => {
       if (!this.wantPlay && !isMediaReadyForEvents()) return;
+      let bufferedAhead = 0;
+      if (this.sb && this.sb.buffered.length > 0) {
+        const cur = audio.currentTime;
+        for (let i = 0; i < this.sb.buffered.length; i++) {
+          const s = this.sb.buffered.start(i);
+          const e = this.sb.buffered.end(i);
+          if (cur >= s - 0.05 && cur <= e) {
+            bufferedAhead = Math.max(bufferedAhead, e - cur);
+          }
+        }
+      }
+      // Transient Chromium MSE decode hiccups with healthy buffer ahead shouldn't escalate threshold
+      const isGenuineUnderrun = !this.hasAppendedMedia || bufferedAhead < 0.35;
+      if (!isGenuineUnderrun) {
+        return;
+      }
       this.isBuffering = true;
       if (this.hasAppendedMedia && this.stallStartedAtMs === null) {
         const now = Date.now();
         this.stallStartedAtMs = now;
         this.underrunCount += 1;
         this.lastUnderrunAtMs = now;
-        this.adaptiveJamBufferSec = Math.min(1.8, this.adaptiveJamBufferSec + 0.4);
+        this.adaptiveJamBufferSec = Math.min(1.6, this.adaptiveJamBufferSec + 0.3);
       }
       this.callbacks.onPlaybackStateChange?.('buffering');
     });

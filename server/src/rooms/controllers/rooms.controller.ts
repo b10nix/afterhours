@@ -13,10 +13,11 @@ import {
   ParseUUIDPipe,
   Post,
   Query,
+  Req,
   Res,
   UseGuards,
 } from '@nestjs/common';
-import type { FastifyReply } from 'fastify';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 import * as fs from 'fs';
 import {
   ApiBearerAuth,
@@ -29,7 +30,7 @@ import {
 } from '@nestjs/swagger';
 import { CurrentUser } from '../../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
-import { Room, RoomPlayback, User } from '../../database/entities';
+import { Room, RoomJoinRequest, RoomPlayback, User } from '../../database/entities';
 import {
   CreateRoomDto,
   JoinByInviteDto,
@@ -39,7 +40,11 @@ import {
 import { ExpectedRevisionDto, PlaybackPlayDto, SeekPlaybackDto } from '../dto/playback-play.dto';
 import { TransferHostDto } from '../dto/transfer-host.dto';
 import { JamStateSnapshot, RoomsPlaybackService } from '../services/rooms-playback.service';
-import { RoomsService } from '../services/rooms.service';
+import {
+  JoinRequestStatusSnapshot,
+  JoinTwinResult,
+  RoomsService,
+} from '../services/rooms.service';
 
 @ApiTags('Rooms / Jam')
 @ApiBearerAuth()
@@ -99,17 +104,33 @@ export class RoomsController {
   @Post('join')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Join a private Jam using an invite code' })
-  @ApiResponse({ status: 200, description: 'Joined Jam successfully' })
-  @ApiResponse({ status: 400, description: 'Jam ended or invite expired' })
+  @ApiOperation({ summary: 'Join a private Twin using an invite code' })
+  @ApiResponse({ status: 200, description: 'Joined Twin or created pending approval request' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
-  @ApiResponse({ status: 404, description: 'Invalid invite code' })
-  @ApiResponse({ status: 409, description: 'Jam is full (maximum 2 participants)' })
+  @ApiResponse({ status: 404, description: 'Invalid or unavailable Twin code' })
+  @ApiResponse({ status: 429, description: 'Too many invalid invite attempts' })
   public async joinByInviteCode(
     @Body() dto: JoinByInviteDto,
     @CurrentUser() user: User,
-  ): Promise<Room> {
-    return this.roomsService.joinByInviteCode(dto.inviteCode, user.id);
+    @Req() req?: FastifyRequest,
+  ): Promise<JoinTwinResult> {
+    const sourceIp = req?.ip || req?.raw?.socket?.remoteAddress;
+    return sourceIp !== undefined
+      ? this.roomsService.joinByInviteCode(dto.inviteCode, user.id, sourceIp)
+      : this.roomsService.joinByInviteCode(dto.inviteCode, user.id);
+  }
+
+  @Get('join-requests/:requestId')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Check pending custom-phrase join request status (requester only)' })
+  @ApiParam({ name: 'requestId', description: 'Join Request UUID', type: String })
+  @ApiResponse({ status: 200, description: 'Join request status snapshot' })
+  public async getMyJoinRequestStatus(
+    @Param('requestId', new ParseUUIDPipe({ version: '4' })) requestId: string,
+    @CurrentUser() user: User,
+  ): Promise<JoinRequestStatusSnapshot> {
+    return this.roomsService.getMyJoinRequestStatus(requestId, user.id);
   }
 
   @Get(':id')
@@ -131,20 +152,62 @@ export class RoomsController {
   @Post(':id/join')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Join or reconnect to a private Jam (invite code required for new guests)' })
+  @ApiOperation({ summary: 'Join or reconnect to a private Twin (invite code required for new guests)' })
   @ApiParam({ name: 'id', description: 'Jam UUID', type: String })
-  @ApiResponse({ status: 200, description: 'Joined Jam successfully' })
-  @ApiResponse({ status: 400, description: 'Jam ended or invite expired' })
+  @ApiResponse({ status: 200, description: 'Joined Twin or queued for approval' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
-  @ApiResponse({ status: 403, description: 'Valid invite code required' })
-  @ApiResponse({ status: 404, description: 'Jam not found' })
-  @ApiResponse({ status: 409, description: 'Jam is full (maximum 2 participants)' })
+  @ApiResponse({ status: 404, description: 'Invalid or unavailable Twin code' })
+  @ApiResponse({ status: 429, description: 'Too many invalid invite attempts' })
   public async joinRoom(
     @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
     @CurrentUser() user: User,
     @Body() body?: JoinRoomDto,
-  ): Promise<Room> {
-    return this.roomsService.joinRoom(id, user.id, body?.inviteCode);
+    @Req() req?: FastifyRequest,
+  ): Promise<JoinTwinResult> {
+    const sourceIp = req?.ip || req?.raw?.socket?.remoteAddress;
+    return sourceIp !== undefined
+      ? this.roomsService.joinRoom(id, user.id, body?.inviteCode, sourceIp)
+      : this.roomsService.joinRoom(id, user.id, body?.inviteCode);
+  }
+
+  @Get(':id/join-requests')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'List pending custom-phrase join requests (host only)' })
+  @ApiParam({ name: 'id', description: 'Twin UUID', type: String })
+  public async getJoinRequests(
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
+    @CurrentUser() user: User,
+  ): Promise<RoomJoinRequest[]> {
+    return this.roomsService.getJoinRequests(id, user.id);
+  }
+
+  @Post(':id/join-requests/:requestId/approve')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Approve a pending custom-phrase join request (host only)' })
+  @ApiParam({ name: 'id', description: 'Twin UUID', type: String })
+  @ApiParam({ name: 'requestId', description: 'Join Request UUID', type: String })
+  public async approveJoinRequest(
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
+    @Param('requestId', new ParseUUIDPipe({ version: '4' })) requestId: string,
+    @CurrentUser() user: User,
+  ): Promise<RoomJoinRequest> {
+    return this.roomsService.approveJoinRequest(id, requestId, user.id);
+  }
+
+  @Post(':id/join-requests/:requestId/reject')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Decline a pending custom-phrase join request (host only)' })
+  @ApiParam({ name: 'id', description: 'Twin UUID', type: String })
+  @ApiParam({ name: 'requestId', description: 'Join Request UUID', type: String })
+  public async rejectJoinRequest(
+    @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
+    @Param('requestId', new ParseUUIDPipe({ version: '4' })) requestId: string,
+    @CurrentUser() user: User,
+  ): Promise<RoomJoinRequest> {
+    return this.roomsService.rejectJoinRequest(id, requestId, user.id);
   }
 
   @Post(':id/invite/regenerate')
@@ -159,6 +222,12 @@ export class RoomsController {
     @CurrentUser() user: User,
     @Body() dto?: RegenerateInviteDto,
   ): Promise<Room> {
+    if (dto?.codeTheme || dto?.customCode) {
+      return this.roomsService.regenerateInvite(id, user.id, dto?.inviteTtlSec, {
+        codeTheme: dto.codeTheme,
+        customCode: dto.customCode,
+      });
+    }
     return this.roomsService.regenerateInvite(id, user.id, dto?.inviteTtlSec);
   }
 

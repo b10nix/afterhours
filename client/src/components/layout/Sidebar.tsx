@@ -13,7 +13,7 @@ import { cn } from '../common/Button';
 export const Sidebar: FC = () => {
   const navLinks = [
     { to: '/discover', label: 'Discover', icon: Sparkles },
-    { to: '/jam', label: 'Private Jam', icon: Radio },
+    { to: '/jam', label: 'Private Twin', icon: Radio },
     { to: '/library', label: 'Library', icon: Library },
     { to: '/profile', label: 'Profile', icon: User },
   ];

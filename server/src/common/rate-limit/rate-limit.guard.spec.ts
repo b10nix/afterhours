@@ -63,4 +63,32 @@ describe('RateLimitGuard', () => {
     await guard.canActivate(makeContext(req));
     expect(rateLimitService.consume).toHaveBeenCalledWith('auth', 'ip:192.168.1.50');
   });
+
+  it('enforces both IP and verified user limits for room_join', async () => {
+    const rateLimitService = {
+      classifyRoute: jest.fn().mockReturnValue('room_join'),
+      consume: jest
+        .fn()
+        .mockResolvedValue({ allowed: true, limit: 30, remaining: 29, resetInSec: 60 }),
+    } as any;
+    const reflector = {
+      getAllAndOverride: jest.fn().mockReturnValue(undefined),
+    } as unknown as Reflector;
+    const jwtService = {
+      verify: jest.fn().mockReturnValue({ sub: 'user-uuid-456' }),
+    } as any;
+
+    const guard = new RateLimitGuard(rateLimitService, reflector, jwtService);
+    const req = {
+      method: 'POST',
+      url: '/api/rooms/join',
+      ip: '203.0.113.42',
+      headers: { authorization: 'Bearer valid.jwt.token' },
+    };
+
+    const allowed = await guard.canActivate(makeContext(req));
+    expect(allowed).toBe(true);
+    expect(rateLimitService.consume).toHaveBeenNthCalledWith(1, 'room_join', 'ip:203.0.113.42');
+    expect(rateLimitService.consume).toHaveBeenNthCalledWith(2, 'room_join', 'user:user-uuid-456');
+  });
 });

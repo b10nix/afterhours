@@ -7,6 +7,7 @@ export type RateLimitCategory =
   | 'admin_auth'
   | 'search'
   | 'playback_init'
+  | 'room_join'
   | 'storage_migration'
   | 'upload'
   | 'default';
@@ -36,6 +37,7 @@ export const DEFAULT_RATE_LIMIT_POLICY: RateLimitPolicyConfig = {
     admin_auth: { limit: 10, windowSec: 60 },
     search: { limit: 60, windowSec: 60 },
     playback_init: { limit: 45, windowSec: 60 },
+    room_join: { limit: 30, windowSec: 60 },
     storage_migration: { limit: 12, windowSec: 60 },
     upload: { limit: 15, windowSec: 60 },
     default: { limit: 240, windowSec: 60 },
@@ -60,6 +62,7 @@ export class RateLimitService {
         admin_auth: { ...DEFAULT_RATE_LIMIT_POLICY.rules.admin_auth },
         search: { ...DEFAULT_RATE_LIMIT_POLICY.rules.search },
         playback_init: { ...DEFAULT_RATE_LIMIT_POLICY.rules.playback_init },
+        room_join: { ...DEFAULT_RATE_LIMIT_POLICY.rules.room_join },
         storage_migration: { ...DEFAULT_RATE_LIMIT_POLICY.rules.storage_migration },
         upload: { ...DEFAULT_RATE_LIMIT_POLICY.rules.upload },
         default: { ...DEFAULT_RATE_LIMIT_POLICY.rules.default },
@@ -121,6 +124,9 @@ export class RateLimitService {
     }
     if (m === 'POST' && p.includes('/playback/play')) {
       return 'playback_init';
+    }
+    if (m === 'POST' && (p === '/api/rooms/join' || /^\/api\/rooms\/[^/]+\/join$/.test(p))) {
+      return 'room_join';
     }
     if (m === 'POST' && p.startsWith('/api/admin/storage/migrations')) {
       return 'storage_migration';

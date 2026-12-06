@@ -66,7 +66,7 @@ const PRIVACY_OPTIONS = [
   {
     id: 'friends' as const,
     label: 'Friends',
-    helper: 'Only people you connect with in Jams can see your live listening activity.',
+    helper: 'Only people you connect with in Twins can see your live listening activity.',
   },
   {
     id: 'private' as const,
