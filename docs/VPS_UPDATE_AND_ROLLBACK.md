@@ -38,14 +38,10 @@ docker compose \
   exec -T server npx typeorm migration:show -d dist/database/data-source.js
 ```
 
-Optional test data restore (only if you explicitly want to import a dump into the isolated `afterhours_v2_live_test` DB):
+Optional test data restore (only if you explicitly want to import a dump into the isolated `afterhours_v2_live_test` DB using the `server` container's PostgreSQL 17 client tools, which support both PG 16 and PG 17 custom-format dumps):
 
 ```bash
-cat backups/<dump_file>.dump | docker compose \
-  --project-name afterhours-live-test \
-  --env-file .env.vps \
-  -f deploy/docker-compose.vps.yml \
-  exec -T db pg_restore -U afterhours -d afterhours_v2_live_test --clean --if-exists
+./deploy/scripts/vps-restore.sh backups/<dump_file>.dump afterhours_v2_live_test --clean-existing
 ```
 
 ---
@@ -85,4 +81,4 @@ docker compose \
      -f deploy/docker-compose.vps.yml \
      exec -T server npx typeorm migration:revert -d dist/database/data-source.js
    ```
-2. Or restore the pre-update dump from `backups/` using `pg_restore` above.
+2. Or restore the pre-update dump from `backups/` using `./deploy/scripts/vps-restore.sh` (which runs PostgreSQL 17 `pg_restore` + `psql` inside the `server` container against `db`).

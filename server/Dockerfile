@@ -2,14 +2,20 @@
 # Production Dockerfile for Afterhours V2
 # ==========================================
 
-FROM node:22-alpine
+FROM node:22-alpine3.25
 
 WORKDIR /app
 
 ENV NODE_ENV=production
 
-# Install ffmpeg, postgresql16-client (pg_dump/pg_restore), python3, py3-pip, and py3-virtualenv
-RUN apk add --no-cache ffmpeg postgresql16-client python3 py3-pip py3-virtualenv
+# Install ffmpeg, postgresql17-client (pg_dump/pg_dumpall/pg_restore/psql/pg_isready), python3, py3-pip, and py3-virtualenv
+RUN apk add --no-cache ffmpeg postgresql17-client python3 py3-pip py3-virtualenv && \
+    for cmd in pg_dump pg_dumpall pg_restore psql pg_isready; do \
+      command -v "$cmd" >/dev/null 2>&1 || { echo "Missing PostgreSQL client binary: $cmd" >&2; exit 1; }; \
+      ver="$("$cmd" --version)"; \
+      echo "Verified: $ver"; \
+      case "$ver" in *" 17."*|*" 17") ;; *) echo "Expected PostgreSQL 17 client for $cmd, got: $ver" >&2; exit 1 ;; esac; \
+    done
 
 # Install pinned yt-dlp and bgutil-ytdlp-pot-provider in isolated virtualenv
 RUN python3 -m venv /opt/ytdlp-env && \

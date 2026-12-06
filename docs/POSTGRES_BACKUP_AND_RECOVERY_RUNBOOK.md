@@ -23,10 +23,13 @@
    ```sql
    CREATE DATABASE afterhours_restore_candidate;
    ```
-2. Restore using custom format (`-Fc`):
+2. Restore using the `server` container's PostgreSQL 17 client (`pg_restore` 17 handles both PG 17 `1.16` dumps from `PostgresBackupService` and PG 16 dumps, stripping PG 17's `SET transaction_timeout` header so atomic restore succeeds cleanly on PostgreSQL 16):
    ```bash
-   PGPASSWORD="<password>" pg_restore --no-owner --no-acl -h <host> -p 5432 -U <user> -d afterhours_restore_candidate /app/data/temp/restore.dump
+   PGPASSWORD="<password>" pg_restore --no-owner --no-acl -f - /app/data/temp/restore.dump \
+     | sed '1,40{/^SET transaction_timeout = /d;}' \
+     | PGPASSWORD="<password>" psql --single-transaction -v ON_ERROR_STOP=1 -h <host> -p 5432 -U <user> -d afterhours_restore_candidate
    ```
+   > **Note:** Do not run `pg_restore` from a `postgres:16` container (`pg_restore 16.x`) against backups created by PostgreSQL 17 `pg_dump`, as archive version `1.16` will fail with `unsupported version (1.16) in file header`.
 3. Validate restored tables and row counts:
    ```sql
    SELECT COUNT(*) FROM tracks;
