@@ -23,6 +23,7 @@ import {
   StorageProvider,
   StorageReadableInput,
   StorageReadInputOptions,
+  StorageReadStreamOptions,
   StorageTarget,
   StorageWriteOptions,
 } from './storage-provider.interface';
@@ -221,32 +222,59 @@ export class CloudflareR2Provider implements StorageProvider {
     }
   }
 
-  public async readStream(key: string): Promise<NodeJS.ReadableStream> {
+  public async readStream(
+    key: string,
+    options?: StorageReadStreamOptions,
+  ): Promise<NodeJS.ReadableStream> {
     const client = this.requireClient();
     const normalizedKey = this.normalizeKey(key);
+    const hasRange = options?.start !== undefined && options?.end !== undefined;
+    const timeoutSignal = AbortSignal.timeout(Math.max(this.requestTimeoutMs, 60_000));
+    const combinedSignal =
+      options?.abortSignal && typeof (AbortSignal as any).any === 'function'
+        ? (AbortSignal as any).any([timeoutSignal, options.abortSignal])
+        : options?.abortSignal ?? timeoutSignal;
 
     try {
       const response = await client.send(
         new GetObjectCommand({
           Bucket: this.bucket,
           Key: normalizedKey,
+          ...(hasRange ? { Range: `bytes=${options!.start}-${options!.end}` } : {}),
         }),
-        { abortSignal: AbortSignal.timeout(Math.max(this.requestTimeoutMs, 30_000)) },
+        { abortSignal: combinedSignal },
       );
 
       if (!response.Body) {
         throw new NotFoundException(`Object body empty in R2: ${normalizedKey}`);
       }
 
+      let stream: NodeJS.ReadableStream;
       if (response.Body instanceof Readable) {
-        return response.Body;
+        stream = response.Body;
+      } else if (typeof (response.Body as any).transformToWebStream === 'function') {
+        stream = Readable.fromWeb((response.Body as any).transformToWebStream());
+      } else {
+        stream = response.Body as unknown as NodeJS.ReadableStream;
       }
 
-      if (typeof (response.Body as any).transformToWebStream === 'function') {
-        return Readable.fromWeb((response.Body as any).transformToWebStream());
+      if (options?.abortSignal && typeof (stream as any).destroy === 'function') {
+        const onAbort = () => {
+          if (!(stream as any).destroyed) {
+            (stream as any).destroy();
+          }
+        };
+        if (options.abortSignal.aborted) {
+          onAbort();
+        } else {
+          options.abortSignal.addEventListener('abort', onAbort, { once: true });
+          (stream as any).once?.('close', () => {
+            options.abortSignal?.removeEventListener('abort', onAbort);
+          });
+        }
       }
 
-      return response.Body as unknown as NodeJS.ReadableStream;
+      return stream;
     } catch (err) {
       if (err instanceof NotFoundException) {
         throw err;

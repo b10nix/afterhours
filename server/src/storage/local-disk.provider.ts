@@ -9,6 +9,7 @@ import {
   StorageProvider,
   StorageReadableInput,
   StorageReadInputOptions,
+  StorageReadStreamOptions,
   StorageTarget,
   StorageWriteOptions,
 } from './storage-provider.interface';
@@ -238,14 +239,37 @@ export class LocalDiskProvider implements StorageProvider {
     }
   }
 
-  public async readStream(key: string): Promise<NodeJS.ReadableStream> {
+  public async readStream(
+    key: string,
+    options?: StorageReadStreamOptions,
+  ): Promise<NodeJS.ReadableStream> {
     const targetPath = this.resolveLegacyOrKeyPath(key);
     await this.assertNoSymlinkEscape(targetPath, this.allowedLegacyRoots);
     const stat = await fs.promises.stat(targetPath).catch(() => null);
     if (!stat || !stat.isFile()) {
       throw new NotFoundException(`Object not found in local storage: ${key}`);
     }
-    return fs.createReadStream(targetPath);
+    const streamOpts =
+      options?.start !== undefined && options?.end !== undefined
+        ? { start: options.start, end: options.end }
+        : undefined;
+    const stream = fs.createReadStream(targetPath, streamOpts);
+    if (options?.abortSignal) {
+      if (options.abortSignal.aborted) {
+        stream.destroy();
+      } else {
+        const onAbort = () => {
+          if (!stream.destroyed) {
+            stream.destroy();
+          }
+        };
+        options.abortSignal.addEventListener('abort', onAbort, { once: true });
+        stream.once('close', () => {
+          options.abortSignal?.removeEventListener('abort', onAbort);
+        });
+      }
+    }
+    return stream;
   }
 
   public async getReadableInput(

@@ -107,11 +107,20 @@ describe('M6.9D/E Canonical Hot Cache, Fast Playback & Safety Integration', () =
     registry = new ActiveStreamRegistry();
     metrics = new PlaybackPerformanceMetricsService();
 
+    const mockVpsSettings = {
+      getActiveConfig: jest.fn(() => ({
+        hot_cache: {
+          hot_cache_max_gb: 25,
+          cache_min_free_disk_gb: 0,
+        },
+      })),
+    };
+
     service = new HotCacheService(
       mockCacheRepo,
       storageService,
       registry,
-      undefined,
+      mockVpsSettings as any,
       cfg,
       mockAssetRepo,
       metrics,

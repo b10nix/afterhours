@@ -3,6 +3,7 @@
  */
 
 export * from './buffer-manager';
+export * from './direct-audio-player';
 export * from './mse-player';
 export * from './audio-effects';
 export * from './media-session';

@@ -41,11 +41,18 @@ import { SoundCloudProvider } from '../../providers/adapters/soundcloud.provider
 import { ProviderManagerService } from '../../providers/provider-manager.service';
 import { YtdlpRunnerService } from '../../providers/youtube/ytdlp-runner.service';
 import { QueueService } from '../../queue/queue.service';
+import {
+  detectAudioContainerFromFile,
+  inspectAudioHeaderStream,
+  isBrowserDirectPlayCompatible,
+  resolveDirectPlayMimeType,
+} from '../../storage/http-range.util';
 import { HotCacheService } from '../../storage/hot-cache.service';
 import { MusicSourceConfigService } from '../../storage/music-source-config.service';
 import { OperationalSwitchesService } from '../../storage/operational-switches.service';
 import { PlaybackPerformanceMetricsService } from '../../storage/playback-performance-metrics.service';
 import { StorageService } from '../../storage/storage.service';
+import { UrlValidator } from '../../providers/security/url-validator';
 import { PlaybackPlayDto } from '../dto/playback-play.dto';
 import { RoomPresenceService } from '../gateway/room-presence.service';
 import { WsBroadcasterService } from '../gateway/ws-broadcaster.service';
@@ -113,6 +120,18 @@ export interface PlaybackSourceDefinition {
   artist: string;
   path: string;
   environment: 'development' | 'test';
+}
+
+export interface ResolvedPersonalDirectAsset {
+  track: Track;
+  storageBackend: 'local_disk' | 'cloudflare_r2';
+  storagePurpose: 'vault' | 'hot_cache';
+  storageKey: string;
+  mimeType: string;
+  sizeBytes: number;
+  etag: string;
+  hotCacheEntryId: string | null;
+  codec?: string | null;
 }
 
 function resolveTestSinePath(): string {
@@ -1059,6 +1078,481 @@ export class RoomsPlaybackService {
     }
 
     throw new BadRequestException(`No audio file or playable stream found for track "${track.title}" on server`);
+  }
+
+  /**
+   * Resolves a track to a verified, browser-compatible stored asset in Hot Cache or Vault
+   * for zero-FFmpeg Personal Direct Play via authenticated HTTP Range streaming.
+   * On a Hot Cache miss, downloads the complete source into a temporary .part file, verifies it,
+   * promotes it atomically via single-flight caching, and returns the stored asset descriptor.
+   */
+  public async resolveTrackForPersonalDirectPlay(params: {
+    trackId?: string;
+    provider?: string;
+    externalId?: string;
+    title?: string;
+    artistName?: string;
+    albumTitle?: string;
+    coverUrl?: string;
+    durationMs?: number;
+  }): Promise<ResolvedPersonalDirectAsset> {
+    if (!this.storageService) {
+      throw new InternalServerErrorException('StorageService is unavailable for Direct Play');
+    }
+
+    const toLocalRelativeKey = (filePath: string): string => {
+      const rootDir = path.resolve(this.storageService!.getLocalDiskProvider().getRootDir());
+      const resolved = path.resolve(filePath);
+      const rel = path.relative(rootDir, resolved);
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        return rel.replace(/\\/g, '/');
+      }
+      return filePath;
+    };
+
+    const buildDirectAsset = async (opts: {
+      track: Track;
+      storageBackend: 'local_disk' | 'cloudflare_r2';
+      storagePurpose: 'vault' | 'hot_cache';
+      storageKey: string;
+      hotCacheEntryId: string | null;
+      codec?: string | null;
+      container?: string | null;
+      expectedSizeBytes?: number;
+    }): Promise<ResolvedPersonalDirectAsset | null> => {
+      const storageProvider = this.storageService!.getProvider(
+        opts.storageBackend,
+        opts.storagePurpose,
+      );
+      const stat = await storageProvider.headObject(opts.storageKey).catch(() => null);
+      if (!stat || stat.sizeBytes <= 0) {
+        return null;
+      }
+
+      const extOrContainer =
+        path.extname(opts.storageKey) ||
+        (opts.container ? `.${opts.container.replace(/^\./, '')}` : '') ||
+        '';
+      let effectiveExtOrContainer = extOrContainer;
+      let effectiveCodec = opts.codec ?? null;
+
+      if (opts.storageBackend === 'local_disk') {
+        const readable = await storageProvider.getReadableInput(opts.storageKey).catch(() => null);
+        if (readable?.type === 'path' && readable.target) {
+          const detected = await detectAudioContainerFromFile(readable.target);
+          if (!detected) {
+            throw new BadRequestException(
+              `Asset "${opts.storageKey}" does not contain a recognized browser-compatible audio container.`,
+            );
+          }
+          effectiveExtOrContainer = detected.ext;
+          if (detected.codec) {
+            effectiveCodec = detected.codec;
+          }
+        }
+      } else if (!effectiveCodec || !opts.container || opts.storagePurpose === 'vault') {
+        const probeEnd = Math.min(stat.sizeBytes - 1, 65535);
+        const headStream = await storageProvider
+          .readStream(opts.storageKey, { start: 0, end: probeEnd })
+          .catch(() => null);
+        if (headStream) {
+          const detected = await inspectAudioHeaderStream(headStream, 65536);
+          if (!detected) {
+            throw new BadRequestException(
+              `Asset "${opts.storageKey}" does not contain a recognized browser-compatible audio container.`,
+            );
+          }
+          effectiveExtOrContainer = detected.ext;
+          if (detected.codec) {
+            effectiveCodec = detected.codec;
+          }
+        }
+      }
+
+      const mimeType = resolveDirectPlayMimeType(effectiveExtOrContainer);
+      if (!mimeType || !isBrowserDirectPlayCompatible(effectiveExtOrContainer, effectiveCodec)) {
+        throw new BadRequestException(
+          `Asset format "${effectiveExtOrContainer || effectiveCodec || 'unknown'}" is not browser-compatible for Personal Direct Play without transcoding.`,
+        );
+      }
+
+      const cleanEtag = stat.etag
+        ? `"${stat.etag.replace(/^"+|"+$/g, '')}"`
+        : `"${opts.storagePurpose}-${opts.track.id}-${stat.sizeBytes}"`;
+
+      return {
+        track: opts.track,
+        storageBackend: opts.storageBackend,
+        storagePurpose: opts.storagePurpose,
+        storageKey: opts.storageKey,
+        mimeType,
+        sizeBytes: stat.sizeBytes,
+        etag: cleanEtag,
+        hotCacheEntryId: opts.hotCacheEntryId,
+        codec: effectiveCodec,
+      };
+    };
+
+    const resolveFromVaultForTrack = async (
+      track: Track,
+    ): Promise<ResolvedPersonalDirectAsset | null> => {
+      if (track.sources && track.sources.length > 0) {
+        for (const src of track.sources) {
+          if (src.status !== TrackSourceStatus.Active || !src.mediaAsset?.storageKey) {
+            continue;
+          }
+          const backend = (src.mediaAsset.storageBackend || 'local_disk') as
+            | 'local_disk'
+            | 'cloudflare_r2';
+          const built = await buildDirectAsset({
+            track,
+            storageBackend: backend,
+            storagePurpose: 'vault',
+            storageKey: src.mediaAsset.storageKey,
+            hotCacheEntryId: null,
+            codec: src.mediaAsset.codec ?? null,
+          });
+          if (built) return built;
+          if (backend !== 'local_disk') {
+            throw new NotFoundException(`Stored asset missing from ${backend}`);
+          }
+        }
+      }
+
+      try {
+        const { filePath } = await this.resolveTrackFilePath(track.id);
+        if (filePath && fs.existsSync(filePath)) {
+          const key = toLocalRelativeKey(filePath);
+          const built = await buildDirectAsset({
+            track,
+            storageBackend: 'local_disk',
+            storagePurpose: 'vault',
+            storageKey: key,
+            hotCacheEntryId: null,
+          });
+          if (built) return built;
+        }
+      } catch {
+        // Fall through to Hot Cache / external download
+      }
+      return null;
+    };
+
+    let {
+      trackId,
+      provider,
+      externalId,
+      title,
+      artistName,
+      albumTitle,
+      coverUrl,
+      durationMs,
+    } = params;
+
+    if (trackId && trackId.includes(':') && !(provider && externalId)) {
+      const colonIdx = trackId.indexOf(':');
+      const p = trackId.substring(0, colonIdx);
+      const extId = trackId.substring(colonIdx + 1);
+      if (p && extId) {
+        provider = p;
+        externalId = extId;
+        trackId = undefined;
+      }
+    }
+
+    let resolvedTrack: Track | null = null;
+    if (trackId) {
+      const isUuid =
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trackId);
+      if (isUuid) {
+        resolvedTrack = await this.trackRepository.findOne({
+          where: { id: trackId },
+          relations: ['artist', 'album', 'sources', 'sources.mediaAsset'],
+        });
+      } else {
+        const ts = await this.trackSourceRepository.findOne({
+          where: { externalId: trackId, status: TrackSourceStatus.Active },
+          relations: ['track', 'track.artist', 'track.album', 'track.sources', 'track.sources.mediaAsset'],
+        });
+        resolvedTrack = ts?.track ?? null;
+      }
+      if (!resolvedTrack) {
+        if (isUuid && this.fullTrackResolver) {
+          const canonicalResolved = await this.fullTrackResolver
+            .resolveCanonicalTrack(trackId)
+            .catch(() => null);
+          if (canonicalResolved?.playable) {
+            if (canonicalResolved.preferredTrackId) {
+              return this.resolveTrackForPersonalDirectPlay({
+                ...params,
+                trackId: canonicalResolved.preferredTrackId,
+                provider: undefined,
+                externalId: undefined,
+              });
+            }
+            if (canonicalResolved.preferredProvider && canonicalResolved.preferredExternalId) {
+              return this.resolveTrackForPersonalDirectPlay({
+                ...params,
+                trackId: undefined,
+                provider: canonicalResolved.preferredProvider,
+                externalId: canonicalResolved.preferredExternalId,
+              });
+            }
+          }
+          if (canonicalResolved && !canonicalResolved.playable) {
+            throw new BadRequestException(canonicalResolved.reason);
+          }
+        }
+        throw new NotFoundException(`Track with ID ${trackId} not found`);
+      }
+    } else if (provider && externalId) {
+      resolvedTrack = await this.ensureTrackEntity({
+        provider,
+        externalId,
+        title,
+        artistName,
+        albumTitle,
+        coverUrl,
+        durationMs,
+      });
+    } else {
+      throw new BadRequestException('Either trackId or provider and externalId must be provided');
+    }
+
+    const policy = this.musicSourceConfig
+      ? await this.musicSourceConfig.getPolicy()
+      : {
+          vaultEnabled: true,
+          deezerEnabled: true,
+          soundcloudEnabled: true,
+          youtubeMode: 'on' as const,
+        };
+
+    // 1. Vault-First Check
+    if (policy.vaultEnabled) {
+      const vaultDirect = await resolveFromVaultForTrack(resolvedTrack);
+      if (vaultDirect) {
+        return vaultDirect;
+      }
+    }
+
+    // 2. Determine target external provider & externalId
+    let targetProvider = provider?.toLowerCase();
+    let targetExternalId = externalId;
+    if (!targetProvider || !targetExternalId) {
+      const extSrc = resolvedTrack.sources?.find(
+        (s) =>
+          s.sourceType === TrackSourceType.External &&
+          s.status === TrackSourceStatus.Active &&
+          Boolean(s.provider && s.externalId),
+      );
+      targetProvider = extSrc?.provider?.toLowerCase();
+      targetExternalId = extSrc?.externalId ?? undefined;
+    }
+
+    if (!targetProvider || !targetExternalId) {
+      if (resolvedTrack.canonicalTrackId && this.fullTrackResolver) {
+        const canonicalResolved = await this.fullTrackResolver
+          .resolveCanonicalTrack(resolvedTrack.canonicalTrackId)
+          .catch(() => null);
+        if (canonicalResolved?.playable) {
+          if (
+            canonicalResolved.preferredTrackId &&
+            canonicalResolved.preferredTrackId !== resolvedTrack.id
+          ) {
+            return this.resolveTrackForPersonalDirectPlay({
+              ...params,
+              trackId: canonicalResolved.preferredTrackId,
+              provider: undefined,
+              externalId: undefined,
+            });
+          }
+          if (canonicalResolved.preferredProvider && canonicalResolved.preferredExternalId) {
+            targetProvider = canonicalResolved.preferredProvider.toLowerCase();
+            targetExternalId = canonicalResolved.preferredExternalId;
+          }
+        }
+      }
+    }
+
+    if (!targetProvider || !targetExternalId) {
+      throw new BadRequestException(
+        `No playable Vault or external asset found for "${resolvedTrack.title}"`,
+      );
+    }
+
+    if (
+      (targetProvider === 'soundcloud' && !policy.soundcloudEnabled) ||
+      (targetProvider === 'youtube' && policy.youtubeMode === 'off')
+    ) {
+      throw new ServiceUnavailableException(
+        `Music source "${targetProvider}" is currently disabled by administrator policy.`,
+      );
+    }
+
+    let canonicalTrackId: string | null = resolvedTrack.canonicalTrackId ?? null;
+    let trackAssetId: string | null = null;
+    if (this.canonicalCatalog) {
+      const mapped = await this.canonicalCatalog
+        .upsertProviderTrackAsset({
+          provider: targetProvider,
+          providerTrackId: targetExternalId,
+          legacyTrackId: resolvedTrack.id,
+          title: resolvedTrack.title,
+          artistName: resolvedTrack.artistName || 'Unknown Artist',
+          albumTitle: resolvedTrack.albumTitle,
+          durationMs: resolvedTrack.durationMs,
+          artworkUrl: resolvedTrack.coverUrl,
+        })
+        .catch(() => null);
+      if (mapped) {
+        canonicalTrackId = mapped.canonicalTrack.id;
+        trackAssetId = mapped.asset.id;
+      }
+    }
+
+    // 3. Hot Cache exact hit (zero FFmpeg)
+    if (this.hotCacheService && targetProvider !== 'deezer') {
+      const hit = await this.hotCacheService
+        .getReadyEntry(targetProvider, targetExternalId)
+        .catch(() => null);
+      if (hit && (!hit.entry.durationMs || hit.entry.durationMs >= 32_000)) {
+        const directHit = await buildDirectAsset({
+          track: resolvedTrack,
+          storageBackend: hit.entry.storageBackend as 'local_disk' | 'cloudflare_r2',
+          storagePurpose: 'hot_cache',
+          storageKey: hit.entry.storageKey,
+          hotCacheEntryId: hit.entry.id,
+          codec: hit.entry.codec,
+          container: hit.entry.container,
+        });
+        if (directHit) return directHit;
+      }
+    }
+
+    // 4. Canonical sibling Hot Cache hit across enabled providers
+    if (this.hotCacheService && canonicalTrackId) {
+      const eligibleProviders: string[] = [];
+      if (policy.soundcloudEnabled) eligibleProviders.push('soundcloud');
+      if (policy.youtubeMode !== 'off') eligibleProviders.push('youtube');
+      const canonicalHit = await this.hotCacheService
+        .findReadyCanonicalEntry(canonicalTrackId, eligibleProviders)
+        .catch(() => null);
+      if (canonicalHit) {
+        const directHit = await buildDirectAsset({
+          track: resolvedTrack,
+          storageBackend: canonicalHit.entry.storageBackend as 'local_disk' | 'cloudflare_r2',
+          storagePurpose: 'hot_cache',
+          storageKey: canonicalHit.entry.storageKey,
+          hotCacheEntryId: canonicalHit.entry.id,
+          codec: canonicalHit.entry.codec,
+          container: canonicalHit.entry.container,
+        });
+        if (directHit) return directHit;
+      }
+    }
+
+    // 5. Cross-provider fallback if targetProvider is metadata-only / Deezer preview
+    const targetAdapter = this.providerManager.getProvider(targetProvider);
+    if (targetProvider === 'deezer' || !targetAdapter?.getCapabilities().canStream) {
+      if (canonicalTrackId && this.fullTrackResolver) {
+        const fallbackRes = await this.fullTrackResolver
+          .resolveCanonicalTrack(canonicalTrackId)
+          .catch(() => null);
+        if (fallbackRes?.playable) {
+          if (fallbackRes.preferredTrackId && fallbackRes.preferredTrackId !== resolvedTrack.id) {
+            return this.resolveTrackForPersonalDirectPlay({
+              ...params,
+              trackId: fallbackRes.preferredTrackId,
+              provider: undefined,
+              externalId: undefined,
+            });
+          }
+          if (
+            fallbackRes.preferredProvider &&
+            fallbackRes.preferredExternalId &&
+            fallbackRes.preferredProvider !== 'deezer'
+          ) {
+            targetProvider = fallbackRes.preferredProvider.toLowerCase();
+            targetExternalId = fallbackRes.preferredExternalId;
+          }
+        }
+      }
+    }
+
+    if (targetProvider === 'deezer') {
+      throw new BadRequestException(
+        `Track "${resolvedTrack.title}" on Deezer only provides a preview and has no full-track alternative.`,
+      );
+    }
+
+    // Re-check Hot Cache after cross-provider promotion
+    if (this.hotCacheService) {
+      const hitAfterResolve = await this.hotCacheService
+        .getReadyEntry(targetProvider, targetExternalId)
+        .catch(() => null);
+      if (hitAfterResolve) {
+        const directHit = await buildDirectAsset({
+          track: resolvedTrack,
+          storageBackend: hitAfterResolve.entry.storageBackend as 'local_disk' | 'cloudflare_r2',
+          storagePurpose: 'hot_cache',
+          storageKey: hitAfterResolve.entry.storageKey,
+          hotCacheEntryId: hitAfterResolve.entry.id,
+          codec: hitAfterResolve.entry.codec,
+          container: hitAfterResolve.entry.container,
+        });
+        if (directHit) return directHit;
+      }
+    }
+
+    if (await this.operationalSwitches?.isVaultOnlyMode()) {
+      throw new ServiceUnavailableException(
+        'Playback of uncached external tracks is disabled in Vault-Only Mode.',
+      );
+    }
+
+    if (!this.hotCacheService || !this.hotCacheService.isEnabled()) {
+      throw new ServiceUnavailableException(
+        'Hot Cache must be enabled for Personal Direct Play when no Vault copy exists.',
+      );
+    }
+
+    // 6. Cache-miss: blocking single-flight full download -> .part -> verify -> atomic Hot Cache promotion
+    const downloadedEntry = await this.hotCacheService.cacheTrackSingleFlight(
+      {
+        provider: targetProvider,
+        externalId: targetExternalId,
+        canonicalTrackId,
+        trackAssetId,
+        title: resolvedTrack.title,
+        artistName: resolvedTrack.artistName,
+        durationMs: resolvedTrack.durationMs,
+      },
+      async (partPath) =>
+        this.downloadProviderToPartFile(targetProvider!, targetExternalId!, partPath),
+    );
+
+    if (!downloadedEntry) {
+      throw new BadRequestException(
+        `Unable to cache complete audio for "${resolvedTrack.title}" (${targetProvider})`,
+      );
+    }
+
+    const promoted = await buildDirectAsset({
+      track: resolvedTrack,
+      storageBackend: downloadedEntry.storageBackend as 'local_disk' | 'cloudflare_r2',
+      storagePurpose: 'hot_cache',
+      storageKey: downloadedEntry.storageKey,
+      hotCacheEntryId: downloadedEntry.id,
+      codec: downloadedEntry.codec,
+      container: downloadedEntry.container,
+    });
+    if (!promoted) {
+      throw new NotFoundException(
+        `Promoted Hot Cache asset missing for "${resolvedTrack.title}"`,
+      );
+    }
+    return promoted;
   }
 
   /**
@@ -3254,7 +3748,27 @@ export class RoomsPlaybackService {
     durationMs?: number;
   }> {
     if (provider === 'soundcloud' && this.soundcloudProvider) {
-      return this.soundcloudProvider.downloadAudioToFile(externalId, partPath);
+      const sc = await this.soundcloudProvider.downloadAudioToFile(externalId, partPath);
+      const detected = await detectAudioContainerFromFile(partPath);
+      if (!detected) {
+        throw new BadRequestException(
+          'SoundCloud download did not contain a recognized browser-compatible audio container.',
+        );
+      }
+      const finalExt = detected.ext;
+      const finalCodec = detected.codec ?? sc.codec ?? null;
+      const finalContainer = detected.container;
+      if (!isBrowserDirectPlayCompatible(finalExt, finalCodec)) {
+        throw new BadRequestException(
+          `SoundCloud downloaded format "${finalExt}" (${finalCodec || 'unknown'}) is not browser-compatible without transcoding.`,
+        );
+      }
+      return {
+        ...sc,
+        ext: finalExt,
+        codec: finalCodec,
+        container: finalContainer,
+      };
     }
     if (provider === 'deezer' && this.deezerProvider) {
       return this.deezerProvider.downloadPreviewToFile(externalId, partPath);
@@ -3263,7 +3777,7 @@ export class RoomsPlaybackService {
       await this.ytdlpRunner.execute(
         [
           '-f',
-          'bestaudio[ext=m4a]/bestaudio',
+          'bestaudio[ext=m4a][acodec^=mp4a]/bestaudio[ext=webm][acodec=opus]/bestaudio[ext=mp3]',
           '--no-playlist',
           '-o',
           partPath,
@@ -3271,8 +3785,92 @@ export class RoomsPlaybackService {
         ],
         { timeoutMs: 60_000 },
       );
-      return { ext: '.m4a', codec: 'aac' };
+      const detected = await detectAudioContainerFromFile(partPath);
+      if (!detected) {
+        throw new BadRequestException(
+          'YouTube download did not contain a recognized browser-compatible audio container.',
+        );
+      }
+      const finalExt = detected.ext;
+      const finalCodec = detected.codec ?? null;
+      if (!isBrowserDirectPlayCompatible(finalExt, finalCodec)) {
+        throw new BadRequestException(
+          `YouTube downloaded format "${finalExt}" (${finalCodec || 'unknown'}) is not browser-compatible without transcoding.`,
+        );
+      }
+      return {
+        ext: finalExt,
+        codec: finalCodec,
+        container: detected.container,
+      };
     }
+
+    const adapter = this.providerManager.getProvider(provider);
+    if (adapter && adapter.getCapabilities().canStream) {
+      const resolved = await this.providerManager.resolvePlayback(provider, externalId);
+      if (resolved?.uri && resolved.sourceType === 'url') {
+        const finalUrl = /^https?:\/\//i.test(resolved.uri) ? resolved.uri : null;
+        if (!finalUrl) {
+          throw new BadRequestException(`Unsupported URI for Hot Cache download (${provider})`);
+        }
+        await UrlValidator.validateUrl(finalUrl, [new URL(finalUrl).hostname]);
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 90_000);
+        try {
+          const response = await fetch(finalUrl, {
+            method: 'GET',
+            headers: resolved.headers,
+            signal: controller.signal,
+          });
+          if (!response.ok || !response.body) {
+            throw new BadRequestException(
+              `Provider "${provider}" returned HTTP ${response.status} during download`,
+            );
+          }
+          const writeStream = fs.createWriteStream(partPath);
+          const reader = response.body.getReader();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength > 0) {
+                if (!writeStream.write(Buffer.from(value))) {
+                  await new Promise<void>((res, rej) => {
+                    writeStream.once('drain', res);
+                    writeStream.once('error', rej);
+                  });
+                }
+              }
+            }
+          } finally {
+            writeStream.end();
+            await new Promise<void>((res) => writeStream.once('close', () => res()));
+          }
+        } finally {
+          clearTimeout(timeout);
+        }
+
+        const detected = await detectAudioContainerFromFile(partPath);
+        if (!detected) {
+          throw new BadRequestException(
+            `Provider "${provider}" did not return a recognized browser-compatible audio container.`,
+          );
+        }
+        if (!isBrowserDirectPlayCompatible(detected.ext, detected.codec)) {
+          throw new BadRequestException(
+            `Provider "${provider}" format "${detected.ext}" (${detected.codec || 'unknown'}) is not browser-compatible without transcoding.`,
+          );
+        }
+        return {
+          ext: detected.ext,
+          codec: detected.codec ?? null,
+          container: detected.container,
+          bitrateKbps: resolved.bitrateKbps ?? null,
+          durationMs: resolved.durationMs,
+        };
+      }
+    }
+
     throw new Error(`No Hot Cache downloader available for provider "${provider}"`);
   }
 

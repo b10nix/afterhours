@@ -118,6 +118,18 @@ export class HotCacheService implements OnModuleInit {
     return `hot-cache/audio/${cleanProvider}/${safeId}_${idHash}${cleanExt}`;
   }
 
+  public async getReadyEntryById(entryId: string): Promise<HotCacheEntry | null> {
+    if (!entryId || !this.cacheRepo || !this.isEnabled()) {
+      return null;
+    }
+    return this.cacheRepo.findOne({
+      where: {
+        id: entryId,
+        status: HotCacheStatus.Ready,
+      },
+    });
+  }
+
   public async getReadyEntry(
     provider: string,
     externalId: string,
@@ -309,6 +321,9 @@ export class HotCacheService implements OnModuleInit {
       });
 
       if (entry && entry.status === HotCacheStatus.Ready) {
+        if (this.activeStreamRegistry?.isProtected?.(entry.id) || this.activeStreamRegistry?.isActive?.(entry.id)) {
+          return entry;
+        }
         const provider = this.storageService!.getProvider(
           entry.storageBackend,
           'hot_cache',
@@ -428,7 +443,7 @@ export class HotCacheService implements OnModuleInit {
             .catch(() => {});
         }
 
-        await this.enforceQuota().catch((err) => {
+        await this.enforceQuota(entry.id).catch((err) => {
           this.logger.warn(`Hot Cache quota enforcement warning: ${err?.message}`);
         });
 
@@ -456,13 +471,14 @@ export class HotCacheService implements OnModuleInit {
     return this.cacheRepo.save(entry);
   }
 
-  public async enforceQuota(): Promise<EvictLruResult> {
+  public async enforceQuota(excludeEntryId?: string): Promise<EvictLruResult> {
     const vps = this.vpsSettingsService?.getActiveConfig();
     const maxGb = vps?.hot_cache?.hot_cache_max_gb ?? 25;
     const minFreeGb = vps?.hot_cache?.cache_min_free_disk_gb ?? 5;
     return this.evictLru({
       maxBytes: Math.max(0, maxGb) * 1024 * 1024 * 1024,
       minFreeDiskBytes: Math.max(0, minFreeGb) * 1024 * 1024 * 1024,
+      ...(excludeEntryId ? { excludeEntryIds: new Set([excludeEntryId]) } : {}),
     });
   }
 
@@ -474,6 +490,7 @@ export class HotCacheService implements OnModuleInit {
   public async evictLru(options: {
     maxBytes: number;
     minFreeDiskBytes?: number;
+    excludeEntryIds?: Set<string>;
   }): Promise<EvictLruResult> {
     if (!this.cacheRepo || !this.storageService) {
       return { evictedCount: 0, freedBytes: 0 };
@@ -537,6 +554,7 @@ export class HotCacheService implements OnModuleInit {
     for (const candidate of readyEntries) {
       if (bytesToFree <= 0) break;
       if (candidate.pinned) continue;
+      if (options.excludeEntryIds?.has(candidate.id)) continue;
       if (protectedIds.has(candidate.id)) continue;
       if (
         this.activeStreamRegistry?.isProtected?.(candidate.id) ||

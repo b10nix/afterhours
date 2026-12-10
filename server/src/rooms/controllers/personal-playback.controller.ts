@@ -2,17 +2,23 @@ import {
   Body,
   Controller,
   Get,
+  Head,
+  Headers,
   HttpCode,
   HttpStatus,
   Post,
+  Query,
+  Res,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import type { FastifyReply } from 'fastify';
 import { CurrentUser } from '../../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
 import { PersonalPlayback, User } from '../../database/entities';
+import { parseHttpByteRange } from '../../storage/http-range.util';
 import { PersonalPlaybackService } from '../services/personal-playback.service';
-import { IsNumber, IsOptional, IsString } from 'class-validator';
+import { IsNumber, IsOptional, IsString, Min } from 'class-validator';
 import { SeekPlaybackDto } from '../dto/playback-play.dto';
 
 export class StartPersonalPlaybackDto {
@@ -53,6 +59,13 @@ export class StartPersonalPlaybackDto {
   durationMs?: number;
 }
 
+export class PausePersonalPlaybackDto {
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  positionMs?: number;
+}
+
 @ApiTags('Personal Playback')
 @ApiBearerAuth()
 @Controller('me/playback')
@@ -88,8 +101,9 @@ export class PersonalPlaybackController {
   @ApiResponse({ status: 200, description: 'Personal playback paused successfully' })
   public async pausePlayback(
     @CurrentUser() user: User,
+    @Body() dto?: PausePersonalPlaybackDto,
   ): Promise<PersonalPlayback> {
-    return this.personalPlaybackService.pausePlayback(user.id);
+    return this.personalPlaybackService.pausePlayback(user.id, dto?.positionMs);
   }
 
   @Post('resume')
@@ -131,5 +145,117 @@ export class PersonalPlaybackController {
     @CurrentUser() user: User,
   ): Promise<PersonalPlayback | null> {
     return this.personalPlaybackService.getPlayback(user.id);
+  }
+
+  @Head('stream')
+  @ApiOperation({ summary: 'Inspect authenticated Personal Direct Play HTTP Range stream headers' })
+  public async headDirectStream(
+    @CurrentUser() user: User,
+    @Res() reply: FastifyReply,
+    @Headers('range') rangeHeader?: string,
+    @Query('trackId') trackId?: string,
+  ): Promise<void> {
+    await this.handleDirectStream(user.id, reply, rangeHeader, trackId, true);
+  }
+
+  @Get('stream')
+  @ApiOperation({ summary: 'Stream authenticated Personal Direct Play audio via HTTP Range (200/206/416)' })
+  public async getDirectStream(
+    @CurrentUser() user: User,
+    @Res() reply: FastifyReply,
+    @Headers('range') rangeHeader?: string,
+    @Query('trackId') trackId?: string,
+  ): Promise<void> {
+    await this.handleDirectStream(user.id, reply, rangeHeader, trackId, false);
+  }
+
+  private async handleDirectStream(
+    userId: string,
+    reply: FastifyReply,
+    rangeHeader: string | undefined,
+    trackId: string | undefined,
+    isHead: boolean,
+  ): Promise<void> {
+    const opened = await this.personalPlaybackService.openPersonalDirectStream(userId, trackId);
+    const { asset, storageProvider, sizeBytes, releaseRef } = opened;
+
+    try {
+      const parsed = parseHttpByteRange(rangeHeader, sizeBytes);
+
+      reply.header('Accept-Ranges', 'bytes');
+      reply.header('Content-Type', asset.mimeType);
+      reply.header('Cache-Control', 'private, no-store');
+      reply.header('X-Content-Type-Options', 'nosniff');
+      reply.header('ETag', asset.etag);
+
+      if (parsed.kind === 'unsatisfiable') {
+        releaseRef();
+        reply.code(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE);
+        reply.header('Content-Range', parsed.contentRange);
+        reply.send('');
+        return;
+      }
+
+      if (parsed.kind === 'partial') {
+        reply.code(HttpStatus.PARTIAL_CONTENT);
+        reply.header('Content-Range', parsed.contentRange);
+        reply.header('Content-Length', String(parsed.contentLength));
+      } else {
+        reply.code(HttpStatus.OK);
+        reply.header('Content-Length', String(parsed.contentLength));
+      }
+
+      if (isHead || sizeBytes === 0) {
+        releaseRef();
+        reply.send('');
+        return;
+      }
+
+      const abortController = new AbortController();
+      const stream = await storageProvider.readStream(asset.storageKey, {
+        ...(parsed.kind === 'partial'
+          ? { start: parsed.start, end: parsed.end }
+          : {}),
+        abortSignal: abortController.signal,
+      });
+
+      const rawResponse = (
+        reply as unknown as {
+          raw?: { once?: (ev: string, fn: () => void) => void; off?: (ev: string, fn: () => void) => void; writableEnded?: boolean };
+        }
+      ).raw;
+
+      const cleanup = () => {
+        if (!abortController.signal.aborted) {
+          abortController.abort();
+        }
+        const destroyable = stream as unknown as { destroyed?: boolean; destroy?: () => void };
+        if (!destroyable.destroyed && typeof destroyable.destroy === 'function') {
+          destroyable.destroy();
+        }
+        rawResponse?.off?.('close', cleanup);
+        releaseRef();
+      };
+
+      rawResponse?.once?.('close', cleanup);
+      stream.once('end', cleanup);
+      stream.once('close', cleanup);
+      stream.once('error', () => {
+        cleanup();
+        if (!rawResponse?.writableEnded) {
+          try {
+            reply.code(HttpStatus.INTERNAL_SERVER_ERROR);
+            reply.send('');
+          } catch {
+            // Response may already be closed
+          }
+        }
+      });
+
+      reply.send(stream);
+    } catch (err) {
+      releaseRef();
+      throw err;
+    }
   }
 }

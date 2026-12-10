@@ -80,6 +80,8 @@ function isCanonicalUuid(id?: string | null): boolean {
 
 let activeRequestId = 0;
 let activeSelectionIntentId = 0;
+let activeTwinHandoffId = 0;
+let twinHandoffTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingTrackSelection: {
   playbackGeneration: number;
   trackId: string;
@@ -103,6 +105,14 @@ let lastJamTelemetryUpdateMs = 0;
 const JAM_DRIFT_CHECK_INTERVAL_MS = 500;
 const JAM_RESYNC_COOLDOWN_MS = 8000;
 const JAM_MAX_CONSECUTIVE_RESYNCS = 3;
+const TWIN_STAGING_TIMEOUT_MS = 15000;
+
+function clearTwinHandoffTimer(): void {
+  if (twinHandoffTimer) {
+    clearTimeout(twinHandoffTimer);
+    twinHandoffTimer = null;
+  }
+}
 
 function ensureJamSyncBindings(): void {
   if (jamSyncBindingsInitialized) return;
@@ -134,6 +144,17 @@ function ensureJamSyncBindings(): void {
       return;
     }
     roomSocket.sendStreamReady(room.id, transitionId, generation);
+  });
+
+  audioEngine.onDirectEnded?.((endedGen) => {
+    if (getActiveRoomContext()) return;
+    if (endedGen !== usePlayerStore.getState().playbackGeneration) return;
+    const nextTrack = useQueueStore.getState().nextTrack();
+    if (nextTrack) {
+      void playbackService.playTrack(nextTrack);
+    } else {
+      usePlayerStore.getState().setPlaybackState('idle', endedGen);
+    }
   });
 
   audioEngine.onNativeFallback?.(() => {
@@ -436,6 +457,8 @@ export const playbackService = {
     const activeRoom = useRoomStore.getState().room;
     activeRequestId += 1;
     activeSelectionIntentId += 1;
+    activeTwinHandoffId += 1;
+    clearTwinHandoffTimer();
     pendingTrackSelection = null;
     lastPreparedTransitionKey = null;
     lastPersonalServerGen = 0;
@@ -469,6 +492,8 @@ export const playbackService = {
   handleJamTerminated(reasonMessage: string): void {
     activeRequestId += 1;
     activeSelectionIntentId += 1;
+    activeTwinHandoffId += 1;
+    clearTwinHandoffTimer();
     pendingTrackSelection = null;
     lastPreparedTransitionKey = null;
     lastPersonalServerGen = 0;
@@ -763,7 +788,37 @@ export const playbackService = {
       }
     };
 
+    const isStagingPersonalToTwin = Boolean(audioEngine.isStagingTwinFromPersonal?.());
+
     if (!normalizedPayload.isPlaying) {
+      if (isStagingPersonalToTwin) {
+        if (effectiveReason === 'error' || effectiveStatus === 'error') {
+          audioEngine.abortSeamlessTwinStaging(
+            normalizedPayload.error || 'Twin playback preparation failed',
+          );
+          return true;
+        }
+        if (
+          effectiveStatus === 'loading' ||
+          effectiveStatus === 'resolving' ||
+          effectiveStatus === 'buffering'
+        ) {
+          const basePosSec = Math.max(0, (normalizedPayload.basePositionMs ?? 0) / 1000);
+          const transitionId =
+            normalizedPayload.transitionId || `gen-${normalizedPayload.streamGeneration}`;
+          const key = `${transitionId}:${normalizedPayload.streamGeneration}`;
+          if (lastPreparedTransitionKey !== key) {
+            lastPreparedTransitionKey = key;
+            void audioEngine.prepareJamTransition({
+              transitionId,
+              generation: normalizedPayload.streamGeneration,
+              basePositionSec: basePosSec,
+            });
+          }
+        }
+        return true;
+      }
+
       stopJamDriftMonitor();
       audioEngine.setJamModeSyncActive(true);
       usePlayerStore.getState().setAutoplayBlocked(false);
@@ -874,6 +929,49 @@ export const playbackService = {
     }
 
     // Playing / Scheduled synchronized start state
+    if (isStagingPersonalToTwin) {
+      const basePositionMs = Math.max(0, normalizedPayload.basePositionMs ?? 0);
+      const basePositionSec = basePositionMs / 1000;
+      const serverStartAtMs =
+        typeof normalizedPayload.startAtServerMs === 'number'
+          ? normalizedPayload.startAtServerMs
+          : normalizedPayload.startedAt
+            ? new Date(normalizedPayload.startedAt).getTime()
+            : undefined;
+      if (typeof normalizedPayload.startAtServerMs === 'number') {
+        const serverNowMs = roomSocket.getServerNowMs();
+        const expectedPosSec = computeExpectedJamPositionSec({
+          basePositionMs,
+          startAtServerMs: normalizedPayload.startAtServerMs,
+          serverNowMs,
+          playbackRate: normalizedPayload.playbackRate ?? 1.0,
+          durationSec,
+        });
+        void audioEngine.scheduleJamStart({
+          transitionId: normalizedPayload.transitionId,
+          generation: normalizedPayload.streamGeneration,
+          basePositionSec,
+          expectedPositionSec: expectedPosSec,
+          startAtServerMs: normalizedPayload.startAtServerMs,
+          getServerNowMs: () => roomSocket.getServerNowMs(),
+        });
+        startJamDriftMonitor();
+        return true;
+      }
+      // Without startAtServerMs, only cut over once MSE has buffered playable init+media
+      const mse = audioEngine.getMsePlayer();
+      const ranges = mse?.getBufferedRanges?.() ?? [];
+      const hasMedia = Boolean(mse?.hasInit?.() && ranges.length > 0 && ranges[ranges.length - 1][1] > ranges[0][0]);
+      if (hasMedia) {
+        audioEngine.setBasePosition(basePositionSec);
+        void audioEngine.play();
+        if (serverStartAtMs && Number.isFinite(serverStartAtMs)) {
+          startJamDriftMonitor();
+        }
+      }
+      return true;
+    }
+
     usePlayerStore.getState().setPlaybackError(null);
     audioEngine.setIsDevStream(normalizedPayload.sourceId === 'development-sine');
     audioEngine.setJamModeSyncActive(true);
@@ -1024,9 +1122,14 @@ export const playbackService = {
           playerState.playbackState === 'loading' ||
           playerState.playbackState === 'buffering' ||
           playerState.playbackState === 'resolving';
+        const isDirectPersonal = audioEngine.isUsingDirectPersonalTransport();
+        const livePlayheadSec = isDirectPersonal
+          ? audioEngine.getCurrentTimeSec()
+          : playerState.telemetry.currentPlayheadSec || 0;
 
         handoffPayload = {
           transferPersonalPlayback: true,
+          deferPersonalStop: isDirectPersonal && isPlayingPersonal,
           trackId: isUuidTrack ? trackUuid : undefined,
           provider: t.provider || undefined,
           externalId: t.externalId || undefined,
@@ -1035,7 +1138,7 @@ export const playbackService = {
           albumTitle: t.album,
           coverUrl: t.artworkUrl,
           durationMs: t.durationSec ? t.durationSec * 1000 : undefined,
-          positionMs: Math.max(0, Math.round((playerState.telemetry.currentPlayheadSec || 0) * 1000)),
+          positionMs: Math.max(0, Math.round(livePlayheadSec * 1000)),
           isPlaying: isPlayingPersonal,
           queue: mappedQueue,
         };
@@ -1044,6 +1147,7 @@ export const playbackService = {
       }
     }
 
+    const directActiveAtStart = audioEngine.isUsingDirectPersonalTransport();
     const newRoom = await roomsApi.createRoom({
       ...dto,
       title: (dto.title || '').trim() || 'Twin Session',
@@ -1059,35 +1163,115 @@ export const playbackService = {
     // Update client room context immediately
     lastPreparedTransitionKey = null;
     stopJamDriftMonitor();
-    roomStore.setRoom(newRoom);
-    roomStore.setJoined(true);
-    uiStore.setActiveRoom(newRoom.id, newRoom.title);
 
     if (handoffStatus === 'playing') {
       const targetSec = (newRoom.handoffResult?.basePositionMs ?? 0) / 1000;
       const pbTrack = newRoom.playback?.track;
       const current = playerState.currentTrack;
-      audioEngine.setJamModeSyncActive(true);
-      audioEngine.clearGenerationGate?.();
-      audioEngine.setTrackMetadata({
-        id: pbTrack?.id || newRoom.playback?.trackId || current?.id,
-        trackId: pbTrack?.id || newRoom.playback?.trackId || current?.trackId,
-        title: pbTrack?.title || current?.title || 'Room Track',
-        artist: pbTrack?.artistName || pbTrack?.artist?.name || current?.artist || 'Unknown Artist',
-        album: pbTrack?.albumTitle || pbTrack?.album?.title || current?.album || newRoom.title,
-        artworkUrl: pbTrack?.coverUrl || current?.artworkUrl,
-        durationSec: pbTrack?.durationMs ? Math.round(pbTrack.durationMs / 1000) : current?.durationSec,
-        isLiveStream: false,
-        provider: pbTrack?.externalProvider || current?.provider,
-        externalId: pbTrack?.externalId || current?.externalId,
-      });
-      const handoffGen = usePlayerStore.getState().playbackGeneration;
-      audioEngine.setClientPlaybackGeneration(handoffGen);
-      playerState.updateTelemetry({ currentPlayheadSec: targetSec }, handoffGen);
-      void audioEngine.prepareTransition(targetSec, true);
-      playerState.setPlaybackState('buffering', handoffGen);
-      await roomSocket.joinRoom(newRoom.id, { autoPlay: true, preserveTransition: true });
+
+      if (directActiveAtStart && audioEngine.isUsingDirectPersonalTransport()) {
+        // Keep Personal Direct Play audio playing seamlessly while Twin WS + FFmpeg + MSE prepares.
+        ensureJamSyncBindings();
+        const handoffId = ++activeTwinHandoffId;
+        clearTwinHandoffTimer();
+
+        const handleStagingAbort = (reason: string) => {
+          clearTwinHandoffTimer();
+          if (handoffId !== activeTwinHandoffId) return;
+          roomSocket.leaveRoom();
+          void roomsApi.leaveRoom(newRoom.id).catch(() => {});
+          useRoomStore.getState().reset();
+          useUiStore.getState().setActiveRoom(null);
+          useUiStore.getState().addToast({
+            type: 'error',
+            message: reason || 'Could not prepare Twin playback; keeping Personal playback active.',
+          });
+        };
+
+        audioEngine.beginSeamlessTwinStaging({
+          onCommitted: () => {
+            clearTwinHandoffTimer();
+            if (handoffId !== activeTwinHandoffId) return;
+            const latestPb = useRoomStore.getState().playbackState;
+            const nextMeta = {
+              id: latestPb?.trackId || pbTrack?.id || newRoom.playback?.trackId || current?.id,
+              trackId: latestPb?.trackId || pbTrack?.id || newRoom.playback?.trackId || current?.trackId,
+              title: latestPb?.track?.title || pbTrack?.title || current?.title || 'Room Track',
+              artist:
+                latestPb?.track?.artistName ||
+                latestPb?.track?.artist ||
+                pbTrack?.artistName ||
+                pbTrack?.artist?.name ||
+                current?.artist ||
+                'Unknown Artist',
+              album:
+                latestPb?.track?.albumTitle ||
+                latestPb?.track?.album ||
+                pbTrack?.albumTitle ||
+                pbTrack?.album?.title ||
+                current?.album ||
+                newRoom.title,
+              artworkUrl: latestPb?.track?.coverUrl || pbTrack?.coverUrl || current?.artworkUrl,
+              durationSec: latestPb?.track?.durationMs
+                ? Math.round(latestPb.track.durationMs / 1000)
+                : pbTrack?.durationMs
+                  ? Math.round(pbTrack.durationMs / 1000)
+                  : current?.durationSec,
+              isLiveStream: false,
+              provider: latestPb?.track?.externalProvider || pbTrack?.externalProvider || current?.provider,
+              externalId: latestPb?.track?.externalId || pbTrack?.externalId || current?.externalId,
+            };
+            audioEngine.setTrackMetadata(nextMeta);
+            usePlayerStore.getState().setPlaybackState('playing');
+            void personalPlaybackApi.stopPlayback().catch(() => {});
+          },
+          onAborted: handleStagingAbort,
+        });
+
+        twinHandoffTimer = setTimeout(() => {
+          twinHandoffTimer = null;
+          if (audioEngine.isStagingTwinFromPersonal()) {
+            audioEngine.abortSeamlessTwinStaging(
+              'Twin playback preparation timed out; keeping Personal playback active.',
+            );
+          }
+        }, TWIN_STAGING_TIMEOUT_MS);
+
+        roomStore.setRoom(newRoom);
+        roomStore.setJoined(true);
+        uiStore.setActiveRoom(newRoom.id, newRoom.title);
+        audioEngine.clearGenerationGate?.();
+        void audioEngine.prepareTransition(targetSec, true);
+        await roomSocket.joinRoom(newRoom.id, { autoPlay: true, preserveTransition: true });
+      } else {
+        roomStore.setRoom(newRoom);
+        roomStore.setJoined(true);
+        uiStore.setActiveRoom(newRoom.id, newRoom.title);
+        audioEngine.setJamModeSyncActive(true);
+        audioEngine.clearGenerationGate?.();
+        audioEngine.setTrackMetadata({
+          id: pbTrack?.id || newRoom.playback?.trackId || current?.id,
+          trackId: pbTrack?.id || newRoom.playback?.trackId || current?.trackId,
+          title: pbTrack?.title || current?.title || 'Room Track',
+          artist: pbTrack?.artistName || pbTrack?.artist?.name || current?.artist || 'Unknown Artist',
+          album: pbTrack?.albumTitle || pbTrack?.album?.title || current?.album || newRoom.title,
+          artworkUrl: pbTrack?.coverUrl || current?.artworkUrl,
+          durationSec: pbTrack?.durationMs ? Math.round(pbTrack.durationMs / 1000) : current?.durationSec,
+          isLiveStream: false,
+          provider: pbTrack?.externalProvider || current?.provider,
+          externalId: pbTrack?.externalId || current?.externalId,
+        });
+        const handoffGen = usePlayerStore.getState().playbackGeneration;
+        audioEngine.setClientPlaybackGeneration(handoffGen);
+        playerState.updateTelemetry({ currentPlayheadSec: targetSec }, handoffGen);
+        void audioEngine.prepareTransition(targetSec, true);
+        playerState.setPlaybackState('buffering', handoffGen);
+        await roomSocket.joinRoom(newRoom.id, { autoPlay: true, preserveTransition: true });
+      }
     } else if (handoffStatus === 'paused') {
+      roomStore.setRoom(newRoom);
+      roomStore.setJoined(true);
+      uiStore.setActiveRoom(newRoom.id, newRoom.title);
       const targetSec = (newRoom.handoffResult?.basePositionMs ?? 0) / 1000;
       const pbTrack = newRoom.playback?.track;
       const current = playerState.currentTrack;
@@ -1110,6 +1294,17 @@ export const playbackService = {
       playerState.setPlaybackState('paused');
       await roomSocket.joinRoom(newRoom.id, { autoPlay: false, preserveTransition: true });
     } else if (handoffStatus === 'failed') {
+      if (directActiveAtStart && audioEngine.isUsingDirectPersonalTransport()) {
+        // Keep active Personal Direct Play uninterrupted if Twin handoff fails
+        uiStore.addToast({
+          type: 'error',
+          message: newRoom.handoffResult?.error || 'Could not hand off playback to Twin; continuing Personal playback.',
+        });
+        return newRoom;
+      }
+      roomStore.setRoom(newRoom);
+      roomStore.setJoined(true);
+      uiStore.setActiveRoom(newRoom.id, newRoom.title);
       // Handoff failed gracefully: enter room cleanly without indefinite buffering and notify clearly
       audioEngine.resetSession(false);
       playerState.setPlaybackState('idle');
@@ -1119,6 +1314,9 @@ export const playbackService = {
         message: newRoom.handoffResult?.error || 'Could not hand off playback to the room; room started idle.',
       });
     } else {
+      roomStore.setRoom(newRoom);
+      roomStore.setJoined(true);
+      uiStore.setActiveRoom(newRoom.id, newRoom.title);
       // Empty / idle personal player -> room starts cleanly idle with zero buffering spinner
       playerState.reset();
       audioEngine.resetSession(false, usePlayerStore.getState().playbackGeneration);
@@ -1228,7 +1426,7 @@ export const playbackService = {
     track: PlayableTrack,
     _navigate?: (path: string) => void,
     queueContext?: PlayableTrack[],
-    options?: { forceReplaceRoom?: boolean },
+    _options?: { forceReplaceRoom?: boolean },
   ): Promise<boolean> {
     const t0 = performance.now();
     const requestId = ++activeRequestId;
@@ -1308,19 +1506,6 @@ export const playbackService = {
 
     const roomCtx = getActiveRoomContext() || initialRoomCtx;
 
-    // Room Mode Track Selection Rule (2.5):
-    // - Non-host members always add tracks to the collaborative room queue (never replace active audio)
-    // - Host selecting from Discover/Search/Library while a track is already playing queues instead of interrupting,
-    //   unless explicitly forced from FullPlayer Up Next / empty room
-    const playerSnapshot = usePlayerStore.getState();
-    const roomHasActiveTrack =
-      Boolean(playerSnapshot.currentTrack) &&
-      !['idle', 'stopped', 'ended', 'error'].includes(playerSnapshot.playbackState);
-
-    if (roomCtx && roomHasActiveTrack && !options?.forceReplaceRoom) {
-      return this.addToQueue(track, roomCtx.room.id);
-    }
-
     // 4. Create new client track-selection generation & reset UI progress/buffer/seeking atomically [T1]
     const trackMeta = {
       id: track.id,
@@ -1349,11 +1534,19 @@ export const playbackService = {
       awaitingStreamConfirmation: true,
     };
 
+    // Clear any in-flight Twin staging when user explicitly picks a new track
+    activeTwinHandoffId += 1;
+    clearTwinHandoffTimer();
+
     // Stop previous audio immediately, clear buffers, and bind client generation to audio engine
     stopJamDriftMonitor();
     audioEngine.setClientPlaybackGeneration(playbackGen);
     audioEngine.setJamModeSyncActive(Boolean(roomCtx));
-    void audioEngine.prepareTransition(0, !roomCtx, playbackGen);
+    if (roomCtx) {
+      void audioEngine.prepareTransition(0, false, playbackGen);
+    } else {
+      audioEngine.stop({ preservePlaybackState: true });
+    }
     audioEngine.setIsDevStream(false);
     audioEngine.setTrackMetadata(trackMeta);
     console.log(`[PlaybackService] [T1] Selection acknowledged in UI at +${Math.round(performance.now() - t0)}ms`);
@@ -1405,7 +1598,7 @@ export const playbackService = {
 
     const revForPlay = roomCtx ? getJamRevisionForMutation(roomCtx.room.id) : undefined;
     const isExternal = !isCanonicalUuid(track.id) && Boolean(track.provider && track.externalId);
-    const playbackPayload = isExternal
+    const basePayload = isExternal
       ? {
           provider: track.provider || undefined,
           externalId: track.externalId || undefined,
@@ -1414,12 +1607,17 @@ export const playbackService = {
           albumTitle,
           coverUrl: track.coverUrl || track.artworkUrl || undefined,
           durationMs: track.durationMs || (durationSec ? durationSec * 1000 : undefined),
-          ...(revForPlay ? { expectedRevision: revForPlay } : {}),
         }
       : {
           trackId: track.id,
-          ...(revForPlay ? { expectedRevision: revForPlay } : {}),
         };
+    const playbackPayload = roomCtx
+      ? {
+          ...basePayload,
+          seekPositionMs: 0,
+          ...(revForPlay ? { expectedRevision: revForPlay } : {}),
+        }
+      : basePayload;
 
     // Case A: Collaborative Room Mode (across Room, Discover, Search, Library while joined)
     if (roomCtx) {
@@ -1480,6 +1678,7 @@ export const playbackService = {
     // Case B: Default Personal / Solo Listening Mode (only when not in a Room)
     stopJamDriftMonitor();
     audioEngine.setJamModeSyncActive(false);
+    ensureJamSyncBindings();
     const prePlayPersonalDbGen = lastPersonalServerGen;
     if (prePlayPersonalDbGen > 0) {
       minPersonalServerGen = Math.max(minPersonalServerGen, prePlayPersonalDbGen + 1);
@@ -1502,16 +1701,37 @@ export const playbackService = {
 
       this.recordPersonalServerGeneration(started?.streamGeneration, { syncFloor: true });
 
-      await roomSocket.joinPersonalSession(currentUser.id);
-
-      if (
-        requestId !== activeRequestId ||
-        playbackGen !== usePlayerStore.getState().playbackGeneration
-      ) {
-        return false;
-      }
-      if (pendingTrackSelection?.playbackGeneration === playbackGen) {
-        pendingTrackSelection.inFlight = false;
+      if (started?.transportMode === 'direct' && started?.streamUrl) {
+        if (roomSocket.isPersonal()) {
+          roomSocket.leaveRoom();
+        }
+        await audioEngine.startDirectPlayback({
+          streamUrl: started.streamUrl,
+          startPositionSec: (started.basePositionMs || 0) / 1000,
+          clientGeneration: playbackGen,
+        });
+        if (
+          requestId !== activeRequestId ||
+          playbackGen !== usePlayerStore.getState().playbackGeneration
+        ) {
+          return false;
+        }
+        if (pendingTrackSelection?.playbackGeneration === playbackGen) {
+          pendingTrackSelection.inFlight = false;
+          pendingTrackSelection.awaitingStreamConfirmation = false;
+        }
+      } else {
+        void audioEngine.prepareTransition(0, true, playbackGen);
+        await roomSocket.joinPersonalSession(currentUser.id);
+        if (
+          requestId !== activeRequestId ||
+          playbackGen !== usePlayerStore.getState().playbackGeneration
+        ) {
+          return false;
+        }
+        if (pendingTrackSelection?.playbackGeneration === playbackGen) {
+          pendingTrackSelection.inFlight = false;
+        }
       }
 
       console.log(`[PlaybackService] Personal playback connected at +${Math.round(performance.now() - t0)}ms`);
@@ -1873,7 +2093,36 @@ export const playbackService = {
       }
     }
 
-    // In personal listening mode, use dedicated seek endpoint
+    // In personal listening mode, use dedicated seek endpoint (or direct HTMLAudio seek for Direct Play)
+    if (audioEngine.isUsingDirectPersonalTransport()) {
+      try {
+        usePlayerStore.getState().setSeeking(true, currentGen);
+        usePlayerStore.getState().updateTelemetry(
+          {
+            currentPlayheadSec: safeTargetSec,
+            driftSec: 0,
+          },
+          currentGen,
+        );
+        audioEngine.seekDirect(safeTargetSec);
+        const seeked = await personalPlaybackApi.seekPlayback(targetMs);
+        if (currentGen === usePlayerStore.getState().playbackGeneration) {
+          this.recordPersonalServerGeneration(seeked?.streamGeneration, { syncFloor: true });
+          usePlayerStore.getState().setSeeking(false, currentGen);
+        }
+        return true;
+      } catch (err: any) {
+        usePlayerStore.getState().setSeeking(false, currentGen);
+        if (currentGen === usePlayerStore.getState().playbackGeneration) {
+          usePlayerStore.getState().updateTelemetry({ currentPlayheadSec: preSeekPlayheadSec }, currentGen);
+          const msg = extractApiErrorMessage(err, 'Failed to seek playback.');
+          useUiStore.getState().addToast({ type: 'error', message: msg });
+        }
+        console.warn('[PlaybackService] Direct personal seek failed:', err);
+        return false;
+      }
+    }
+
     const preSeekDbGen = lastPersonalServerGen;
     if (preSeekDbGen > 0) {
       minPersonalServerGen = Math.max(minPersonalServerGen, preSeekDbGen + 1);
@@ -1890,11 +2139,25 @@ export const playbackService = {
         },
         currentGen,
       );
-      void audioEngine.prepareTransition(safeTargetSec, true, currentGen);
-      usePlayerStore.getState().setPlaybackState('buffering', currentGen);
       const seeked = await personalPlaybackApi.seekPlayback(targetMs);
-      if (currentGen === usePlayerStore.getState().playbackGeneration) {
-        this.recordPersonalServerGeneration(seeked?.streamGeneration, { syncFloor: true });
+      if (currentGen !== usePlayerStore.getState().playbackGeneration) return false;
+      this.recordPersonalServerGeneration(seeked?.streamGeneration, { syncFloor: true });
+      if (seeked?.transportMode === 'direct' && seeked?.streamUrl) {
+        if (roomSocket.isPersonal()) {
+          roomSocket.leaveRoom();
+        }
+        await audioEngine.startDirectPlayback({
+          streamUrl: seeked.streamUrl,
+          startPositionSec: (seeked.basePositionMs ?? targetMs) / 1000,
+          clientGeneration: currentGen,
+          shouldPlay: true,
+        });
+        if (currentGen === usePlayerStore.getState().playbackGeneration) {
+          usePlayerStore.getState().setSeeking(false, currentGen);
+        }
+      } else {
+        void audioEngine.prepareTransition(safeTargetSec, true, currentGen);
+        usePlayerStore.getState().setPlaybackState('buffering', currentGen);
       }
       return true;
     } catch (err: any) {
@@ -2424,6 +2687,40 @@ export const playbackService = {
     }
 
     if (currentUser) {
+      if (audioEngine.isUsingDirectPersonalTransport()) {
+        try {
+          if (isPlaying || isActiveBuffering) {
+            activeRequestId += 1;
+            const currentPosMs = Math.max(0, Math.round(audioEngine.getCurrentTimeSec() * 1000));
+            audioEngine.pause();
+            usePlayerStore.getState().setPlaybackState('paused', currentGen);
+            const paused = await personalPlaybackApi.pausePlayback(currentPosMs).catch(() => null);
+            if (currentGen === usePlayerStore.getState().playbackGeneration) {
+              this.recordPersonalServerGeneration(paused?.streamGeneration);
+            }
+          } else if (playbackState === 'paused') {
+            await audioEngine.resumeDirect();
+            usePlayerStore.getState().setPlaybackState('playing', currentGen);
+            const resumed = await personalPlaybackApi.resumePlayback();
+            if (currentGen === usePlayerStore.getState().playbackGeneration) {
+              this.recordPersonalServerGeneration(resumed?.streamGeneration, { syncFloor: true });
+            }
+          } else if (currentTrack) {
+            const targetId = currentTrack.trackId || currentTrack.id;
+            if (targetId) {
+              await this.playTrack({ ...currentTrack, id: targetId });
+            }
+          }
+        } catch (err: any) {
+          if (currentGen !== usePlayerStore.getState().playbackGeneration) return;
+          const msg = extractApiErrorMessage(err, 'Playback action failed.');
+          usePlayerStore.getState().setPlaybackError(msg, currentGen);
+          usePlayerStore.getState().setPlaybackState('error', currentGen);
+          useUiStore.getState().addToast({ type: 'error', message: msg });
+        }
+        return;
+      }
+
       const preResumeDbGen = lastPersonalServerGen;
       try {
         if (isPlaying || isActiveBuffering) {
@@ -2439,11 +2736,22 @@ export const playbackService = {
             minPersonalServerGen = Math.max(minPersonalServerGen, preResumeDbGen + 1);
           }
           const resumePosSec = usePlayerStore.getState().telemetry.currentPlayheadSec || 0;
-          void audioEngine.prepareTransition(resumePosSec, true, currentGen);
           usePlayerStore.getState().setPlaybackState('buffering', currentGen);
           const resumed = await personalPlaybackApi.resumePlayback();
-          if (currentGen === usePlayerStore.getState().playbackGeneration) {
-            this.recordPersonalServerGeneration(resumed?.streamGeneration, { syncFloor: true });
+          if (currentGen !== usePlayerStore.getState().playbackGeneration) return;
+          this.recordPersonalServerGeneration(resumed?.streamGeneration, { syncFloor: true });
+          if (resumed?.transportMode === 'direct' && resumed?.streamUrl) {
+            if (roomSocket.isPersonal()) {
+              roomSocket.leaveRoom();
+            }
+            await audioEngine.startDirectPlayback({
+              streamUrl: resumed.streamUrl,
+              startPositionSec: (resumed.basePositionMs ?? Math.round(resumePosSec * 1000)) / 1000,
+              clientGeneration: currentGen,
+              shouldPlay: true,
+            });
+          } else {
+            void audioEngine.prepareTransition(resumePosSec, true, currentGen);
           }
         } else if (currentTrack) {
           const targetId = currentTrack.trackId || currentTrack.id;
@@ -2451,17 +2759,31 @@ export const playbackService = {
             minPersonalServerGen = Math.max(minPersonalServerGen, preResumeDbGen + 1);
           }
           const resumePosSec = usePlayerStore.getState().telemetry.currentPlayheadSec || 0;
-          void audioEngine.prepareTransition(resumePosSec, true, currentGen);
           const resumed = await personalPlaybackApi.resumePlayback().catch(async () => {
             if (currentGen !== usePlayerStore.getState().playbackGeneration) return null;
             if (targetId) {
-              void audioEngine.prepareTransition(0, true, currentGen);
               return personalPlaybackApi.startPlayback(targetId);
             }
             return null;
           });
-          if (currentGen === usePlayerStore.getState().playbackGeneration) {
-            this.recordPersonalServerGeneration(resumed?.streamGeneration, { syncFloor: true });
+          if (currentGen !== usePlayerStore.getState().playbackGeneration) return;
+          this.recordPersonalServerGeneration(resumed?.streamGeneration, { syncFloor: true });
+          if (resumed?.transportMode === 'direct' && resumed?.streamUrl) {
+            if (roomSocket.isPersonal()) {
+              roomSocket.leaveRoom();
+            }
+            await audioEngine.startDirectPlayback({
+              streamUrl: resumed.streamUrl,
+              startPositionSec: (resumed.basePositionMs ?? Math.round(resumePosSec * 1000)) / 1000,
+              clientGeneration: currentGen,
+              shouldPlay: true,
+            });
+          } else if (resumed) {
+            const startPos =
+              typeof resumed.basePositionMs === 'number'
+                ? resumed.basePositionMs / 1000
+                : resumePosSec;
+            void audioEngine.prepareTransition(startPos, true, currentGen);
           }
         }
       } catch (err: any) {

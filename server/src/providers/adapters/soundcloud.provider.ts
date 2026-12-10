@@ -504,7 +504,13 @@ export class SoundCloudProvider implements IMusicProvider {
   }> {
     const targetUrl = buildSoundCloudTrackUrl(externalId);
     const infoOut = await this.runYtdlp(
-      ['--dump-json', '-f', 'bestaudio[ext=m4a]/bestaudio', '--no-playlist', targetUrl],
+      [
+        '--dump-json',
+        '-f',
+        'bestaudio[protocol^=http][ext=m4a]/bestaudio[protocol^=http][ext=mp3]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio',
+        '--no-playlist',
+        targetUrl,
+      ],
       this.resolveTimeoutMs,
     );
     const [raw] = parseSoundCloudJsonLines(infoOut);
@@ -514,7 +520,14 @@ export class SoundCloudProvider implements IMusicProvider {
 
     const selected = selectBestSoundCloudFormat(raw);
     await this.runYtdlp(
-      ['-f', 'bestaudio[ext=m4a]/bestaudio', '--no-playlist', '-o', destPath, targetUrl],
+      [
+        '-f',
+        'bestaudio[protocol^=http][ext=m4a]/bestaudio[protocol^=http][ext=mp3]/bestaudio[protocol^=http]/bestaudio[ext=m4a]/bestaudio',
+        '--no-playlist',
+        '-o',
+        destPath,
+        targetUrl,
+      ],
       Math.max(this.resolveTimeoutMs, 60_000),
     );
 

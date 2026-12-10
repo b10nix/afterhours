@@ -46,6 +46,7 @@ export interface RoomHandoffQueueItemDto {
 
 export interface RoomHandoffDto {
   transferPersonalPlayback?: boolean;
+  deferPersonalStop?: boolean;
   trackId?: string;
   provider?: string;
   externalId?: string;

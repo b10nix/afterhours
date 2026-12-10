@@ -25,6 +25,11 @@ export interface MsePlayerCallbacks {
   onAutoplayBlocked?: (error: Error) => void;
   onAutoplayUnlocked?: () => void;
   onTransitionReady?: (info: { transitionId: string; generation: number; bufferedSec: number }) => void;
+  onBeforeScheduledStart?: (info: {
+    transitionId?: string | null;
+    generation: number;
+    bufferedSec: number;
+  }) => void;
   onScheduledStartExecuted?: (info: {
     transitionId?: string;
     generation: number;
@@ -363,6 +368,22 @@ export class MsePlayer implements IAudioFrameConsumer {
   private safePlayAudio(context: string): void {
     if (!this.audio) return;
     const capturedClientGen = this.clientGeneration;
+    let bufferedSec = 0;
+    try {
+      if (this.sb && this.sb.buffered.length > 0) {
+        const end = this.sb.buffered.end(this.sb.buffered.length - 1);
+        bufferedSec = Math.max(0, end - (this.audio.currentTime || 0));
+      }
+    } catch {
+      // Ignored
+    }
+    if (this.hasInitSegment && this.hasAppendedMedia && bufferedSec >= 0.05) {
+      this.callbacks.onBeforeScheduledStart?.({
+        transitionId: this.pendingTransitionId,
+        generation: this.activeGeneration,
+        bufferedSec,
+      });
+    }
     try {
       const playPromise = this.audio.play();
       if (playPromise && typeof playPromise.then === 'function') {
@@ -1044,7 +1065,7 @@ export class MsePlayer implements IAudioFrameConsumer {
   /**
    * Stop the stream
    */
-  public stop(): void {
+  public stop(silent = false): void {
     this.suppressPauseEvent = true;
     this.clearScheduledStart();
     this.pendingTransitionId = null;
@@ -1056,7 +1077,9 @@ export class MsePlayer implements IAudioFrameConsumer {
     if (this.audio) {
       this.audio.pause();
     }
-    this.callbacks.onPlaybackStateChange?.('idle');
+    if (!silent) {
+      this.callbacks.onPlaybackStateChange?.('idle');
+    }
   }
 
   /**

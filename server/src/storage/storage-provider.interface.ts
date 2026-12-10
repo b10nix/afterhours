@@ -34,6 +34,12 @@ export interface StorageReadInputOptions {
   ttlSeconds?: number;
 }
 
+export interface StorageReadStreamOptions {
+  start?: number;
+  end?: number;
+  abortSignal?: AbortSignal;
+}
+
 export interface StorageProvider {
   readonly backend: StorageTarget;
 
@@ -56,9 +62,9 @@ export interface StorageProvider {
   ): Promise<StorageObjectStat>;
 
   /**
-   * Opens a readable stream for the object at the given storage key.
+   * Opens a readable stream (optionally bounded to a byte range) for the object at the given storage key.
    */
-  readStream(key: string): Promise<NodeJS.ReadableStream>;
+  readStream(key: string, options?: StorageReadStreamOptions): Promise<NodeJS.ReadableStream>;
 
   /**
    * Resolves a storage key to an FFmpeg/playback-consumable input (local path or signed URL).

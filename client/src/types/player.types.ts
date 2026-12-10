@@ -16,7 +16,12 @@ export type PlaybackState =
   | 'resynchronizing'
   | 'error';
 
-export type AudioEngineType = 'mse' | 'mms' | 'native-experimental' | 'unsupported';
+export type AudioEngineType =
+  | 'mse'
+  | 'mms'
+  | 'direct'
+  | 'native-experimental'
+  | 'unsupported';
 
 export interface AudioMetadata {
   id?: string;

@@ -1216,6 +1216,70 @@ describe('Rooms Domain & Host Watchdog System', () => {
         error: 'Upstream CDN timeout',
       });
     });
+
+    it('should NOT stop personal playback immediately when handoff.deferPersonalStop is true', async () => {
+      const mockPersonalPlayback = {
+        getPlayback: jest.fn().mockResolvedValue({ isPlaying: true, basePositionMs: 31000 }),
+        stopPlayback: jest.fn().mockResolvedValue(undefined),
+      };
+      const mockRoomsPlayback = {
+        startPlayback: jest.fn().mockResolvedValue({
+          roomId: 'room-deferred',
+          trackId: 'track-1',
+          isPlaying: true,
+          basePositionMs: 31000,
+          streamGeneration: 4,
+        }),
+        handoffPausedPlayback: jest.fn(),
+      };
+
+      const txManager = {
+        create: jest.fn().mockImplementation((_e, data) => ({ id: 'room-deferred', ...data })),
+        save: jest.fn().mockImplementation(async (_e, entity) => entity),
+      };
+      mockDataSource.transaction = jest.fn().mockImplementation(async (cb: any) => cb(txManager));
+
+      const serviceWithHandoff = new RoomsService(
+        mockRoomRepo,
+        mockMemberRepo,
+        mockPlaybackRepo,
+        mockDataSource,
+        watchdogService,
+        mockRoomsPlayback as any,
+        mockPersonalPlayback as any,
+      );
+
+      mockRoomRepo.findOne
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({
+          id: 'room-deferred',
+          title: 'Deferred Stop Twin',
+          ownerId,
+          hostId: ownerId,
+          status: RoomStatus.Active,
+        } as Room);
+
+      const result = await serviceWithHandoff.createRoom(ownerId, {
+        title: 'Deferred Stop Twin',
+        handoff: {
+          trackId: 'track-1',
+          positionMs: 31000,
+          isPlaying: true,
+          deferPersonalStop: true,
+        },
+      });
+
+      expect(mockRoomsPlayback.startPlayback).toHaveBeenCalledWith(
+        'room-deferred',
+        ownerId,
+        expect.objectContaining({
+          trackId: 'track-1',
+          seekPositionMs: 31000,
+        }),
+      );
+      expect(mockPersonalPlayback.stopPlayback).not.toHaveBeenCalled();
+      expect((result as any).handoffResult?.status).toBe('playing');
+    });
   });
 
   describe('J4 Experimental Native Jam Audio HTTP Range Endpoint', () => {

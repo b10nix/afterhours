@@ -8,6 +8,11 @@ import { RoomPlaybackDto } from '../types/api.types';
 
 export interface PersonalPlaybackDto extends RoomPlaybackDto {
   userId?: string;
+  transportMode?: 'direct' | 'mse';
+  streamUrl?: string;
+  mimeType?: string;
+  fileSizeBytes?: number;
+  storageBackend?: string;
 }
 
 export interface StartPersonalPlaybackPayload {
@@ -37,8 +42,13 @@ export const personalPlaybackApi = {
   /**
    * Pause personal playback
    */
-  async pausePlayback(): Promise<PersonalPlaybackDto> {
-    return apiClient.post<PersonalPlaybackDto>('/me/playback/pause');
+  async pausePlayback(positionMs?: number): Promise<PersonalPlaybackDto> {
+    return apiClient.post<PersonalPlaybackDto>(
+      '/me/playback/pause',
+      typeof positionMs === 'number' && Number.isFinite(positionMs)
+        ? { positionMs: Math.max(0, Math.round(positionMs)) }
+        : undefined,
+    );
   },
 
   /**

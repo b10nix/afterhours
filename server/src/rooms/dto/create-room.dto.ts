@@ -59,6 +59,10 @@ export class RoomHandoffDto {
   @IsOptional()
   transferPersonalPlayback?: boolean;
 
+  @IsBoolean()
+  @IsOptional()
+  deferPersonalStop?: boolean;
+
   @IsString()
   @IsOptional()
   trackId?: string;

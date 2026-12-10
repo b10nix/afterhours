@@ -309,8 +309,8 @@ export class RoomsService {
               coverUrl: dto.handoff?.coverUrl,
               durationMs: dto.handoff?.durationMs,
             });
-            // Room stream is now live: cleanly stop Personal FFmpeg without duplicate streams
-            if (this.personalPlaybackService) {
+            // Room stream is now live: stop Personal playback unless client deferred stop for seamless cutover
+            if (this.personalPlaybackService && dto.handoff?.deferPersonalStop !== true) {
               await this.personalPlaybackService.stopPlayback(creatorId).catch(() => {});
             }
             handoffResult = { status: 'playing', basePositionMs: positionMs };

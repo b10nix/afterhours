@@ -175,7 +175,10 @@ describe('PlaybackContext & Membership Verification', () => {
 
     const result = await playbackService.playTrack(dummyTrack);
     expect(result).toBe(true);
-    expect(startRoomSpy).toHaveBeenCalledWith(testRoomId, { trackId: dummyTrack.id });
+    expect(startRoomSpy).toHaveBeenCalledWith(testRoomId, {
+      trackId: dummyTrack.id,
+      seekPositionMs: 0,
+    });
     expect(startPersonalSpy).not.toHaveBeenCalled();
   });
 
@@ -247,24 +250,37 @@ describe('PlaybackContext & Membership Verification', () => {
       usePlayerStore.getState().setPlaybackState(shouldPlay ? 'buffering' : 'paused');
     });
 
-    // First track starts playback when room is idle
+    // First track starts playback immediately at 0 when room is idle
     (globalThis as any).window.location.pathname = '/discover';
     const firstOk = await playbackService.playTrack(dummyTrack);
     expect(firstOk).toBe(true);
-    expect(startRoomSpy).toHaveBeenCalledWith(testRoomId, { trackId: dummyTrack.id });
+    expect(startRoomSpy).toHaveBeenCalledWith(testRoomId, {
+      trackId: dummyTrack.id,
+      seekPositionMs: 0,
+    });
     expect(startPersonalSpy).not.toHaveBeenCalled();
 
-    // Selecting tracks from Search/Library while room already has an active track queues them safely
+    // Selecting tracks from Search/Library in Twin mode immediately replaces the current track
     for (const route of ['/search', '/library']) {
       (globalThis as any).window.location.pathname = route;
-      const queuedOk = await playbackService.playTrack(dummyTrack);
-      expect(queuedOk).toBe(true);
-      expect(addToQueueSpy).toHaveBeenCalledWith(
-        testRoomId,
-        expect.objectContaining({ trackId: dummyTrack.id }),
-      );
+      startRoomSpy.mockClear();
+      const playNowOk = await playbackService.playTrack(dummyTrack);
+      expect(playNowOk).toBe(true);
+      expect(startRoomSpy).toHaveBeenCalledWith(testRoomId, {
+        trackId: dummyTrack.id,
+        seekPositionMs: 0,
+      });
+      expect(addToQueueSpy).not.toHaveBeenCalled();
       expect(startPersonalSpy).not.toHaveBeenCalled();
     }
+
+    // Explicit Add to Queue still appends to the room queue without replacing current track
+    const explicitQueueOk = await playbackService.addToQueue(dummyTrack, testRoomId);
+    expect(explicitQueueOk).toBe(true);
+    expect(addToQueueSpy).toHaveBeenCalledWith(
+      testRoomId,
+      expect.objectContaining({ trackId: dummyTrack.id }),
+    );
 
     // Leave Room cleanly restores Solo Mode
     await playbackService.leaveRoom();
@@ -322,6 +338,7 @@ describe('PlaybackContext & Membership Verification', () => {
       playbackState: 'playing',
     });
 
+    const startRoomSpy = vi.spyOn(roomsApi, 'startPlayback').mockResolvedValue({} as any);
     const listenerResult = await playbackService.playTrack({
       id: 'youtube:abc12345678',
       title: 'External Track',
@@ -330,6 +347,29 @@ describe('PlaybackContext & Membership Verification', () => {
       isPlayable: true,
     });
     expect(listenerResult).toBe(true);
+    expect(startRoomSpy).toHaveBeenCalledWith(
+      testRoomId,
+      expect.objectContaining({
+        provider: 'youtube',
+        externalId: 'abc12345678',
+        title: 'External Track',
+        seekPositionMs: 0,
+      }),
+    );
+    expect(addToQueueSpy).not.toHaveBeenCalled();
+    expect(startPersonalSpy).not.toHaveBeenCalled();
+
+    // Explicit addToQueue remains available for Twin listeners
+    await playbackService.addToQueue(
+      {
+        id: 'youtube:abc12345678',
+        title: 'External Track',
+        provider: 'youtube',
+        externalId: 'abc12345678',
+        isPlayable: true,
+      },
+      testRoomId,
+    );
     expect(addToQueueSpy).toHaveBeenCalledWith(
       testRoomId,
       expect.objectContaining({
@@ -338,14 +378,16 @@ describe('PlaybackContext & Membership Verification', () => {
         title: 'External Track',
       }),
     );
-    expect(startPersonalSpy).not.toHaveBeenCalled();
 
     // When Jam is idle, Guest CAN start playing a track directly
     usePlayerStore.setState({ currentTrack: null, playbackState: 'idle' });
-    const startRoomSuccessSpy = vi.spyOn(roomsApi, 'startPlayback').mockResolvedValueOnce({} as any);
+    startRoomSpy.mockClear();
     const guestStartResult = await playbackService.playTrack(dummyTrack);
     expect(guestStartResult).toBe(true);
-    expect(startRoomSuccessSpy).toHaveBeenCalledWith(testRoomId, { trackId: dummyTrack.id });
+    expect(startRoomSpy).toHaveBeenCalledWith(testRoomId, {
+      trackId: dummyTrack.id,
+      seekPositionMs: 0,
+    });
     expect(startPersonalSpy).not.toHaveBeenCalled();
   });
 

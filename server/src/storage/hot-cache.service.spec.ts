@@ -75,7 +75,15 @@ describe('HotCacheService (Multi-Source + LRU + Protections)', () => {
     storageConfig = new StorageConfigService();
     storageService = new StorageService(localDisk, storageConfig, cfg);
     registry = new ActiveStreamRegistry();
-    service = new HotCacheService(mockRepo, storageService, registry, undefined, cfg);
+    const mockVpsSettings = {
+      getActiveConfig: jest.fn(() => ({
+        hot_cache: {
+          hot_cache_max_gb: 25,
+          cache_min_free_disk_gb: 0,
+        },
+      })),
+    };
+    service = new HotCacheService(mockRepo, storageService, registry, mockVpsSettings as any, cfg);
   });
 
   afterEach(async () => {
@@ -318,5 +326,76 @@ describe('HotCacheService (Multi-Source + LRU + Protections)', () => {
     expect(res2a.evictedCount + res2b.evictedCount).toBe(3);
     expect(await localDisk.exists('hot-cache/audio/youtube/pinned.m4a')).toBe(true);
     expect(await localDisk.exists('hot-cache/audio/youtube/active.m4a')).toBe(true);
+  });
+
+  it('enforceQuota evicts unprotected older entries on low free disk while protecting excluded newly promoted, active, and pinned entries', async () => {
+    const now = Date.now();
+    await localDisk.writeBuffer('hot-cache/audio/youtube/old-unprotected.m4a', Buffer.alloc(100, 1));
+    await localDisk.writeBuffer('hot-cache/audio/youtube/just-promoted.m4a', Buffer.alloc(100, 2));
+    await localDisk.writeBuffer('hot-cache/audio/youtube/pinned.m4a', Buffer.alloc(100, 3));
+
+    entries.push(
+      {
+        id: 'e-old',
+        provider: 'youtube',
+        externalId: 'old',
+        storageBackend: 'local_disk',
+        storageKey: 'hot-cache/audio/youtube/old-unprotected.m4a',
+        status: HotCacheStatus.Ready,
+        fileSizeBytes: '100',
+        pinned: false,
+        lastAccessedAt: new Date(now - 20_000),
+      } as HotCacheEntry,
+      {
+        id: 'e-new',
+        provider: 'youtube',
+        externalId: 'new',
+        storageBackend: 'local_disk',
+        storageKey: 'hot-cache/audio/youtube/just-promoted.m4a',
+        status: HotCacheStatus.Ready,
+        fileSizeBytes: '100',
+        pinned: false,
+        lastAccessedAt: new Date(now - 10_000),
+      } as HotCacheEntry,
+      {
+        id: 'e-pinned-low',
+        provider: 'youtube',
+        externalId: 'pinned-low',
+        storageBackend: 'local_disk',
+        storageKey: 'hot-cache/audio/youtube/pinned.m4a',
+        status: HotCacheStatus.Ready,
+        fileSizeBytes: '100',
+        pinned: true,
+        lastAccessedAt: new Date(now - 30_000),
+      } as HotCacheEntry,
+    );
+
+    const lowDiskVps = {
+      getActiveConfig: jest.fn(() => ({
+        hot_cache: {
+          hot_cache_max_gb: 25,
+          cache_min_free_disk_gb: 5,
+        },
+      })),
+    };
+    jest.spyOn(localDisk, 'healthCheck').mockResolvedValueOnce({
+      ok: true,
+      backend: 'local_disk',
+      freeBytes: 1 * 1024 * 1024 * 1024, // 1 GiB free (< 5 GiB threshold)
+    } as any);
+
+    const lowDiskService = new HotCacheService(
+      mockRepo,
+      storageService,
+      registry,
+      lowDiskVps as any,
+      (service as any).configService,
+    );
+
+    const res = await lowDiskService.enforceQuota('e-new');
+    expect(res.evictedCount).toBe(1);
+    expect(await localDisk.exists('hot-cache/audio/youtube/old-unprotected.m4a')).toBe(false);
+    expect(await localDisk.exists('hot-cache/audio/youtube/just-promoted.m4a')).toBe(true);
+    expect(await localDisk.exists('hot-cache/audio/youtube/pinned.m4a')).toBe(true);
   });
 });
