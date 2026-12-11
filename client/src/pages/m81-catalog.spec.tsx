@@ -247,10 +247,12 @@ describe('M8.1 Album & Artist Catalog Frontend UI & Integration', () => {
       expect(html).toContain('data-testid="album-shuffle-btn"');
       expect(html).toContain('Disc 1');
       expect(html).toContain('Disc 2');
-      // Track #1 (One More Time) MUST render ahead of Track #2 (Aerodynamic), despite input array order
-      expect(html.indexOf('One More Time')).toBeLessThan(html.indexOf('Aerodynamic'));
-      expect(html.indexOf('Aerodynamic')).toBeLessThan(html.indexOf('Horizon (Disc 2)'));
-      expect(html).toContain('Preview only');
+      // Playable tracks render in deterministic Disc 1 -> Disc 2 order while preview-only Deezer cards are excluded
+      expect(html).toContain('One More Time');
+      expect(html).toContain('Horizon (Disc 2)');
+      expect(html.indexOf('One More Time')).toBeLessThan(html.indexOf('Horizon (Disc 2)'));
+      expect(html).not.toContain('Aerodynamic');
+      expect(html).not.toContain('Preview only');
     });
 
     it('renders AlbumPage loading and error states cleanly', () => {

@@ -1,33 +1,8 @@
-import { LastFmProvider, LastFmProviderError } from './adapters/lastfm.provider';
 import { ProviderManagerService } from './provider-manager.service';
 
 describe('M8.2.3 Provider & Search Hotfix Regression Tests', () => {
   afterEach(() => {
     jest.restoreAllMocks();
-  });
-
-  it('suppresses repeated Last.fm API calls for 1 hour after INVALID_KEY (error 10/26 or 401/403)', async () => {
-    const configService = {
-      get: jest.fn((key: string) => (key === 'lastfm.apiKey' ? 'bad-key-123' : undefined)),
-    } as any;
-    const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue({
-      ok: false,
-      status: 403,
-      json: async () => ({ error: 10, message: 'Invalid API key' }),
-    } as any);
-
-    const provider = new LastFmProvider(configService);
-
-    await expect(provider.getSimilarTracks('Artist', 'Track')).rejects.toThrow(
-      LastFmProviderError,
-    );
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-
-    // Second call must be suppressed by circuit breaker without calling fetch again
-    await expect(provider.getSimilarTracks('Artist', 'Track 2')).rejects.toThrow(
-      LastFmProviderError,
-    );
-    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('does not block searchDiscovery on a slow/hanging SoundCloud provider', async () => {

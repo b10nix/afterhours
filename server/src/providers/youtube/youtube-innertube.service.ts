@@ -15,6 +15,10 @@ import {
   NormalizedTrack,
 } from '../interfaces/music-provider.interface';
 import { RedisCacheService } from '../cache/redis-cache.service';
+import {
+  evaluateSearchTrackMatch,
+  rankSearchTracks,
+} from '../search-relevance.util';
 
 const YOUTUBE_INNERTUBE_SEARCH_URL = 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false';
 const YOUTUBE_INNERTUBE_NEXT_URL = 'https://www.youtube.com/youtubei/v1/next?prettyPrint=false';
@@ -119,7 +123,8 @@ export class YouTubeInnertubeService {
       ]);
 
       const ranked = this.rankAndFilterVideos(videoPage.videos, query).slice(0, safeLimit);
-      const tracks = ranked.map((v) => this.toNormalizedTrack(v));
+      const normalized = ranked.map((v) => this.toNormalizedTrack(v));
+      const tracks = !cleanCont && query ? rankSearchTracks(normalized, query) : normalized;
 
       const response: ExternalDiscoveryResponse = {
         tracks,
@@ -498,6 +503,19 @@ export class YouTubeInnertubeService {
       const titleLower = video.title.toLowerCase();
       const channelLower = video.channelName.toLowerCase();
       const combined = `${titleLower} ${channelLower}`;
+
+      // Pre-evaluate exact artist/title & version match tier to prevent exact official
+      // studio uploads from being pushed below covers/live/wrong-artist before outer ranking.
+      const matchEval = queryLower
+        ? evaluateSearchTrackMatch(this.toNormalizedTrack(video), rawQuery)
+        : null;
+      if (matchEval?.isVerifiedExactYouTube) {
+        score += 120;
+      } else if (matchEval?.isExactArtistTitle) {
+        score += 75;
+      } else if (matchEval?.priority === 3) {
+        score += 25;
+      }
 
       // 1. Query relevance
       if (queryTokens.length > 0) {

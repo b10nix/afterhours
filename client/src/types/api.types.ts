@@ -343,6 +343,7 @@ export interface ExternalTrackDto {
   views?: number;
   isPlayable: boolean;
   isAvailable: boolean;
+  isPreviewOnly?: boolean;
   playbackCapabilities?: {
     streamType: string;
     seekable: boolean;

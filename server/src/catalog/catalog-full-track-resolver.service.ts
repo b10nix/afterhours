@@ -17,7 +17,10 @@ import {
   TrackAssetVerificationState,
 } from '../database/entities';
 import { RedisCacheService } from '../providers/cache/redis-cache.service';
-import { NormalizedTrack } from '../providers/interfaces/music-provider.interface';
+import {
+  NormalizedTrack,
+  ResolvedPlaybackSource,
+} from '../providers/interfaces/music-provider.interface';
 import {
   MusicSourcesPolicy,
   ProviderManagerService,
@@ -61,6 +64,7 @@ export interface FullTrackResolutionResult {
   reason: string;
   cached: boolean;
   providerStatuses: Record<string, ProviderProbeOutcome>;
+  resolvedSource?: ResolvedPlaybackSource;
 }
 
 const RESOLVED_CACHE_TTL_SEC = 1800; // 30 minutes
@@ -317,6 +321,7 @@ export class CatalogFullTrackResolverService {
           reason: 'Resolved full-length audio from SoundCloud',
           cached: false,
           providerStatuses,
+          ...(scRes.resolvedSource ? { resolvedSource: scRes.resolvedSource } : {}),
         };
         await this.cacheResult(cacheKey, finalRes, RESOLVED_CACHE_TTL_SEC);
         return finalRes;
@@ -342,6 +347,7 @@ export class CatalogFullTrackResolverService {
           reason: 'Resolved full-length audio from YouTube',
           cached: false,
           providerStatuses,
+          ...(ytRes.resolvedSource ? { resolvedSource: ytRes.resolvedSource } : {}),
         };
         await this.cacheResult(cacheKey, finalRes, RESOLVED_CACHE_TTL_SEC);
         return finalRes;
@@ -450,11 +456,13 @@ export class CatalogFullTrackResolverService {
     externalId?: string;
     legacyTrackId?: string | null;
     outcome: ProviderProbeOutcome;
+    resolvedSource?: ResolvedPlaybackSource;
   }> {
     const provider = this.providerManager.getProvider(providerName);
     if (!provider || !provider.isEnabled()) {
       return { resolved: false, outcome: 'disabled' };
     }
+    const resolveOpts = providerName === 'youtube' ? { isFallback: true } : undefined;
 
     // Check existing non-rejected asset first
     const existingAsset = assets.find(
@@ -468,6 +476,7 @@ export class CatalogFullTrackResolverService {
         const resolved = await this.providerManager.resolvePlayback(
           providerName,
           existingAsset.providerTrackId,
+          resolveOpts,
         );
         if (resolved?.uri && !resolved.isPreviewOnly) {
           return {
@@ -475,6 +484,7 @@ export class CatalogFullTrackResolverService {
             externalId: existingAsset.providerTrackId,
             legacyTrackId: existingAsset.legacyTrackId ?? null,
             outcome: 'available',
+            resolvedSource: resolved,
           };
         }
       } catch (err: unknown) {
@@ -506,7 +516,11 @@ export class CatalogFullTrackResolverService {
 
     // Verify full-track playback resolution (rejects SoundCloud SNIP/preview or broken URLs)
     try {
-      const playback = await this.providerManager.resolvePlayback(providerName, best.externalId);
+      const playback = await this.providerManager.resolvePlayback(
+        providerName,
+        best.externalId,
+        resolveOpts,
+      );
       if (!playback?.uri || playback.isPreviewOnly) {
         return { resolved: false, outcome: playback?.isPreviewOnly ? 'preview_only' : 'not_found' };
       }
@@ -538,6 +552,7 @@ export class CatalogFullTrackResolverService {
         externalId: best.externalId,
         legacyTrackId: savedAsset?.asset?.legacyTrackId ?? null,
         outcome: 'available',
+        resolvedSource: playback,
       };
     } catch (err: unknown) {
       return { resolved: false, outcome: this.classifyProviderError(err) };
@@ -689,6 +704,7 @@ export class CatalogFullTrackResolverService {
     ttlSec: number,
   ): Promise<void> {
     if (!this.redisCache) return;
-    await this.redisCache.set(key, result, ttlSec).catch(() => {});
+    const { resolvedSource: _omitResolvedSource, ...cacheSafe } = result;
+    await this.redisCache.set(key, cacheSafe, ttlSec).catch(() => {});
   }
 }

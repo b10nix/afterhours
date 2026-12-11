@@ -1,10 +1,10 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { In, Repository } from 'typeorm';
+import { normalizeForRecommendationSeed } from '../common/title-cleaner';
 import {
-  normalizeForLastFmSimilarity,
-} from '../common/title-cleaner';
-import {
+  Artist,
+  CanonicalTrack,
   RecordingType,
   RoomQueueItem,
   Track,
@@ -12,9 +12,13 @@ import {
   TrackSourceStatus,
   TrackSourceType,
 } from '../database/entities';
-import { LastFmProvider } from '../providers/adapters/lastfm.provider';
+import {
+  DeezerProvider,
+  DeezerSimilarRecommendation,
+} from '../providers/adapters/deezer.provider';
 import { NormalizedTrack } from '../providers/interfaces/music-provider.interface';
 import { ProviderManagerService } from '../providers/provider-manager.service';
+import { isPreviewOnlyTrack } from '../providers/search-relevance.util';
 import {
   normalizeForMatch,
   selectBestYouTubeMatch,
@@ -24,7 +28,8 @@ export interface SmartQueueCandidate {
   track: Track;
   reason: string;
   score: number;
-  lastfmUrl?: string;
+  provider?: string;
+  externalId?: string;
   youtubeVideoId?: string;
 }
 
@@ -66,20 +71,30 @@ export class SmartQueueService {
     private readonly trackRepo: Repository<Track>,
     @InjectRepository(TrackSource)
     private readonly trackSourceRepo: Repository<TrackSource>,
-    @Optional() private readonly lastFmProvider?: LastFmProvider,
     @Optional() private readonly providerManager?: ProviderManagerService,
+    @Optional()
+    @InjectRepository(CanonicalTrack)
+    private readonly canonicalTrackRepo?: Repository<CanonicalTrack>,
+    @Optional() private readonly deezerProvider?: DeezerProvider,
+    @Optional()
+    @InjectRepository(Artist)
+    private readonly artistRepo?: Repository<Artist>,
   ) {}
 
   /**
-   * Generates ranked, playable Smart Queue candidates via:
-   * Seed Track (exact artist + title) -> Last.fm track.getSimilar
-   * -> YouTube Resolution & Strict Match Scoring -> Canonical Track & TrackSource.
+   * Generates ranked, playable Smart Queue candidates solely via Deezer Public Catalog:
+   * Seed Track (legacy Track, CanonicalTrack, or artist/title fallback)
+   * -> Best available Deezer artist identity (metadata / catalog / exact normalized name lookup)
+   * -> Deezer artist radio + related-artist top tracks with diversity & interleaving
+   * -> Full-length sibling resolution honoring current provider & youtubeMode policy (never Deezer 30s previews)
+   * -> Canonical Track + actual-provider TrackSource persistence.
    *
-   * Never restricts to user library/history, never uses title-only matching,
-   * and returns [] gracefully on provider failure without corrupting manual queue entries.
+   * Returns [] gracefully on upstream failure without corrupting manual queue entries.
    */
   public async generateCandidates(params: {
     seedTrackId?: string | null;
+    seedArtist?: string;
+    seedTitle?: string;
     excludeTrackIds?: string[];
     recentlyPlayedTrackIds?: string[];
     userIds?: string[];
@@ -88,33 +103,93 @@ export class SmartQueueService {
   }): Promise<SmartQueueCandidate[]> {
     const limit = Math.min(Math.max(params.limit ?? 4, 1), 10);
 
-    if (!params.seedTrackId || !this.lastFmProvider || !this.providerManager) {
+    if (!this.providerManager || !this.deezerProvider) {
       return [];
     }
 
-    if (!this.lastFmProvider.isConfigured()) {
-      this.logger.debug('SmartQueue skipped: LASTFM_API_KEY is not configured');
+    if (!params.seedTrackId && !(params.seedArtist?.trim() && params.seedTitle?.trim())) {
       return [];
     }
 
-    const seedTrack = await this.trackRepo.findOne({
-      where: { id: params.seedTrackId },
-      relations: ['artist', 'album'],
-    });
-    if (!seedTrack) {
+    let rawArtist = '';
+    let rawTitle = '';
+    let resolvedDeezerArtistId: string | null = null;
+    let seedCanonicalId: string | null = null;
+
+    if (params.seedTrackId) {
+      const seedTrack = await this.trackRepo.findOne({
+        where: { id: params.seedTrackId },
+        relations: ['artist', 'album'],
+      });
+      if (seedTrack) {
+        rawArtist = (seedTrack.artistName || seedTrack.artist?.name || '').trim();
+        rawTitle = (seedTrack.title || '').trim();
+        seedCanonicalId = seedTrack.canonicalTrackId ?? null;
+        if (
+          seedTrack.artist?.provider === 'deezer' &&
+          seedTrack.artist?.providerArtistId &&
+          /^\d+$/.test(seedTrack.artist.providerArtistId)
+        ) {
+          resolvedDeezerArtistId = seedTrack.artist.providerArtistId;
+        }
+      }
+
+      if (!resolvedDeezerArtistId && this.canonicalTrackRepo) {
+        const lookupCanonicalId = seedCanonicalId || params.seedTrackId;
+        const canonicalSeed = await this.canonicalTrackRepo.findOne({
+          where: { id: lookupCanonicalId },
+          relations: ['artistCredits', 'artistCredits.artist'],
+        });
+        if (canonicalSeed) {
+          if (!rawArtist) rawArtist = (canonicalSeed.primaryArtist || '').trim();
+          if (!rawTitle) rawTitle = (canonicalSeed.title || '').trim();
+          const deezerCredit = canonicalSeed.artistCredits?.find(
+            (ac) =>
+              ac.artist?.provider === 'deezer' &&
+              ac.artist?.providerArtistId &&
+              /^\d+$/.test(ac.artist.providerArtistId),
+          );
+          if (deezerCredit?.artist?.providerArtistId) {
+            resolvedDeezerArtistId = deezerCredit.artist.providerArtistId;
+          }
+        }
+      }
+    }
+
+    if ((!rawArtist || !rawTitle) && params.seedArtist?.trim() && params.seedTitle?.trim()) {
+      rawArtist = params.seedArtist.trim();
+      rawTitle = params.seedTitle.trim();
+    }
+
+    if (!rawArtist || !rawTitle) {
+      this.logger.debug(
+        `[SmartQueue] Skipping: unable to resolve seed metadata (seedTrackId=${params.seedTrackId ?? 'none'})`,
+      );
       return [];
     }
 
-    const rawArtist = (seedTrack.artistName || seedTrack.artist?.name || '').trim();
-    const rawTitle = (seedTrack.title || '').trim();
-    const normalized = normalizeForLastFmSimilarity(rawTitle, rawArtist);
-
+    const normalized = normalizeForRecommendationSeed(rawTitle, rawArtist);
     if (normalized.confidence === 'low') {
       return [];
     }
 
     const seedArtist = normalized.artist;
     const seedTitle = normalized.track;
+
+    if (!resolvedDeezerArtistId && this.artistRepo) {
+      const normName = normalizeForMatch(seedArtist);
+      if (normName) {
+        const mappedArtist = await this.artistRepo.findOne({
+          where: { provider: 'deezer', nameNormalized: normName },
+        });
+        if (
+          mappedArtist?.providerArtistId &&
+          /^\d+$/.test(mappedArtist.providerArtistId)
+        ) {
+          resolvedDeezerArtistId = mappedArtist.providerArtistId;
+        }
+      }
+    }
 
     const excludedTrackIds = new Set<string>(
       [
@@ -124,44 +199,73 @@ export class SmartQueueService {
       ].filter((id): id is string => Boolean(id)),
     );
 
-    // Build normalized (artist|title) exclusion set from seed + excluded tracks
     const excludedKeys = new Set<string>([
       `${normalizeForMatch(seedArtist)}|${normalizeForMatch(seedTitle)}`,
       `${normalizeForMatch(seedArtist)}|${normalizeForMatch(normalized.baseTrack)}`,
     ]);
 
-    let similarTracks;
+    if (excludedTrackIds.size > 0 && typeof this.trackRepo.find === 'function') {
+      try {
+        const excludedTracks = await this.trackRepo.find({
+          where: { id: In(Array.from(excludedTrackIds)) },
+        });
+        for (const t of excludedTracks || []) {
+          const tA = normalizeForMatch(t?.artistName || '');
+          const tT = normalizeForMatch(t?.title || '');
+          if (tA && tT) {
+            excludedKeys.add(`${tA}|${tT}`);
+          }
+        }
+      } catch {
+        // Best-effort signature exclusion only
+      }
+    }
+
+    const fetchLimit = Math.max(limit * 3, 12);
+    let deezerTracks: DeezerSimilarRecommendation[] = [];
     try {
-      const fetchLimit = Math.max(limit * 3, 12);
-      similarTracks = await this.lastFmProvider.getSimilarTracks(
+      deezerTracks = await this.deezerProvider.getSimilarTrackRecommendations(
         seedArtist,
         seedTitle,
         fetchLimit,
+        {
+          artistId: resolvedDeezerArtistId,
+          maxSeedArtistTracks: 1,
+          maxPerRelatedArtist: 2,
+          minDistinctArtists: 3,
+        },
       );
-      if (
-        (!similarTracks || similarTracks.length === 0) &&
-        normalized.baseTrack !== seedTitle
-      ) {
-        similarTracks = await this.lastFmProvider.getSimilarTracks(
-          seedArtist,
-          normalized.baseTrack,
-          fetchLimit,
-        );
-      }
     } catch (err: any) {
       this.logger.warn(
-        `Last.fm track.getSimilar failed for "${seedArtist} - ${seedTitle}": ${err?.message || err}`,
+        `[SmartQueue] Deezer recommendations unavailable for "${seedArtist}": ${err?.message || err}`,
       );
       return [];
     }
 
-    if (!similarTracks || similarTracks.length === 0) {
+    if (!deezerTracks || deezerTracks.length === 0) {
+      this.logger.debug(
+        `[SmartQueue] No Deezer recommendations available for "${seedArtist} - ${seedTitle}"`,
+      );
       return [];
     }
 
-    const results: SmartQueueCandidate[] = [];
+    const recommendations = deezerTracks.map((dz, index) => ({
+      artistName: dz.artistName,
+      trackName: dz.trackName,
+      matchScore: Math.max(0.5, 0.9 - index * 0.03),
+      reason:
+        dz.source === 'deezer_radio'
+          ? 'Recommended · Artist radio'
+          : 'Recommended · Related artist',
+    }));
 
-    for (const sim of similarTracks) {
+    const seedArtistNorm = normalizeForMatch(seedArtist);
+    const results: SmartQueueCandidate[] = [];
+    const overflow: SmartQueueCandidate[] = [];
+    const seenAssetKeys = new Set<string>();
+    const artistCounts = new Map<string, number>();
+
+    for (const sim of recommendations) {
       if (results.length >= limit) break;
 
       const pairKey = `${normalizeForMatch(sim.artistName)}|${normalizeForMatch(sim.trackName)}`;
@@ -171,19 +275,26 @@ export class SmartQueueService {
       excludedKeys.add(pairKey);
 
       try {
-        const ytCandidates = await this.providerManager.searchTracks(
-          `${sim.artistName} ${sim.trackName}`,
-          5,
-        );
-        const matched = selectBestYouTubeMatch(sim.artistName, sim.trackName, ytCandidates);
+        const matched = await this.resolvePlayableCandidate(sim.artistName, sim.trackName);
         if (!matched) {
           this.logger.debug(
-            `SmartQueue skipped weak/ambiguous YouTube match for "${sim.artistName} - ${sim.trackName}"`,
+            `SmartQueue skipped weak/preview/unplayable match for "${sim.artistName} - ${sim.trackName}"`,
           );
           continue;
         }
 
-        const canonicalTrack = await this.ensureCanonicalYouTubeTrack(
+        const actualProvider = (matched.candidate.provider || '').toLowerCase();
+        if (!actualProvider || actualProvider === 'deezer') {
+          continue;
+        }
+
+        const assetKey = `${actualProvider}:${matched.candidate.externalId}`;
+        if (seenAssetKeys.has(assetKey)) {
+          continue;
+        }
+        seenAssetKeys.add(assetKey);
+
+        const canonicalTrack = await this.ensureCanonicalTrackForCandidate(
           matched.candidate,
           sim.artistName,
           sim.trackName,
@@ -194,37 +305,120 @@ export class SmartQueueService {
         }
         excludedTrackIds.add(canonicalTrack.id);
 
-        const pct = Math.round(sim.matchScore * 100);
-        results.push({
+        const entry: SmartQueueCandidate = {
           track: canonicalTrack,
-          reason: pct > 0 ? `Last.fm · ${pct}% match` : 'Last.fm similar',
+          reason: sim.reason,
           score: sim.matchScore,
-          lastfmUrl: sim.url,
-          youtubeVideoId: matched.candidate.externalId,
-        });
+          provider: actualProvider,
+          externalId: matched.candidate.externalId,
+          ...(actualProvider === 'youtube'
+            ? { youtubeVideoId: matched.candidate.externalId }
+            : {}),
+        };
+
+        const candArtistNorm = normalizeForMatch(sim.artistName);
+        const curCount = artistCounts.get(candArtistNorm) ?? 0;
+        const maxAllowedForArtist =
+          seedArtistNorm && candArtistNorm === seedArtistNorm ? 1 : 2;
+
+        if (curCount < maxAllowedForArtist) {
+          artistCounts.set(candArtistNorm, curCount + 1);
+          results.push(entry);
+        } else {
+          overflow.push(entry);
+        }
       } catch (err: any) {
         this.logger.debug(
-          `SmartQueue YouTube resolution skipped for "${sim.artistName} - ${sim.trackName}": ${err?.message || err}`,
+          `SmartQueue resolution skipped for "${sim.artistName} - ${sim.trackName}": ${err?.message || err}`,
         );
+      }
+    }
+
+    if (results.length < limit && overflow.length > 0) {
+      for (const extra of overflow) {
+        if (results.length >= limit) break;
+        results.push(extra);
       }
     }
 
     return results;
   }
 
+  private isFullLengthPlayableCandidate(candidate: NormalizedTrack): boolean {
+    if (!candidate || !candidate.externalId) {
+      return false;
+    }
+    return !isPreviewOnlyTrack(candidate);
+  }
+
+  private async resolvePlayableCandidate(
+    targetArtist: string,
+    targetTitle: string,
+  ) {
+    const query = `${targetArtist} ${targetTitle}`;
+    const policy =
+      typeof this.providerManager!.getSourcePolicy === 'function'
+        ? await this.providerManager!.getSourcePolicy()
+        : null;
+    const youtubeMode = policy?.youtubeMode;
+
+    const rawCandidates = await this.providerManager!.searchTracks(query, 8);
+    const playableCandidates = (rawCandidates || []).filter((c) => {
+      if (!this.isFullLengthPlayableCandidate(c)) return false;
+      if (youtubeMode === 'off' && (c.provider || '').toLowerCase() === 'youtube') {
+        return false;
+      }
+      return true;
+    });
+
+    const nonYouTube = playableCandidates.filter(
+      (c) => (c.provider || '').toLowerCase() !== 'youtube',
+    );
+    const nonYtMatch = selectBestYouTubeMatch(targetArtist, targetTitle, nonYouTube);
+    if (nonYtMatch) {
+      return nonYtMatch;
+    }
+
+    if (youtubeMode === 'off') {
+      return null;
+    }
+
+    if (youtubeMode !== 'fallback_only') {
+      const anyMatch = selectBestYouTubeMatch(targetArtist, targetTitle, playableCandidates);
+      if (anyMatch) {
+        return anyMatch;
+      }
+    }
+
+    // When YouTube is set to fallback_only, searchTracks skips YouTube; check fallback only when non-YouTube misses
+    if (youtubeMode === 'fallback_only') {
+      const ytProvider = this.providerManager!.getProvider('youtube');
+      if (ytProvider && ytProvider.isEnabled()) {
+        const ytRaw = await ytProvider.searchTracks(query, 5).catch(() => []);
+        const ytPlayable = (ytRaw || []).filter((c) =>
+          this.isFullLengthPlayableCandidate(c),
+        );
+        return selectBestYouTubeMatch(targetArtist, targetTitle, ytPlayable);
+      }
+    }
+
+    return null;
+  }
+
   /**
-   * Reuses existing Track by exact (provider='youtube', externalId=videoId) or creates
+   * Reuses existing Track by exact (provider, externalId) or creates
    * a canonical Track + TrackSource without ever merging by title alone.
    */
-  private async ensureCanonicalYouTubeTrack(
-    ytTrack: NormalizedTrack,
-    lastfmArtist: string,
-    lastfmTitle: string,
+  private async ensureCanonicalTrackForCandidate(
+    candidateTrack: NormalizedTrack,
+    recArtist: string,
+    recTitle: string,
   ): Promise<Track> {
+    const actualProvider = (candidateTrack.provider || '').toLowerCase();
     const existingSource = await this.trackSourceRepo.findOne({
       where: {
-        provider: 'youtube',
-        externalId: ytTrack.externalId,
+        provider: actualProvider,
+        externalId: candidateTrack.externalId,
         status: TrackSourceStatus.Active,
       },
       relations: ['track', 'track.artist', 'track.album'],
@@ -236,11 +430,11 @@ export class SmartQueueService {
 
     const createdTrack = await this.trackRepo.save(
       this.trackRepo.create({
-        title: lastfmTitle || ytTrack.title,
-        artistName: lastfmArtist || ytTrack.artistName,
-        albumTitle: ytTrack.albumTitle || null,
-        durationMs: ytTrack.durationMs || 0,
-        coverUrl: ytTrack.artworkUrl || null,
+        title: recTitle || candidateTrack.title,
+        artistName: recArtist || candidateTrack.artistName,
+        albumTitle: candidateTrack.albumTitle || null,
+        durationMs: candidateTrack.durationMs || 0,
+        coverUrl: candidateTrack.artworkUrl || null,
         recordingType: RecordingType.Original,
         metadataStatus: 'verified',
       }),
@@ -250,8 +444,8 @@ export class SmartQueueService {
       this.trackSourceRepo.create({
         trackId: createdTrack.id,
         sourceType: TrackSourceType.External,
-        provider: 'youtube',
-        externalId: ytTrack.externalId,
+        provider: actualProvider,
+        externalId: candidateTrack.externalId,
         priority: 1,
         status: TrackSourceStatus.Active,
       }),

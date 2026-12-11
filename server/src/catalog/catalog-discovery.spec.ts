@@ -374,22 +374,22 @@ describe('CatalogDiscoveryService — M8.1 Album & Artist Catalog System', () =>
     expect(d1.id).toBe(d2.id);
     expect(h.stores.albums.size).toBe(1);
 
-    // Ordering: Disc 1 #1, Disc 1 #2, Disc 2 #1
+    // Ordering: only playable non-preview tracks appear in user-visible album tracklists
+    // (Disc 1 #1 One More Time resolved to YouTube);
+    // Deezer preview-only #2 Aerodynamic & unplayable Bonus Live Track stay persisted internally ONLY.
     expect(d1.tracks.map((t) => `${t.discNumber}.${t.trackPosition}:${t.title}`)).toEqual([
       '1.1:One More Time',
-      '1.2:Aerodynamic',
-      '2.1:Bonus Live Track',
     ]);
+
+    // Internal canonical + preview asset metadata stays persisted for future sibling resolution
+    expect(h.stores.canonicals.size).toBe(3);
 
     // First track reused existing CanonicalTrack via ISRC and picked full-track YouTube sibling
     expect(d1.tracks[0].canonicalTrackId).toBe(preMapped.canonicalTrack.id);
     expect(d1.tracks[0].isPlayable).toBe(true);
+    expect(d1.tracks[0].isPreviewOnly).toBe(false);
     expect(d1.tracks[0].preferredProvider).toBe('youtube');
     expect(d1.tracks[0].preferredExternalId).toBe('FGBhQbmPwH8');
-
-    // Second track only has Deezer preview asset -> NEVER exposed as full-track playable
-    expect(d1.tracks[1].isPlayable).toBe(false);
-    expect(d1.tracks[1].isPreviewOnly).toBe(true);
 
     // Normalized AlbumArtist & CanonicalTrackArtist roles preserved
     expect(d1.artists.some((c) => c.name === 'Daft Punk' && c.role === ArtistCreditRole.AlbumArtist)).toBe(true);
@@ -399,11 +399,12 @@ describe('CatalogDiscoveryService — M8.1 Album & Artist Catalog System', () =>
       ArtistCreditRole.Featured,
     ]);
 
-    // Pagination on /albums/:id/tracks
-    const pagedTracks = await svc.getAlbumTracks('deezer:302127', 2, 2);
+    // Pagination on /albums/:id/tracks counts only non-preview visible tracks
+    const pagedTracks = await svc.getAlbumTracks('deezer:302127', 1, 2);
     expect(pagedTracks.items).toHaveLength(1);
-    expect(pagedTracks.items[0].title).toBe('Bonus Live Track');
-    expect(pagedTracks.total).toBe(3);
+    expect(pagedTracks.items[0].title).toBe('One More Time');
+    expect(pagedTracks.total).toBe(1);
+    expect(pagedTracks.hasMore).toBe(false);
 
     // Redis cache hit on second call
     expect(h.cache.set).toHaveBeenCalled();
@@ -527,7 +528,10 @@ describe('CatalogDiscoveryService — M8.1 Album & Artist Catalog System', () =>
     const artistDetail = await svc.getArtistDetail('deezer:27');
     expect(artistDetail.albums.map((a) => a.title)).toEqual(['Homework']);
     expect(artistDetail.singlesAndEps.map((a) => a.title)).toEqual(['Get Lucky']);
-    expect(artistDetail.topTracks).toHaveLength(1);
+    // Unresolved preview-only Deezer top track is excluded from visible UI topTracks (count = 0),
+    // while canonical track metadata remains stored internally for sibling resolution.
+    expect(artistDetail.topTracks).toHaveLength(0);
+    expect(artistDetail.topTracksTotal).toBe(0);
 
     // Provider error on searchAlbums -> returns unavailable and MUST NOT cache empty result
     deezer.searchAlbumsPaged.mockRejectedValueOnce(

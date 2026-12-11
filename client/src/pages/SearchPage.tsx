@@ -38,6 +38,12 @@ import {
 } from '../types/api.types';
 import { useUiStore } from '../stores/ui.store';
 import { normalizeTrackMetadata } from '../utils/title-cleaner';
+import {
+  evaluateClientTrackMatch,
+  isPreviewOnlyClientTrack,
+  normalizeClientSearchText,
+  rankClientMergedExternalTracks,
+} from '../utils/search-relevance';
 import { LyricsAvailabilityBadge } from '../components/common/LyricsAvailabilityBadge';
 import { TrackActionSheet } from '../components/common/TrackActionSheet';
 import { CatalogArtwork } from '../components/common/CatalogArtwork';
@@ -73,8 +79,8 @@ export interface SearchPageProps {
 }
 
 function normalizeTrackSignature(title?: string | null, artist?: string | null): string {
-  const cleanTitle = (title || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-  const cleanArtist = (artist || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const cleanTitle = normalizeClientSearchText(title);
+  const cleanArtist = normalizeClientSearchText(artist);
   return `${cleanTitle}|${cleanArtist}`;
 }
 
@@ -109,6 +115,7 @@ function mergeProgressiveSearchResults(
   const distinctOthers: ExternalTrackDto[] = [];
 
   for (const item of incoming.externalTracks || []) {
+    if (isPreviewOnlyClientTrack(item)) continue;
     if (seenIds.has(item.id)) continue;
     const sig = normalizeTrackSignature(item.title, item.artistName);
     const existingIdx = sig !== '|' ? sigIndex.get(sig) : undefined;
@@ -117,7 +124,23 @@ function mergeProgressiveSearchResults(
       const existingProviders = existing.sourceProviders ?? [existing.provider];
       const incomingProviders = item.sourceProviders ?? [item.provider];
       const combined = Array.from(new Set([...existingProviders, ...incomingProviders]));
-      mergedExternal[existingIdx] = { ...existing, sourceProviders: combined };
+      const incomingEval = queryStr ? evaluateClientTrackMatch(item, queryStr) : null;
+      const existingEval = queryStr ? evaluateClientTrackMatch(existing, queryStr) : null;
+      if (incomingEval?.isVerifiedExactYouTube && !existingEval?.isVerifiedExactYouTube) {
+        mergedExternal[existingIdx] = {
+          ...item,
+          isOfficialArtist: Boolean(item.isOfficialArtist || existing.isOfficialArtist),
+          isVerified: Boolean(item.isVerified || existing.isVerified),
+          sourceProviders: combined,
+        };
+      } else {
+        mergedExternal[existingIdx] = {
+          ...existing,
+          isOfficialArtist: Boolean(existing.isOfficialArtist || item.isOfficialArtist),
+          isVerified: Boolean(existing.isVerified || item.isVerified),
+          sourceProviders: combined,
+        };
+      }
       continue;
     }
     seenIds.add(item.id);
@@ -149,6 +172,8 @@ function mergeProgressiveSearchResults(
     mergedExternal.push(item);
   }
 
+  const rankedExternal = rankClientMergedExternalTracks(mergedExternal, queryStr);
+
   const mergedPlaylists = [...(prev.externalPlaylists || [])];
   const seenPl = new Set(mergedPlaylists.map((p) => p.id));
   for (const pl of incoming.externalPlaylists || []) {
@@ -168,7 +193,7 @@ function mergeProgressiveSearchResults(
   return {
     query: queryStr,
     tracks: incoming.tracks?.length ? incoming.tracks : prev.tracks,
-    externalTracks: mergedExternal,
+    externalTracks: rankedExternal,
     externalPlaylists: mergedPlaylists,
     continuation: incoming.continuation ?? prev.continuation,
     artists: incoming.artists?.length ? incoming.artists : prev.artists,
@@ -420,11 +445,20 @@ export const SearchPage: FC<SearchPageProps> = ({
       if (requestId !== searchSeqRef.current) return;
       setResults((prev) => {
         const existingIds = new Set((prev.externalTracks || []).map((t) => t.id));
-        const merged = [...(prev.externalTracks || [])];
+        const merged = [...(prev.externalTracks || [])].filter(
+          (t) => !isPreviewOnlyClientTrack(t),
+        );
         for (const item of nextPage.externalTracks || []) {
-          if (!existingIds.has(item.id)) {
+          if (!isPreviewOnlyClientTrack(item) && !existingIds.has(item.id)) {
             existingIds.add(item.id);
-            merged.push(item);
+            const evalRes = evaluateClientTrackMatch(item, query.trim());
+            const sanitized =
+              item.provider?.toLowerCase() === 'youtube' &&
+              !evalRes.shouldShowOfficialCheckmark &&
+              (item.isOfficialArtist || item.isVerified)
+                ? { ...item, isOfficialArtist: false, isVerified: false }
+                : item;
+            merged.push(sanitized);
           }
         }
         return {
@@ -510,7 +544,9 @@ export const SearchPage: FC<SearchPageProps> = ({
 
   const hasQuery = Boolean(query.trim());
   const tracks = hasQuery ? results.tracks : initialTracks;
-  const externalTracks = results.externalTracks || [];
+  const externalTracks = (results.externalTracks || []).filter(
+    (t) => !isPreviewOnlyClientTrack(t),
+  );
   const artists = hasQuery ? results.artists : initialArtists;
   const albums = hasQuery ? results.albums : initialAlbums;
   const playlists = results.playlists;

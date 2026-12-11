@@ -2,6 +2,8 @@ import { forwardRef, Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuthModule } from '../auth/auth.module';
 import {
+  Artist,
+  CanonicalTrack,
   Room,
   RoomMember,
   RoomQueueItem,
@@ -26,6 +28,8 @@ import { SmartQueueService } from './smart-queue.service';
       Room,
       Track,
       TrackSource,
+      CanonicalTrack,
+      Artist,
       User,
     ]),
     forwardRef(() => RoomsModule),

@@ -96,6 +96,13 @@ export class HotCacheService implements OnModuleInit {
     }
   }
 
+  public getMaxTrackSizeBytes(): number {
+    const maxTrackMb =
+      this.vpsSettingsService?.getActiveConfig()?.hot_cache?.cache_max_track_size_mb ??
+      100;
+    return Math.max(1, maxTrackMb) * 1024 * 1024;
+  }
+
   public isEnabled(): boolean {
     const vps = this.vpsSettingsService?.getActiveConfig();
     return vps?.hot_cache?.enable_hot_cache !== false;

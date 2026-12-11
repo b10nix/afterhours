@@ -152,6 +152,10 @@ export interface ResolvedPlaybackSource {
   isPreviewOnly?: boolean;
   headers?: Record<string, string>;
   expiresAt?: number;
+  protocol?: string;
+  ext?: string;
+  codec?: string | null;
+  isHls?: boolean;
 }
 
 export interface IMusicProvider {

@@ -30,9 +30,6 @@ export class SaveDiscoveryDraftDto {
 
   @IsOptional()
   trendingAlbums?: DiscoveryConfig['trendingAlbums'];
-
-  @IsOptional()
-  lastfm?: DiscoveryConfig['lastfm'];
 }
 
 @ApiTags('Admin Discovery')
@@ -45,7 +42,7 @@ export class AdminDiscoveryController {
 
   @Get('config')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Get Discovery draft/published config and Last.fm status' })
+  @ApiOperation({ summary: 'Get Discovery draft/published configuration' })
   public async getConfig() {
     return this.discoveryService.getAdminConfig();
   }
@@ -69,19 +66,19 @@ export class AdminDiscoveryController {
 
   @Post('refresh-cache')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Refresh Last.fm Discovery cache using draft configuration' })
+  @ApiOperation({ summary: 'Refresh Discovery preview cache using draft configuration' })
   public async refreshCache(@Body() dto: SaveDiscoveryDraftDto) {
     return this.discoveryService.previewDraft(dto, { bypassCache: true });
   }
 
   @Post('publish')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Publish Discovery configuration after compliance gate check' })
+  @ApiOperation({ summary: 'Publish Custom Discovery configuration' })
   public async publish(
     @Body() dto: SaveDiscoveryDraftDto,
     @CurrentUser() user: User,
   ) {
-    const hasPayload = Boolean(dto?.trendingSongs || dto?.trendingAlbums || dto?.lastfm);
+    const hasPayload = Boolean(dto?.trendingSongs || dto?.trendingAlbums);
     return this.discoveryService.publishDraft(hasPayload ? dto : undefined, user.id);
   }
 

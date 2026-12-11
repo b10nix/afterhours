@@ -199,8 +199,11 @@ export class PersonalPlaybackService implements OnModuleDestroy {
     }
 
     const track = directAsset.track;
+    const timingSummary = directAsset.timing
+      ? ` cacheHit=${directAsset.timing.cacheHit} provider=${directAsset.timing.provider} resolveMs=${directAsset.timing.resolveMs} downloadMs=${directAsset.timing.downloadMs} verifyMs=${directAsset.timing.verifyMs} promoteMs=${directAsset.timing.promoteMs}`
+      : '';
     this.logger.log(
-      `[PersonalPlayback] Direct Play ready at +${Date.now() - t0}ms for "${track.title}" (backend=${directAsset.storageBackend}, purpose=${directAsset.storagePurpose})`,
+      `[PersonalPlayback] Direct Play ready at +${Date.now() - t0}ms for "${track.title}" (backend=${directAsset.storageBackend}, purpose=${directAsset.storagePurpose}, sizeBytes=${directAsset.sizeBytes}${timingSummary})`,
     );
 
     let playback = await this.personalPlaybackRepository.findOne({

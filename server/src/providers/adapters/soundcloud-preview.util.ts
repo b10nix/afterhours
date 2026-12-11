@@ -6,6 +6,7 @@ export interface SoundCloudFormatInfo {
   abr?: number;
   tbr?: number;
   protocol?: string;
+  http_headers?: Record<string, string>;
 }
 
 export interface SoundCloudRawMetadata {
@@ -28,6 +29,8 @@ export interface SoundCloudRawMetadata {
   ext?: string;
   acodec?: string;
   abr?: number;
+  protocol?: string;
+  http_headers?: Record<string, string>;
   formats?: SoundCloudFormatInfo[];
 }
 
@@ -67,12 +70,35 @@ export interface SelectedSoundCloudFormat {
   bitrateKbps: number | null;
 }
 
-/**
- * Selects the best audio format preferring m4a/aac without assuming every track has m4a or 256kbps.
- */
-export function selectBestSoundCloudFormat(
+export interface SelectedSoundCloudFormatDetails extends SelectedSoundCloudFormat {
+  protocol: string | null;
+  isHls: boolean;
+  httpHeaders?: Record<string, string>;
+}
+
+export function isSoundCloudHlsFormat(fmt: {
+  url?: string;
+  protocol?: string | null;
+  ext?: string | null;
+}): boolean {
+  const proto = String(fmt?.protocol || '').toLowerCase().trim();
+  const ext = String(fmt?.ext || '').toLowerCase().trim();
+  if (proto.includes('m3u8') || proto === 'hls' || ext === 'm3u8') {
+    return true;
+  }
+  const url = String(fmt?.url || '').trim();
+  if (!url) return false;
+  try {
+    const pathname = new URL(url).pathname.toLowerCase();
+    return pathname.endsWith('.m3u8');
+  } catch {
+    return /\.m3u8($|\?)/i.test(url);
+  }
+}
+
+export function selectBestSoundCloudFormatDetails(
   raw: SoundCloudRawMetadata,
-): SelectedSoundCloudFormat | null {
+): SelectedSoundCloudFormatDetails | null {
   const formats = Array.isArray(raw.formats) ? raw.formats : [];
   const audioFormats = formats.filter(
     (f) => f && f.url && (!f.vcodec || f.vcodec === 'none'),
@@ -80,9 +106,19 @@ export function selectBestSoundCloudFormat(
 
   if (audioFormats.length > 0) {
     const sorted = [...audioFormats].sort((a, b) => {
+      // Strongly prefer progressive HTTP/HTTPS over HLS/m3u8 so cache misses download without FFmpeg
+      const aHls = isSoundCloudHlsFormat(a);
+      const bHls = isSoundCloudHlsFormat(b);
+      if (aHls !== bHls) return aHls ? 1 : -1;
+
       const aIsM4a = a.ext === 'm4a' || String(a.acodec || '').startsWith('mp4a') || a.acodec === 'aac';
       const bIsM4a = b.ext === 'm4a' || String(b.acodec || '').startsWith('mp4a') || b.acodec === 'aac';
       if (aIsM4a !== bIsM4a) return aIsM4a ? -1 : 1;
+
+      const aIsMp3 = a.ext === 'mp3' || a.acodec === 'mp3';
+      const bIsMp3 = b.ext === 'mp3' || b.acodec === 'mp3';
+      if (aIsMp3 !== bIsMp3) return aIsMp3 ? -1 : 1;
+
       const aRate = Number(a.abr || a.tbr || 0);
       const bRate = Number(b.abr || b.tbr || 0);
       return bRate - aRate;
@@ -95,6 +131,9 @@ export function selectBestSoundCloudFormat(
       ext: chosen.ext || 'mp3',
       codec: chosen.acodec && chosen.acodec !== 'none' ? chosen.acodec : chosen.ext || null,
       bitrateKbps: Number.isFinite(rate) && rate > 0 ? Math.round(rate) : null,
+      protocol: chosen.protocol || null,
+      isHls: isSoundCloudHlsFormat(chosen),
+      ...(chosen.http_headers ? { httpHeaders: chosen.http_headers } : {}),
     };
   }
 
@@ -105,10 +144,29 @@ export function selectBestSoundCloudFormat(
       ext: raw.ext || 'mp3',
       codec: raw.acodec && raw.acodec !== 'none' ? raw.acodec : raw.ext || null,
       bitrateKbps: Number.isFinite(rate) && rate > 0 ? Math.round(rate) : null,
+      protocol: raw.protocol || null,
+      isHls: isSoundCloudHlsFormat(raw),
+      ...(raw.http_headers ? { httpHeaders: raw.http_headers } : {}),
     };
   }
 
   return null;
+}
+
+/**
+ * Selects the best audio format preferring progressive m4a/aac without assuming every track has m4a or 256kbps.
+ */
+export function selectBestSoundCloudFormat(
+  raw: SoundCloudRawMetadata,
+): SelectedSoundCloudFormat | null {
+  const details = selectBestSoundCloudFormatDetails(raw);
+  if (!details) return null;
+  return {
+    url: details.url,
+    ext: details.ext,
+    codec: details.codec,
+    bitrateKbps: details.bitrateKbps,
+  };
 }
 
 export function extractSoundCloudExternalId(raw: SoundCloudRawMetadata): string {

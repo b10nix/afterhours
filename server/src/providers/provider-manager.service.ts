@@ -31,6 +31,11 @@ import { SoundCloudProvider, SoundCloudRateLimitError } from './adapters/soundcl
 import { YouTubeProvider } from './adapters/youtube.provider';
 import { RedisCacheService } from './cache/redis-cache.service';
 import {
+  evaluateSearchTrackMatch,
+  isPreviewOnlyTrack,
+  rankSearchTracks,
+} from './search-relevance.util';
+import {
   extractVersionModifiers,
   normalizeForMatch,
   selectBestYouTubeMatch,
@@ -202,17 +207,16 @@ export class ProviderManagerService {
 
     for (const result of settled) {
       if (result.status === 'fulfilled' && Array.isArray(result.value)) {
-        combined.push(...result.value);
+        for (const item of result.value) {
+          if (!isPreviewOnlyTrack(item)) {
+            combined.push(item);
+          }
+        }
       }
     }
 
-    // Sort: Playable tracks first, then preserve provider relevance
-    combined.sort((a, b) => {
-      if (a.isPlayable === b.isPlayable) return 0;
-      return a.isPlayable ? -1 : 1;
-    });
-
-    const sliced = combined.slice(0, limit);
+    const ranked = rankSearchTracks(combined, q);
+    const sliced = ranked.slice(0, limit);
     this.searchCache.set(cacheKey, { data: sliced, cachedAt: Date.now() });
 
     return sliced;
@@ -447,14 +451,22 @@ export class ProviderManagerService {
         : Promise.resolve(null),
     ]);
 
-    const scTracks = (scOutcome?.data.tracks ?? []).map((t) => ({
-      ...t,
-      sourceProviders: t.sourceProviders?.length ? t.sourceProviders : [t.provider],
-    }));
-    const dzTracksRaw = dzOutcome?.data.tracks ?? [];
-    const ytDiscovery: ExternalDiscoveryResponse = ytOutcome?.data ?? {
+    const scAll = scOutcome?.data.tracks ?? [];
+    const scTracks = scAll
+      .filter((t) => !isPreviewOnlyTrack(t))
+      .map((t) => ({
+        ...t,
+        sourceProviders: t.sourceProviders?.length ? t.sourceProviders : [t.provider],
+      }));
+    const dzAll = dzOutcome?.data.tracks ?? [];
+    const dzTracksRaw = dzAll.filter((t) => !isPreviewOnlyTrack(t));
+    const ytRaw = ytOutcome?.data ?? {
       tracks: [],
       playlists: [],
+    };
+    const ytDiscovery: ExternalDiscoveryResponse = {
+      ...ytRaw,
+      tracks: (ytRaw.tracks ?? []).filter((t) => !isPreviewOnlyTrack(t)),
     };
 
     const mergeWithDedup = (
@@ -463,11 +475,27 @@ export class ProviderManagerService {
     ): NormalizedTrack[] => {
       const merged = [...existing];
       for (const item of incoming) {
-        const dup = merged.find((p) => this.isSameRecording(p, item));
-        if (dup) {
+        const dupIdx = merged.findIndex((p) => this.isSameRecording(p, item));
+        if (dupIdx >= 0) {
+          const dup = merged[dupIdx];
           const prevProviders = dup.sourceProviders ?? [dup.provider];
-          if (!prevProviders.includes(item.provider)) {
-            dup.sourceProviders = [...prevProviders, item.provider];
+          const nextProviders = Array.from(new Set([...prevProviders, item.provider]));
+          const itemEval = q ? evaluateSearchTrackMatch(item, q) : null;
+          const dupEval = q ? evaluateSearchTrackMatch(dup, q) : null;
+          if (itemEval?.isVerifiedExactYouTube && !dupEval?.isVerifiedExactYouTube) {
+            merged[dupIdx] = {
+              ...item,
+              isOfficialArtist: Boolean(item.isOfficialArtist || dup.isOfficialArtist),
+              isVerified: Boolean(item.isVerified || dup.isVerified),
+              sourceProviders: nextProviders,
+            };
+          } else {
+            merged[dupIdx] = {
+              ...dup,
+              isOfficialArtist: Boolean(dup.isOfficialArtist || item.isOfficialArtist),
+              isVerified: Boolean(dup.isVerified || item.isVerified),
+              sourceProviders: nextProviders,
+            };
           }
         } else {
           merged.push({
@@ -481,17 +509,28 @@ export class ProviderManagerService {
 
     const primaryPlusDz = mergeWithDedup(scTracks, dzTracksRaw);
     const mergedAll = mergeWithDedup(primaryPlusDz, ytDiscovery.tracks);
-    const finalTracks = mergedAll.slice(0, limit);
+    const rankedAll = q ? rankSearchTracks(mergedAll, q) : mergedAll;
+    const finalTracks = rankedAll.slice(0, limit);
+
+    const playableCountByProvider: Record<string, number> = {
+      soundcloud: scTracks.length,
+      deezer: dzTracksRaw.length,
+      youtube: ytDiscovery.tracks.length,
+    };
 
     const providerTelemetry: ProviderSearchTelemetry[] = [];
     for (const outcome of [scOutcome, dzOutcome, ytOutcome]) {
       if (!outcome) continue;
       const tel = { ...outcome.telemetry };
+      const playableCount = playableCountByProvider[tel.provider] ?? tel.normalizedCount;
+      tel.normalizedCount = playableCount;
       const keptForProvider = finalTracks.filter((t) => t.provider === tel.provider).length;
-      const dedupedForProvider = mergedAll.filter((t) => t.provider === tel.provider).length;
+      const dedupedForProvider = rankedAll.filter((t) => t.provider === tel.provider).length;
       tel.deduplicatedCount = dedupedForProvider;
       tel.finalCount = keptForProvider;
-      if (tel.status === 'ok' && tel.rawCount > 0 && tel.finalCount === 0 && !tel.omittedReason) {
+      if (tel.status === 'ok' && tel.rawCount > 0 && playableCount === 0) {
+        tel.omittedReason = 'preview_only_filtered';
+      } else if (tel.status === 'ok' && tel.rawCount > 0 && tel.finalCount === 0 && !tel.omittedReason) {
         tel.omittedReason = 'deduplicated_or_sliced';
       }
       providerTelemetry.push(tel);

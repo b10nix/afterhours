@@ -244,7 +244,7 @@ export function normalizeTrackMetadata(rawTitle: string, rawArtist = ''): Normal
   };
 }
 
-export interface LastFmQueryMetadata {
+export interface RecommendationSeedMetadata {
   artist: string;
   track: string;
   baseTrack: string;
@@ -253,13 +253,13 @@ export interface LastFmQueryMetadata {
 }
 
 /**
- * Extracts clean canonical artist + track for Last.fm track.getSimilar
+ * Extracts clean canonical artist + track for recommendation similarity seeding
  * while keeping raw YouTube/catalog fields untouched.
  */
-export function normalizeForLastFmSimilarity(
+export function normalizeForRecommendationSeed(
   rawTitle: string,
   rawArtist = '',
-): LastFmQueryMetadata {
+): RecommendationSeedMetadata {
   const norm = normalizeTrackMetadata(rawTitle, rawArtist);
   const artist = norm.primaryArtist;
   const track = norm.title;

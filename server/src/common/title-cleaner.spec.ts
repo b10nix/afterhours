@@ -1,7 +1,7 @@
 import {
   normalizeTrackMetadata,
   cleanArtistName,
-  normalizeForLastFmSimilarity,
+  normalizeForRecommendationSeed,
 } from './title-cleaner';
 
 describe('normalizeTrackMetadata', () => {
@@ -45,30 +45,30 @@ describe('normalizeTrackMetadata', () => {
     expect(cleanArtistName('Warner Music Group')).toBe('Unknown Artist');
   });
 
-  it('normalizes M6.11.1 Last.fm similarity sample inputs accurately', () => {
-    const s1 = normalizeForLastFmSimilarity('The 1975 - About You | Glastonbury 2025', 'BBC Music');
+  it('normalizes M6.11.1 recommendation seed sample inputs accurately', () => {
+    const s1 = normalizeForRecommendationSeed('The 1975 - About You | Glastonbury 2025', 'BBC Music');
     expect(s1.artist).toBe('The 1975');
     expect(s1.track).toBe('About You');
 
-    const s2 = normalizeForLastFmSimilarity('About You (Official Music Video) - The 1975', '');
+    const s2 = normalizeForRecommendationSeed('About You (Official Music Video) - The 1975', '');
     expect(s2.artist).toBe('The 1975');
     expect(s2.track).toBe('About You');
 
-    const s3 = normalizeForLastFmSimilarity('Taylor Swift - Guilty as Sin? (Official Lyric Video)', '');
+    const s3 = normalizeForRecommendationSeed('Taylor Swift - Guilty as Sin? (Official Lyric Video)', '');
     expect(s3.artist).toBe('Taylor Swift');
     expect(s3.track).toBe('Guilty as Sin?');
 
-    const s4 = normalizeForLastFmSimilarity('Artist Name - Track Name (Acoustic Version)', '');
+    const s4 = normalizeForRecommendationSeed('Artist Name - Track Name (Acoustic Version)', '');
     expect(s4.artist).toBe('Artist Name');
     expect(s4.track).toBe('Track Name (Acoustic Version)');
     expect(s4.version).toMatch(/Acoustic/i);
 
-    const s5 = normalizeForLastFmSimilarity('Track Name (Live at Wembley 2024)', 'Artist Name');
+    const s5 = normalizeForRecommendationSeed('Track Name (Live at Wembley 2024)', 'Artist Name');
     expect(s5.artist).toBe('Artist Name');
     expect(s5.track).toBe('Track Name (Live at Wembley 2024)');
     expect(s5.version).toMatch(/Live at Wembley 2024/i);
 
-    const s6 = normalizeForLastFmSimilarity('Florence + The Machine - Dog Days Are Over (feat. Guest)', '');
+    const s6 = normalizeForRecommendationSeed('Florence + The Machine - Dog Days Are Over (feat. Guest)', '');
     expect(s6.artist).toBe('Florence + The Machine');
     expect(s6.track).toBe('Dog Days Are Over');
   });

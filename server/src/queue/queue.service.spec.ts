@@ -398,4 +398,24 @@ describe('QueueService', () => {
     expect(cleared.cleared).toBe(3);
     expect(stored).toHaveLength(0);
   });
+
+  it('rejects preview-only tracks and unresolved Deezer previews from Manual Queue', async () => {
+    await expect(
+      service.addToQueue(roomId, userId, {
+        provider: 'deezer',
+        externalId: '3135556',
+        title: 'Preview Only Song',
+        artistName: 'Daft Punk',
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      service.addToQueue(roomId, userId, {
+        provider: 'soundcloud',
+        externalId: 'sc-snip',
+        title: 'SNIP Song',
+        isPreviewOnly: true,
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
 });

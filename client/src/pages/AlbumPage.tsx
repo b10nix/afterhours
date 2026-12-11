@@ -14,6 +14,7 @@ import {
   playbackService,
   toPlayableTrackFromCatalog,
 } from '../services/playback.service';
+import { isPreviewOnlyClientTrack } from '../utils/search-relevance';
 import { AlbumDto, TrackDto } from '../types/api.types';
 import { useRoomStore } from '../stores/room.store';
 import { usePlayerStore } from '../stores/player.store';
@@ -83,7 +84,7 @@ export const AlbumPage: React.FC<AlbumPageProps> = ({
   }, [id, reloadTick]);
 
   const orderedTracks = useMemo(() => {
-    const raw = album?.tracks || [];
+    const raw = (album?.tracks || []).filter((t) => !isPreviewOnlyClientTrack(t));
     return [...raw].sort((a, b) => {
       const discDiff = (a.discNumber ?? 1) - (b.discNumber ?? 1);
       if (discDiff !== 0) return discDiff;

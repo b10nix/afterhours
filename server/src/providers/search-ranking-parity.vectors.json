@@ -1,0 +1,246 @@
+{
+  "vectors": [
+    {
+      "name": "Part C4 — Taylor Swift Cruel Summer (no separator) 8-candidate matrix",
+      "query": "Taylor Swift Cruel Summer",
+      "candidates": [
+        {
+          "id": "yt-unrelated",
+          "provider": "youtube",
+          "externalId": "yt-unrelated",
+          "title": "Cruel Summer Sunset Road Trip Vlog",
+          "artistName": "Travel Daily",
+          "isOfficialArtist": true,
+          "isVerified": true,
+          "views": 9000000
+        },
+        {
+          "id": "yt-karaoke",
+          "provider": "youtube",
+          "externalId": "yt-karaoke",
+          "title": "Cruel Summer (Karaoke Version)",
+          "artistName": "Karaoke Studio",
+          "isOfficialArtist": true,
+          "isVerified": true,
+          "views": 400000
+        },
+        {
+          "id": "yt-cover",
+          "provider": "youtube",
+          "externalId": "yt-cover",
+          "title": "Cruel Summer (Acoustic Cover)",
+          "artistName": "Cover Vocalist",
+          "isOfficialArtist": false,
+          "isVerified": false,
+          "views": 500000
+        },
+        {
+          "id": "yt-wrong-artist",
+          "provider": "youtube",
+          "externalId": "yt-wrong-artist",
+          "title": "Cruel Summer",
+          "artistName": "Bananarama",
+          "isOfficialArtist": true,
+          "isVerified": true,
+          "views": 50000000
+        },
+        {
+          "id": "yt-live",
+          "provider": "youtube",
+          "externalId": "yt-live",
+          "title": "Cruel Summer (Live at The Eras Tour)",
+          "artistName": "Taylor Swift",
+          "isOfficialArtist": true,
+          "isVerified": true,
+          "views": 15000000
+        },
+        {
+          "id": "yt-remix",
+          "provider": "youtube",
+          "externalId": "yt-remix",
+          "title": "Cruel Summer (LP Giobbi Remix)",
+          "artistName": "Taylor Swift",
+          "isOfficialArtist": true,
+          "isVerified": true,
+          "views": 2000000
+        },
+        {
+          "id": "sc-exact",
+          "provider": "soundcloud",
+          "externalId": "sc-exact",
+          "title": "Cruel Summer",
+          "artistName": "Taylor Swift",
+          "isOfficialArtist": false,
+          "isVerified": false
+        },
+        {
+          "id": "yt-verified-exact",
+          "provider": "youtube",
+          "externalId": "yt-verified-exact",
+          "title": "Taylor Swift - Cruel Summer (Official Audio)",
+          "artistName": "Taylor Swift",
+          "isOfficialArtist": true,
+          "isVerified": true,
+          "views": 120000000
+        }
+      ],
+      "expectedTopOrder": ["yt-verified-exact", "sc-exact"],
+      "expectedPriorities": {
+        "yt-verified-exact": 1,
+        "sc-exact": 2,
+        "yt-live": 3,
+        "yt-remix": 3,
+        "yt-wrong-artist": 4,
+        "yt-cover": 4,
+        "yt-karaoke": 4,
+        "yt-unrelated": 4
+      },
+      "expectedCheckmarks": {
+        "yt-verified-exact": true,
+        "sc-exact": false,
+        "yt-live": false,
+        "yt-remix": false,
+        "yt-wrong-artist": false,
+        "yt-cover": false,
+        "yt-karaoke": false,
+        "yt-unrelated": false
+      },
+      "expectedLastId": "yt-unrelated"
+    },
+    {
+      "name": "Diacritics + Presentation Labels + Featuring Artist Variations",
+      "query": "The Weeknd Blinding Lights",
+      "candidates": [
+        {
+          "id": "yt-cover",
+          "provider": "youtube",
+          "externalId": "yt-cover",
+          "title": "Blinding Lights (Piano Cover)",
+          "artistName": "Piano Collective",
+          "isOfficialArtist": false,
+          "isVerified": false
+        },
+        {
+          "id": "yt-feat-exact",
+          "provider": "youtube",
+          "externalId": "yt-feat-exact",
+          "title": "Blinding Lights (feat. Rosalía) [Official Video]",
+          "artistName": "The Weeknd",
+          "isOfficialArtist": true,
+          "isVerified": true
+        },
+        {
+          "id": "sc-slowed",
+          "provider": "soundcloud",
+          "externalId": "sc-slowed",
+          "title": "Blinding Lights (Slowed + Reverb)",
+          "artistName": "The Weeknd",
+          "isOfficialArtist": false,
+          "isVerified": false
+        }
+      ],
+      "expectedTopOrder": ["yt-feat-exact", "sc-slowed", "yt-cover"],
+      "expectedPriorities": {
+        "yt-feat-exact": 1,
+        "sc-slowed": 3,
+        "yt-cover": 4
+      },
+      "expectedCheckmarks": {
+        "yt-feat-exact": true,
+        "sc-slowed": false,
+        "yt-cover": false
+      }
+    },
+    {
+      "name": "Title-only query prevents unverified priority-1 inflation",
+      "query": "Cruel Summer",
+      "candidates": [
+        {
+          "id": "yt-cover",
+          "provider": "youtube",
+          "externalId": "yt-cover",
+          "title": "Cruel Summer (Acoustic Cover)",
+          "artistName": "Indie Cover",
+          "isOfficialArtist": true,
+          "isVerified": true
+        },
+        {
+          "id": "yt-taylor",
+          "provider": "youtube",
+          "externalId": "yt-taylor",
+          "title": "Cruel Summer (Official Audio)",
+          "artistName": "Taylor Swift",
+          "isOfficialArtist": true,
+          "isVerified": true
+        }
+      ],
+      "expectedTopOrder": ["yt-taylor", "yt-cover"],
+      "expectedPriorities": {
+        "yt-taylor": 3,
+        "yt-cover": 4
+      },
+      "expectedCheckmarks": {
+        "yt-taylor": true,
+        "yt-cover": false
+      }
+    },
+    {
+      "name": "Explicit Remix Query promotes requested version and demotes instrumental/live",
+      "query": "Daft Punk - Harder Better Faster Stronger (Remix)",
+      "candidates": [
+        {
+          "id": "yt-inst",
+          "provider": "youtube",
+          "externalId": "yt-inst",
+          "title": "Harder Better Faster Stronger (Instrumental)",
+          "artistName": "Daft Punk",
+          "isOfficialArtist": true,
+          "isVerified": true
+        },
+        {
+          "id": "yt-remix-exact",
+          "provider": "youtube",
+          "externalId": "yt-remix-exact",
+          "title": "Harder Better Faster Stronger (Neptunes Remix)",
+          "artistName": "Daft Punk",
+          "isOfficialArtist": true,
+          "isVerified": true
+        }
+      ],
+      "expectedTopOrder": ["yt-remix-exact", "yt-inst"],
+      "expectedPriorities": {
+        "yt-remix-exact": 3,
+        "yt-inst": 3
+      }
+    },
+    {
+      "name": "Artist-only query preserves input order across clean tracks",
+      "query": "M83",
+      "candidates": [
+        {
+          "id": "sc-midnight",
+          "provider": "soundcloud",
+          "externalId": "sc-midnight",
+          "title": "Midnight City",
+          "artistName": "M83",
+          "isOfficialArtist": false,
+          "isVerified": false
+        },
+        {
+          "id": "sc-wait",
+          "provider": "soundcloud",
+          "externalId": "sc-wait",
+          "title": "Wait",
+          "artistName": "M83",
+          "isOfficialArtist": false,
+          "isVerified": false
+        }
+      ],
+      "expectedTopOrder": ["sc-midnight", "sc-wait"],
+      "expectedPriorities": {
+        "sc-midnight": 4,
+        "sc-wait": 4
+      }
+    }
+  ]
+}

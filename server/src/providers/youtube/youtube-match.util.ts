@@ -17,6 +17,8 @@ const NOISE_PARENS_RE =
 
 export function normalizeForMatch(raw: string): string {
   return (raw || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(NOISE_PARENS_RE, ' ')
     .replace(/\b(feat\.?|ft\.?)\b/gi, ' ')
@@ -76,10 +78,18 @@ export function selectBestYouTubeMatch(
 
   for (const candidate of candidates) {
     if (!candidate.isPlayable || !candidate.externalId) continue;
+    if (candidate.isPreviewOnly === true) continue;
+    if ((candidate.provider || '').toLowerCase() === 'deezer' && candidate.isPreviewOnly !== false) {
+      continue;
+    }
 
-    // Reject obvious clips/shorts or marathon mixes unless target asks for one
+    // Reject unverified clips/shorts or marathon mixes unless explicitly non-preview or target asks for live
     const durMs = candidate.durationMs || 0;
-    if (durMs > 0 && (durMs < 30_000 || (durMs > 20 * 60_000 && !targetMods.has('live')))) {
+    if (
+      durMs > 0 &&
+      ((durMs < 30_000 && candidate.isPreviewOnly !== false) ||
+        (durMs > 20 * 60_000 && !targetMods.has('live')))
+    ) {
       continue;
     }
 

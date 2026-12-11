@@ -20,22 +20,15 @@ import {
   TrackSourceStatus,
   TrackSourceType,
 } from '../database/entities';
-import {
-  LastFmProvider,
-  LastFmProviderError,
-} from '../providers/adapters/lastfm.provider';
 import { ProviderManagerService } from '../providers/provider-manager.service';
-import {
-  normalizeForMatch,
-  selectBestYouTubeMatch,
-} from '../providers/youtube/youtube-match.util';
+import { isPreviewOnlyTrack } from '../providers/search-relevance.util';
+import { selectBestYouTubeMatch } from '../providers/youtube/youtube-match.util';
 import {
   createDefaultDiscoveryConfig,
   DiscoveryAlbumDto,
   DiscoveryConfig,
   DiscoverySongDto,
   DiscoveryViewDto,
-  LastFmStatusDto,
   sanitizeApprovedArtworkUrl,
 } from './discovery.types';
 
@@ -44,19 +37,9 @@ const SETTING_PUBLISHED_KEY = 'discovery.published';
 const SETTING_PUBLISHED_CUSTOM_KEY = 'discovery.published_custom';
 const MAX_ARTWORK_BYTES = 2 * 1024 * 1024;
 
-function capitalizeTag(tag: string): string {
-  return tag
-    .split(/[\s-]+/)
-    .filter(Boolean)
-    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-    .join(' ');
-}
-
 @Injectable()
 export class DiscoveryService {
   private readonly logger = new Logger(DiscoveryService.name);
-  private lastSuccessfulRefreshAt: string | null = null;
-  private lastError: string | null = null;
 
   constructor(
     @InjectRepository(SystemSetting)
@@ -68,7 +51,6 @@ export class DiscoveryService {
     @InjectRepository(AuditLog)
     private readonly auditRepo: Repository<AuditLog>,
     private readonly configService: ConfigService,
-    @Optional() private readonly lastFmProvider?: LastFmProvider,
     @Optional() private readonly providerManager?: ProviderManagerService,
   ) {}
 
@@ -83,16 +65,10 @@ export class DiscoveryService {
 
     const songs = raw.trendingSongs ?? ({} as any);
     const albums = raw.trendingAlbums ?? ({} as any);
-    const lastfm = raw.lastfm ?? ({} as any);
 
     return {
       trendingSongs: {
-        source: songs.source === 'lastfm' ? 'lastfm' : 'custom',
-        lastfmMode: songs.lastfmMode === 'country' ? 'country' : 'global',
-        country:
-          typeof songs.country === 'string' && songs.country.trim()
-            ? songs.country.trim()
-            : def.trendingSongs.country,
+        source: 'custom',
         limit: Math.min(Math.max(Number(songs.limit) || def.trendingSongs.limit, 1), 50),
         customItems: Array.isArray(songs.customItems)
           ? songs.customItems
@@ -108,16 +84,7 @@ export class DiscoveryService {
           : [],
       },
       trendingAlbums: {
-        source: albums.source === 'lastfm_tags' ? 'lastfm_tags' : 'custom',
-        tags: Array.isArray(albums.tags)
-          ? Array.from(
-              new Set<string>(
-                albums.tags
-                  .map((t: any) => String(t || '').trim().toLowerCase())
-                  .filter(Boolean),
-              ),
-            ).slice(0, 10)
-          : def.trendingAlbums.tags,
+        source: 'custom',
         limit: Math.min(Math.max(Number(albums.limit) || def.trendingAlbums.limit, 1), 40),
         customItems: Array.isArray(albums.customItems)
           ? albums.customItems
@@ -135,18 +102,6 @@ export class DiscoveryService {
                 description: typeof x.description === 'string' ? x.description.trim() || null : null,
               }))
           : [],
-      },
-      lastfm: {
-        enabled: lastfm.enabled !== false,
-        refreshIntervalMinutes: Math.min(
-          Math.max(Number(lastfm.refreshIntervalMinutes) || 60, 5),
-          1440,
-        ),
-        publicApprovalConfirmed: Boolean(lastfm.publicApprovalConfirmed),
-        attributionText:
-          typeof lastfm.attributionText === 'string' && lastfm.attributionText.trim()
-            ? lastfm.attributionText.trim()
-            : def.lastfm.attributionText,
       },
     };
   }
@@ -195,26 +150,6 @@ export class DiscoveryService {
     }
   }
 
-  public isLastFmPublicUseApproved(): boolean {
-    return Boolean(this.configService.get<boolean>('lastfm.publicUseApproved', false));
-  }
-
-  public getLastFmStatus(config: DiscoveryConfig): LastFmStatusDto {
-    const configured = Boolean(this.lastFmProvider?.isConfigured());
-    return {
-      configured,
-      enabled: config.lastfm.enabled,
-      publicApprovalConfirmed: this.isLastFmPublicUseApproved(),
-      cacheStatus: this.lastError
-        ? 'error'
-        : this.lastSuccessfulRefreshAt
-          ? 'fresh'
-          : 'idle',
-      lastSuccessfulRefreshAt: this.lastSuccessfulRefreshAt,
-      lastError: this.lastError,
-    };
-  }
-
   public async getAdminConfig() {
     const draftSetting = await this.getSetting(SETTING_DRAFT_KEY);
     const pubSetting = await this.getSetting(SETTING_PUBLISHED_KEY);
@@ -232,21 +167,20 @@ export class DiscoveryService {
       published,
       isPublished: Boolean(publishedRaw?.isPublished && published),
       publishedAt: publishedRaw?.publishedAt ?? null,
-      lastfmStatus: this.getLastFmStatus(draft),
     };
   }
 
   public async saveDraft(
     rawConfig: Partial<DiscoveryConfig>,
     adminUserId: string,
-  ): Promise<{ draft: DiscoveryConfig; lastfmStatus: LastFmStatusDto }> {
+  ): Promise<{ draft: DiscoveryConfig }> {
     const draft = this.normalizeConfig(rawConfig);
     await this.upsertSetting(SETTING_DRAFT_KEY, { config: draft }, adminUserId);
     await this.recordAudit(adminUserId, 'admin_discovery_save_draft', SETTING_DRAFT_KEY, {
       songsSource: draft.trendingSongs.source,
       albumsSource: draft.trendingAlbums.source,
     });
-    return { draft, lastfmStatus: this.getLastFmStatus(draft) };
+    return { draft };
   }
 
   public async previewDraft(
@@ -274,23 +208,6 @@ export class DiscoveryService {
     const currentAdmin = await this.getAdminConfig();
     const candidate = rawConfig ? this.normalizeConfig(rawConfig) : currentAdmin.draft;
 
-    const usesLastFm =
-      candidate.trendingSongs.source === 'lastfm' ||
-      candidate.trendingAlbums.source === 'lastfm_tags';
-
-    if (usesLastFm && !this.isLastFmPublicUseApproved()) {
-      throw new BadRequestException(
-        'Public Last.fm-powered Discovery cannot be published while LASTFM_PUBLIC_USE_APPROVED is false. You may preview Last.fm in Admin Draft Preview or publish Custom Discovery content.',
-      );
-    }
-
-    if (usesLastFm && !candidate.lastfm.enabled) {
-      throw new BadRequestException(
-        'Last.fm integration is disabled in configuration. Enable Last.fm or switch sections to Custom before publishing.',
-      );
-    }
-
-    // Validate provider availability before overwriting last published configuration
     const view = await this.buildDiscoveryView(candidate, {
       isPublished: true,
       isPreview: false,
@@ -306,13 +223,11 @@ export class DiscoveryService {
       { config: candidate, isPublished: true, publishedAt },
       adminUserId,
     );
-    if (!usesLastFm) {
-      await this.upsertSetting(
-        SETTING_PUBLISHED_CUSTOM_KEY,
-        { config: candidate, isPublished: true, publishedAt },
-        adminUserId,
-      );
-    }
+    await this.upsertSetting(
+      SETTING_PUBLISHED_CUSTOM_KEY,
+      { config: candidate, isPublished: true, publishedAt },
+      adminUserId,
+    );
     await this.recordAudit(adminUserId, 'admin_discovery_publish', SETTING_PUBLISHED_KEY, {
       songsSource: candidate.trendingSongs.source,
       albumsSource: candidate.trendingAlbums.source,
@@ -363,61 +278,11 @@ export class DiscoveryService {
         albumsSource: 'custom',
         trendingSongs: [],
         trendingAlbums: [],
-        attribution: {
-          usesLastFm: false,
-          text: '',
-          url: 'https://www.last.fm',
-        },
         warnings: [],
       };
     }
 
     const config = this.normalizeConfig(pubVal.config);
-    const usesLastFm =
-      config.trendingSongs.source === 'lastfm' ||
-      config.trendingAlbums.source === 'lastfm_tags';
-
-    if (usesLastFm && !this.isLastFmPublicUseApproved()) {
-      const customFallback = await this.getSetting(SETTING_PUBLISHED_CUSTOM_KEY);
-      const fallbackVal = customFallback?.value as
-        | { config?: DiscoveryConfig; isPublished?: boolean; publishedAt?: string }
-        | undefined;
-      if (fallbackVal?.isPublished && fallbackVal.config) {
-        const fbConfig = this.normalizeConfig(fallbackVal.config);
-        const fbView = await this.buildDiscoveryView(fbConfig, {
-          isPublished: true,
-          isPreview: false,
-          publishedAt: fallbackVal.publishedAt ?? null,
-          bypassCache: false,
-          throwOnProviderError: false,
-        });
-        return {
-          ...fbView,
-          warnings: [
-            'Last.fm public-use approval is currently disabled; serving published Custom Discovery.',
-          ],
-        };
-      }
-
-      return {
-        isPublished: false,
-        isPreview: false,
-        publishedAt: null,
-        songsSource: 'custom',
-        albumsSource: 'custom',
-        trendingSongs: [],
-        trendingAlbums: [],
-        attribution: {
-          usesLastFm: false,
-          text: '',
-          url: 'https://www.last.fm',
-        },
-        warnings: [
-          'Last.fm public discovery is gated until LASTFM_PUBLIC_USE_APPROVED=true is configured.',
-        ],
-      };
-    }
-
     return this.buildDiscoveryView(config, {
       isPublished: true,
       isPreview: false,
@@ -437,105 +302,8 @@ export class DiscoveryService {
       throwOnProviderError: boolean;
     },
   ): Promise<DiscoveryViewDto> {
-    const warnings: string[] = [];
-    const ttlSec = config.lastfm.refreshIntervalMinutes * 60;
-
-    // 1. Trending Songs
-    let trendingSongs: DiscoverySongDto[] = [];
-    if (config.trendingSongs.source === 'custom') {
-      trendingSongs = await this.buildCustomSongs(config);
-    } else if (!config.lastfm.enabled || !this.lastFmProvider?.isConfigured()) {
-      const msg = !config.lastfm.enabled
-        ? 'Last.fm integration is disabled.'
-        : 'LASTFM_API_KEY is not configured on the server.';
-      if (opts.throwOnProviderError) throw new BadRequestException(msg);
-      warnings.push(msg);
-    } else {
-      try {
-        const rawTracks =
-          config.trendingSongs.lastfmMode === 'country'
-            ? await this.lastFmProvider.getCountryTopTracks(
-                config.trendingSongs.country,
-                config.trendingSongs.limit,
-                { bypassCache: opts.bypassCache, ttlSec },
-              )
-            : await this.lastFmProvider.getGlobalTopTracks(
-                config.trendingSongs.limit,
-                { bypassCache: opts.bypassCache, ttlSec },
-              );
-        this.lastSuccessfulRefreshAt = new Date().toISOString();
-        this.lastError = null;
-        trendingSongs = await this.mapLastFmSongs(rawTracks);
-      } catch (err: any) {
-        const msg = err instanceof LastFmProviderError ? err.message : 'Failed to load Last.fm trending songs.';
-        this.lastError = msg;
-        if (opts.throwOnProviderError) throw new BadRequestException(msg);
-        warnings.push(msg);
-      }
-    }
-
-    // 2. Trending Albums
-    let trendingAlbums: DiscoveryAlbumDto[] = [];
-    if (config.trendingAlbums.source === 'custom') {
-      trendingAlbums = await this.buildCustomAlbums(config);
-    } else if (!config.lastfm.enabled || !this.lastFmProvider?.isConfigured()) {
-      const msg = !config.lastfm.enabled
-        ? 'Last.fm integration is disabled.'
-        : 'LASTFM_API_KEY is not configured on the server.';
-      if (opts.throwOnProviderError) throw new BadRequestException(msg);
-      if (!warnings.includes(msg)) warnings.push(msg);
-    } else {
-      try {
-        const tags = config.trendingAlbums.tags.length
-          ? config.trendingAlbums.tags
-          : ['indie'];
-        const perTagLimit = Math.max(4, Math.ceil(config.trendingAlbums.limit / tags.length) + 2);
-        const deduped = new Map<string, DiscoveryAlbumDto>();
-
-        for (const tag of tags) {
-          const tagAlbums = await this.lastFmProvider.getTagTopAlbums(tag, perTagLimit, {
-            bypassCache: opts.bypassCache,
-            ttlSec,
-          });
-          for (const alb of tagAlbums) {
-            const stableKey = alb.mbid
-              ? `mbid:${alb.mbid}`
-              : `key:${normalizeForMatch(alb.artistName)}|${normalizeForMatch(alb.albumName)}`;
-            if (deduped.has(stableKey)) continue;
-            deduped.set(stableKey, {
-              id: stableKey,
-              title: alb.albumName,
-              artistName: alb.artistName,
-              rank: alb.rank,
-              artworkUrl: null, // Last.fm API images are excluded by Terms
-              description: null,
-              source: 'lastfm_tags',
-              tag: alb.tag,
-              tagLabel: `Popular in ${capitalizeTag(alb.tag)}`,
-              lastfmUrl: alb.url,
-              attribution: 'Last.fm',
-              trackCount: 0,
-              playableTrackCount: 0,
-              isPlayable: false,
-            });
-            if (deduped.size >= config.trendingAlbums.limit) break;
-          }
-          if (deduped.size >= config.trendingAlbums.limit) break;
-        }
-        this.lastSuccessfulRefreshAt = new Date().toISOString();
-        this.lastError = null;
-        trendingAlbums = Array.from(deduped.values());
-      } catch (err: any) {
-        const msg = err instanceof LastFmProviderError ? err.message : 'Failed to load Last.fm tag albums.';
-        this.lastError = msg;
-        if (opts.throwOnProviderError) throw new BadRequestException(msg);
-        warnings.push(msg);
-      }
-    }
-
-    const usesLastFm =
-      config.trendingSongs.source === 'lastfm' ||
-      config.trendingAlbums.source === 'lastfm_tags';
+    const trendingSongs = await this.buildCustomSongs(config);
+    const trendingAlbums = await this.buildCustomAlbums(config);
 
     return {
       isPublished: opts.isPublished,
@@ -545,12 +313,7 @@ export class DiscoveryService {
       albumsSource: config.trendingAlbums.source,
       trendingSongs,
       trendingAlbums,
-      attribution: {
-        usesLastFm,
-        text: config.lastfm.attributionText,
-        url: 'https://www.last.fm',
-      },
-      warnings,
+      warnings: [],
     };
   }
 
@@ -590,7 +353,6 @@ export class DiscoveryService {
         description: item.description ?? null,
         source: 'custom',
         isPlayable: playable,
-        lastfmUrl: null,
         attribution: null,
       });
     }
@@ -632,7 +394,6 @@ export class DiscoveryService {
         source: 'custom',
         tag: null,
         tagLabel: null,
-        lastfmUrl: null,
         attribution: null,
         trackCount: resolvedTracks.length,
         playableTrackCount: playableCount,
@@ -642,47 +403,22 @@ export class DiscoveryService {
     });
   }
 
-  private async mapLastFmSongs(
-    rawTracks: Array<{
-      rank: number;
-      artistName: string;
-      trackName: string;
-      url: string;
-      listeners: number | null;
-    }>,
-  ): Promise<DiscoverySongDto[]> {
-    return rawTracks.map((t) => ({
-      id: `lastfm:${normalizeForMatch(t.artistName)}:${normalizeForMatch(t.trackName)}:${t.rank}`,
-      trackId: null,
-      title: t.trackName,
-      artistName: t.artistName,
-      albumTitle: null,
-      rank: t.rank,
-      listeners: t.listeners,
-      durationMs: null,
-      artworkUrl: null, // Never use Last.fm image URLs
-      description: null,
-      source: 'lastfm',
-      isPlayable: true, // Will be resolved strictly via YouTube on Play / Add to Queue
-      lastfmUrl: t.url,
-      attribution: 'Last.fm',
-    }));
-  }
-
   private isTrackPlayable(track: Track): boolean {
     if (!track.sources || track.sources.length === 0) return false;
     return track.sources.some(
       (s) =>
         s.status === TrackSourceStatus.Active &&
-        ((s.sourceType === TrackSourceType.External && Boolean(s.externalId)) ||
+        ((s.sourceType === TrackSourceType.External &&
+          Boolean(s.externalId) &&
+          (s.provider || '').toLowerCase() !== 'deezer') ||
           (s.sourceType === TrackSourceType.LocalFlac && Boolean(s.mediaAssetId))),
     );
   }
 
   /**
-   * Resolves a Discovery track (either canonical trackId or Last.fm artist+title)
-   * into a verified playable Track with preserved YouTube video ID.
-   * Rejects weak/ambiguous matches and never creates fake entries.
+   * Resolves a Discovery track (either canonical trackId or artist+title)
+   * into a verified playable Track with preserved full-length provider asset IDs.
+   * Rejects preview-only/weak/ambiguous matches and never creates fake entries.
    */
   public async resolveDiscoveryTrack(params: {
     trackId?: string | null;
@@ -709,10 +445,11 @@ export class DiscoveryService {
       throw new BadRequestException('Music provider manager is unavailable.');
     }
 
-    const candidates = await this.providerManager.searchTracks(
+    const rawCandidates = await this.providerManager.searchTracks(
       `${params.artistName} ${params.trackName}`,
       6,
     );
+    const candidates = (rawCandidates || []).filter((c) => !isPreviewOnlyTrack(c));
     const matched = selectBestYouTubeMatch(
       params.artistName,
       params.trackName,
@@ -724,9 +461,10 @@ export class DiscoveryService {
       );
     }
 
+    const actualProvider = (matched.candidate.provider || 'youtube').toLowerCase();
     const existingSource = await this.trackSourceRepo.findOne({
       where: {
-        provider: 'youtube',
+        provider: actualProvider,
         externalId: matched.candidate.externalId,
         status: TrackSourceStatus.Active,
       },
@@ -752,7 +490,7 @@ export class DiscoveryService {
       this.trackSourceRepo.create({
         trackId: createdTrack.id,
         sourceType: TrackSourceType.External,
-        provider: 'youtube',
+        provider: actualProvider,
         externalId: matched.candidate.externalId,
         priority: 1,
         status: TrackSourceStatus.Active,

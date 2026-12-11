@@ -32,6 +32,7 @@ function makeTrack(provider: 'deezer' | 'soundcloud' | 'youtube', id: string, ti
       provider === 'soundcloud' ? 'SoundCloud' : provider === 'deezer' ? 'Deezer' : 'YouTube',
     isPlayable: true,
     isAvailable: true,
+    isPreviewOnly: false,
   };
 }
 

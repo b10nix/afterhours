@@ -437,4 +437,129 @@ describe('M8.4 Playback Architecture — Personal Direct Play, Seamless Twin Cut
       }),
     );
   });
+
+  it('propagates server-returned canonical track UUID in Personal Direct Play BEFORE invoking refreshPersonalSmartQueue', async () => {
+    const extTrack = {
+      id: 'deezer:3135556',
+      provider: 'deezer',
+      externalId: '3135556',
+      title: 'Harder Better Faster Stronger',
+      artistName: 'Daft Punk',
+      durationMs: 224000,
+    };
+    const canonicalUuid = '550e8400-e29b-41d4-a716-446655440099';
+    let capturedStoreIdAtSmartCall: string | undefined;
+
+    vi.spyOn(personalPlaybackApi, 'startPlayback').mockResolvedValueOnce({
+      userId: testUser.id,
+      trackId: canonicalUuid,
+      track: {
+        id: canonicalUuid,
+        title: extTrack.title,
+        artistName: extTrack.artistName,
+        durationMs: extTrack.durationMs,
+      },
+      streamGeneration: 2,
+      isPlaying: true,
+      basePositionMs: 0,
+      transportMode: 'direct',
+      streamUrl: `/api/me/playback/stream?trackId=${canonicalUuid}&gen=2`,
+    } as any);
+
+    const smartSpy = vi.spyOn(queueApi, 'getPersonalSmartSuggestions').mockImplementation(async () => {
+      capturedStoreIdAtSmartCall = usePlayerStore.getState().currentTrack?.id;
+      return {
+        candidates: [
+          {
+            track: {
+              id: '660e8400-e29b-41d4-a716-446655440001',
+              title: 'Digital Love',
+              artistName: 'Daft Punk',
+              durationMs: 301000,
+            } as any,
+            reason: 'Recommended · Artist radio',
+          },
+        ],
+      };
+    });
+
+    const ok = await playbackService.playTrack(extTrack as any);
+    expect(ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(smartSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        currentTrackId: canonicalUuid,
+        seedArtist: 'Daft Punk',
+        seedTitle: 'Harder Better Faster Stronger',
+      }),
+    );
+    expect(capturedStoreIdAtSmartCall).toBe(canonicalUuid);
+    expect(useQueueStore.getState().items.some((i) => i.origin === 'smart' && i.title === 'Digital Love')).toBe(true);
+  });
+
+  it('in Twin Mode executes Play Now (roomsApi.startPlayback seek=0) for Search/Album/Artist/Discover/Library tracks while keeping Add to Queue and Play Queue Item separate', async () => {
+    const roomId = 'room-twin-playnow';
+    useRoomStore.setState({
+      room: {
+        id: roomId,
+        title: 'Night Drive Twin',
+        inviteCode: 'TEST-TWIN',
+        status: 'active',
+        hostId: testUser.id,
+        ownerId: testUser.id,
+        playback: {
+          roomId,
+          trackId: trackOne.id,
+          isPlaying: true,
+          basePositionMs: 12000,
+          streamGeneration: 2,
+          revision: 5,
+        },
+      } as any,
+      members: [{ id: 'm-1', roomId, userId: testUser.id, role: 'owner', status: 'active' } as any],
+      isJoined: true,
+    });
+    vi.spyOn(roomSocket, 'isConnected').mockReturnValue(true);
+    vi.spyOn(roomSocket, 'getCurrentRoomId').mockReturnValue(roomId);
+    vi.spyOn(roomSocket, 'isPersonal').mockReturnValue(false);
+
+    const startRoomSpy = vi.spyOn(roomsApi, 'startPlayback').mockResolvedValue({} as any);
+    const addQueueSpy = vi.spyOn(queueApi, 'addToQueue').mockResolvedValue({} as any);
+    const playQueueItemSpy = vi.spyOn(roomsApi, 'playQueueItem').mockResolvedValue({} as any);
+    vi.spyOn(audioEngine, 'prepareTransition').mockResolvedValue(undefined);
+
+    const sources = [
+      { id: 'soundcloud:sc-1', provider: 'soundcloud', externalId: 'sc-1', title: 'Search Track', artistName: 'A1', durationMs: 200000 },
+      { id: 'deezer:100', provider: 'deezer', externalId: '100', title: 'Album Track', artistName: 'A2', durationMs: 210000 },
+      { id: 'deezer:101', provider: 'deezer', externalId: '101', title: 'Artist Top Track', artistName: 'A3', durationMs: 195000 },
+      { id: 'discover-uuid-1', title: 'Discover Track', artistName: 'A4', durationMs: 185000 },
+      { id: 'lib-uuid-1', title: 'Playlist Track', artistName: 'A5', durationMs: 225000 },
+    ];
+
+    for (const src of sources) {
+      const ok = await playbackService.playTrack(src as any);
+      expect(ok).toBe(true);
+    }
+
+    expect(startRoomSpy).toHaveBeenCalledTimes(sources.length);
+    for (const call of startRoomSpy.mock.calls) {
+      expect(call[0]).toBe(roomId);
+      expect(call[1]).toEqual(expect.objectContaining({ seekPositionMs: 0 }));
+    }
+    expect(addQueueSpy).not.toHaveBeenCalled();
+
+    // Explicit Add to Queue stays separate
+    await playbackService.addToQueue(trackTwo as any);
+    expect(addQueueSpy).toHaveBeenCalledTimes(1);
+
+    // Queue item click uses playQueueItem
+    await playbackService.playRoomQueueItem({
+      id: 'q-track-1',
+      queueItemId: 'qi-1',
+      title: 'Queued Song',
+      artist: 'A6',
+    });
+    expect(playQueueItemSpy).toHaveBeenCalledWith(roomId, 'qi-1', undefined);
+  });
 });

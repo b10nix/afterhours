@@ -1701,6 +1701,39 @@ export const playbackService = {
 
       this.recordPersonalServerGeneration(started?.streamGeneration, { syncFloor: true });
 
+      const persistedTrackId =
+        typeof started?.trackId === 'string' && started.trackId.trim()
+          ? started.trackId.trim()
+          : typeof started?.track?.id === 'string' && started.track.id.trim()
+            ? started.track.id.trim()
+            : undefined;
+      if (persistedTrackId && isCanonicalUuid(persistedTrackId)) {
+        const activeMeta = usePlayerStore.getState().currentTrack;
+        if (activeMeta && playbackGen === usePlayerStore.getState().playbackGeneration) {
+          usePlayerStore.getState().setCurrentTrack({
+            ...activeMeta,
+            id: persistedTrackId,
+            trackId: persistedTrackId,
+            canonicalTrackId:
+              started?.track?.canonicalTrackId ?? activeMeta.canonicalTrackId,
+            title: started?.track?.title || activeMeta.title,
+            artist:
+              started?.track?.artistName ||
+              started?.track?.artist?.name ||
+              activeMeta.artist,
+            album:
+              started?.track?.albumTitle ||
+              started?.track?.album?.title ||
+              activeMeta.album,
+            artworkUrl: started?.track?.coverUrl || activeMeta.artworkUrl,
+            durationSec:
+              started?.track?.durationMs && started.track.durationMs > 0
+                ? Math.round(started.track.durationMs / 1000)
+                : activeMeta.durationSec,
+          });
+        }
+      }
+
       if (started?.transportMode === 'direct' && started?.streamUrl) {
         if (roomSocket.isPersonal()) {
           roomSocket.leaveRoom();
@@ -2505,8 +2538,20 @@ export const playbackService = {
         manualUpcoming.length > 0
           ? manualUpcoming[manualUpcoming.length - 1].id
           : currentTrackId;
+      const seedTrackMeta =
+        manualUpcoming.length > 0
+          ? {
+              artist: manualUpcoming[manualUpcoming.length - 1].artist,
+              title: manualUpcoming[manualUpcoming.length - 1].title,
+            }
+          : {
+              artist: currentTrack?.artist,
+              title: currentTrack?.title,
+            };
       const res = await queueApi.getPersonalSmartSuggestions({
         currentTrackId: isCanonicalUuid(seedTrackId) ? seedTrackId : undefined,
+        ...(seedTrackMeta.artist?.trim() ? { seedArtist: seedTrackMeta.artist.trim() } : {}),
+        ...(seedTrackMeta.title?.trim() ? { seedTitle: seedTrackMeta.title.trim() } : {}),
         excludeTrackIds: [
           ...(currentTrackId ? [currentTrackId] : []),
           ...manualUpcoming.map((i) => i.id),

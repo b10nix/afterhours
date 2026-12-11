@@ -6,11 +6,9 @@ import {
   CheckCircle2,
   Compass,
   Eye,
-  Globe,
   Loader2,
   Monitor,
   Plus,
-  RefreshCw,
   RotateCcw,
   Save,
   Search,
@@ -22,11 +20,8 @@ import {
   adminDiscoveryApi,
   CustomDiscoveryAlbumItem,
   CustomDiscoverySongItem,
-  DiscoveryAlbumSource,
   DiscoveryConfig,
-  DiscoverySongSource,
   DiscoveryViewDto,
-  LastFmStatusDto,
 } from '../../api/discovery.api';
 import { useUiStore } from '../../stores/ui.store';
 import type { TrackDto } from '../../types/api.types';
@@ -36,22 +31,13 @@ function createEmptyConfig(): DiscoveryConfig {
   return {
     trendingSongs: {
       source: 'custom',
-      lastfmMode: 'global',
-      country: 'United States',
       limit: 12,
       customItems: [],
     },
     trendingAlbums: {
       source: 'custom',
-      tags: ['indie', 'electronic', 'alternative', 'pop'],
       limit: 12,
       customItems: [],
-    },
-    lastfm: {
-      enabled: true,
-      refreshIntervalMinutes: 60,
-      publicApprovalConfirmed: false,
-      attributionText: 'Data provided by Last.fm',
     },
   };
 }
@@ -63,8 +49,6 @@ export const AdminDiscoverySection: React.FC = () => {
   const [isPublished, setIsPublished] = useState(false);
   const [publishedAt, setPublishedAt] = useState<string | null>(null);
   const [hasPublished, setHasPublished] = useState(false);
-  const [lastfmStatus, setLastfmStatus] = useState<LastFmStatusDto | null>(null);
-  const [tagsInput, setTagsInput] = useState('indie, electronic, alternative, pop');
 
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
@@ -91,11 +75,9 @@ export const AdminDiscoverySection: React.FC = () => {
     try {
       const res = await adminDiscoveryApi.getConfig();
       setDraft(res.draft);
-      setTagsInput(res.draft.trendingAlbums.tags.join(', '));
       setIsPublished(res.isPublished);
       setPublishedAt(res.publishedAt);
       setHasPublished(Boolean(res.published));
-      setLastfmStatus(res.lastfmStatus);
     } catch (err: any) {
       setActionError(err?.message || 'Failed to load Discovery configuration.');
     } finally {
@@ -120,25 +102,12 @@ export const AdminDiscoverySection: React.FC = () => {
     void loadCatalogTracks('');
   }, [loadConfig, loadCatalogTracks]);
 
-  const parsedDraftWithTags = (): DiscoveryConfig => ({
-    ...draft,
-    trendingAlbums: {
-      ...draft.trendingAlbums,
-      tags: tagsInput
-        .split(',')
-        .map((t) => t.trim().toLowerCase())
-        .filter(Boolean),
-    },
-  });
-
   const handleSaveDraft = async () => {
     setIsSaving(true);
     setActionError(null);
     try {
-      const next = parsedDraftWithTags();
-      const res = await adminDiscoveryApi.saveDraft(next);
+      const res = await adminDiscoveryApi.saveDraft(draft);
       setDraft(res.draft);
-      setLastfmStatus(res.lastfmStatus);
       addToast({ type: 'success', message: 'Discovery draft saved.' });
     } catch (err: any) {
       setActionError(err?.message || 'Failed to save draft.');
@@ -151,10 +120,9 @@ export const AdminDiscoverySection: React.FC = () => {
     setIsPreviewing(true);
     setActionError(null);
     try {
-      const next = parsedDraftWithTags();
       const view = bypassCache
-        ? await adminDiscoveryApi.refreshCache(next)
-        : await adminDiscoveryApi.previewDraft(next);
+        ? await adminDiscoveryApi.refreshCache(draft)
+        : await adminDiscoveryApi.previewDraft(draft);
       setPreviewView(view);
     } catch (err: any) {
       setActionError(err?.message || 'Preview failed.');
@@ -167,8 +135,7 @@ export const AdminDiscoverySection: React.FC = () => {
     setIsPublishing(true);
     setActionError(null);
     try {
-      const next = parsedDraftWithTags();
-      const res = await adminDiscoveryApi.publish(next);
+      const res = await adminDiscoveryApi.publish(draft);
       setDraft(res.published);
       setIsPublished(true);
       setHasPublished(true);
@@ -200,7 +167,6 @@ export const AdminDiscoverySection: React.FC = () => {
     try {
       const res = await adminDiscoveryApi.restore();
       setDraft(res.draft);
-      setTagsInput(res.draft.trendingAlbums.tags.join(', '));
       addToast({ type: 'info', message: 'Draft restored from last published configuration.' });
     } catch (err: any) {
       setActionError(err?.message || 'Failed to restore published configuration.');
@@ -289,10 +255,6 @@ export const AdminDiscoverySection: React.FC = () => {
     };
     reader.readAsDataURL(file);
   };
-
-  const usesLastFm =
-    draft.trendingSongs.source === 'lastfm' ||
-    draft.trendingAlbums.source === 'lastfm_tags';
 
   if (isLoading) {
     return (
@@ -420,10 +382,10 @@ export const AdminDiscoverySection: React.FC = () => {
           </div>
         )}
 
-        {/* Onboarding & Live Status Summary */}
+        {/* Live Status Summary */}
         <div
           data-testid="discovery-onboarding-status"
-          className="rounded-xl p-3.5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs"
+          className="rounded-xl p-3.5 grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             border: '1px solid var(--border-default)',
@@ -442,9 +404,7 @@ export const AdminDiscoverySection: React.FC = () => {
               Songs Source
             </span>
             <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-              {draft.trendingSongs.source === 'lastfm'
-                ? 'Last.fm'
-                : `Custom (${draft.trendingSongs.customItems.filter((i) => i.enabled).length})`}
+              {`Custom (${draft.trendingSongs.customItems.filter((i) => i.enabled).length})`}
             </span>
           </div>
           <div>
@@ -452,267 +412,9 @@ export const AdminDiscoverySection: React.FC = () => {
               Albums Source
             </span>
             <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-              {draft.trendingAlbums.source === 'lastfm_tags'
-                ? 'Last.fm Tags'
-                : `Custom (${draft.trendingAlbums.customItems.filter((i) => i.enabled).length})`}
+              {`Custom (${draft.trendingAlbums.customItems.filter((i) => i.enabled).length})`}
             </span>
           </div>
-          <div>
-            <span className="block text-[10px] uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-              Last.fm API
-            </span>
-            <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-              {lastfmStatus?.configured ? 'Configured' : 'Missing Key'}
-            </span>
-          </div>
-          <div>
-            <span className="block text-[10px] uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-              Last.fm Public Gate
-            </span>
-            <span
-              className="font-semibold"
-              style={{
-                color: lastfmStatus?.publicApprovalConfirmed
-                  ? 'var(--accent)'
-                  : 'var(--text-secondary)',
-              }}
-            >
-              {lastfmStatus?.publicApprovalConfirmed ? 'Approved' : 'Gated (false)'}
-            </span>
-          </div>
-          <div>
-            <span className="block text-[10px] uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-              Last Refresh
-            </span>
-            <span className="font-semibold truncate block" style={{ color: 'var(--text-primary)' }}>
-              {lastfmStatus?.lastSuccessfulRefreshAt
-                ? new Date(lastfmStatus.lastSuccessfulRefreshAt).toLocaleTimeString()
-                : 'Never'}
-            </span>
-          </div>
-        </div>
-
-        {/* Independent Source Selectors */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div
-            className="rounded-xl p-3.5 space-y-2.5"
-            style={{
-              backgroundColor: 'var(--bg-elevated)',
-              border: '1px solid var(--border-default)',
-            }}
-          >
-            <label className="block text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-              Trending Songs Source
-            </label>
-            <select
-              data-testid="discovery-songs-source-select"
-              value={draft.trendingSongs.source}
-              onChange={(e) =>
-                setDraft((prev) => ({
-                  ...prev,
-                  trendingSongs: {
-                    ...prev.trendingSongs,
-                    source: e.target.value as DiscoverySongSource,
-                  },
-                }))
-              }
-              className="w-full rounded-lg px-3 py-1.5 text-xs border"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                borderColor: 'var(--border-default)',
-                color: 'var(--text-primary)',
-              }}
-            >
-              <option value="custom">Custom Catalog Songs</option>
-              <option value="lastfm">Last.fm Charts</option>
-            </select>
-
-            {draft.trendingSongs.source === 'lastfm' && (
-              <div className="grid grid-cols-2 gap-2 pt-1">
-                <select
-                  value={draft.trendingSongs.lastfmMode}
-                  onChange={(e) =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      trendingSongs: {
-                        ...prev.trendingSongs,
-                        lastfmMode: e.target.value as 'global' | 'country',
-                      },
-                    }))
-                  }
-                  className="rounded-lg px-2.5 py-1.5 text-xs border"
-                  style={{
-                    backgroundColor: 'var(--bg-surface)',
-                    borderColor: 'var(--border-default)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  <option value="global">Global Top Tracks</option>
-                  <option value="country">Country Top Tracks</option>
-                </select>
-                {draft.trendingSongs.lastfmMode === 'country' ? (
-                  <input
-                    type="text"
-                    value={draft.trendingSongs.country}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        trendingSongs: { ...prev.trendingSongs, country: e.target.value },
-                      }))
-                    }
-                    placeholder="Country (e.g. United States)"
-                    className="rounded-lg px-2.5 py-1.5 text-xs border"
-                    style={{
-                      backgroundColor: 'var(--bg-surface)',
-                      borderColor: 'var(--border-default)',
-                      color: 'var(--text-primary)',
-                    }}
-                  />
-                ) : (
-                  <input
-                    type="number"
-                    min={1}
-                    max={50}
-                    value={draft.trendingSongs.limit}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        trendingSongs: { ...prev.trendingSongs, limit: Number(e.target.value) || 12 },
-                      }))
-                    }
-                    placeholder="Track limit"
-                    className="rounded-lg px-2.5 py-1.5 text-xs border"
-                    style={{
-                      backgroundColor: 'var(--bg-surface)',
-                      borderColor: 'var(--border-default)',
-                      color: 'var(--text-primary)',
-                    }}
-                  />
-                )}
-              </div>
-            )}
-          </div>
-
-          <div
-            className="rounded-xl p-3.5 space-y-2.5"
-            style={{
-              backgroundColor: 'var(--bg-elevated)',
-              border: '1px solid var(--border-default)',
-            }}
-          >
-            <label className="block text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-              Trending Albums Source
-            </label>
-            <select
-              data-testid="discovery-albums-source-select"
-              value={draft.trendingAlbums.source}
-              onChange={(e) =>
-                setDraft((prev) => ({
-                  ...prev,
-                  trendingAlbums: {
-                    ...prev.trendingAlbums,
-                    source: e.target.value as DiscoveryAlbumSource,
-                  },
-                }))
-              }
-              className="w-full rounded-lg px-3 py-1.5 text-xs border"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                borderColor: 'var(--border-default)',
-                color: 'var(--text-primary)',
-              }}
-            >
-              <option value="custom">Custom Album Collections</option>
-              <option value="lastfm_tags">Last.fm Tag Charts</option>
-            </select>
-
-            {draft.trendingAlbums.source === 'lastfm_tags' && (
-              <div className="space-y-1.5 pt-1">
-                <input
-                  type="text"
-                  value={tagsInput}
-                  onChange={(e) => setTagsInput(e.target.value)}
-                  placeholder="Tags (comma-separated, e.g. indie, pop, electronic)"
-                  className="w-full rounded-lg px-2.5 py-1.5 text-xs border"
-                  style={{
-                    backgroundColor: 'var(--bg-surface)',
-                    borderColor: 'var(--border-default)',
-                    color: 'var(--text-primary)',
-                  }}
-                />
-                <p className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                  Last.fm provides tag-based album charts (`tag.getTopAlbums`), labeled accurately per tag.
-                </p>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Last.fm Status & Compliance Gate */}
-        <div
-          className="rounded-xl p-3.5 space-y-2.5"
-          style={{
-            backgroundColor: 'var(--bg-elevated)',
-            border: '1px solid var(--border-default)',
-          }}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-              <Globe className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
-              <span>Last.fm Integration &amp; Terms Compliance</span>
-            </div>
-            <div className="flex items-center gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              <span>API Key: {lastfmStatus?.configured ? 'Configured' : 'Missing'}</span>
-              <span>·</span>
-              <span>Cache: {lastfmStatus?.cacheStatus ?? 'idle'}</span>
-              <button
-                type="button"
-                onClick={() => void handlePreview(true)}
-                className="inline-flex items-center gap-1 underline"
-                style={{ color: 'var(--accent)' }}
-              >
-                <RefreshCw className="w-3 h-3" />
-                <span>Refresh Cache</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-4 text-xs">
-            <label className="inline-flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={draft.lastfm.enabled}
-                onChange={(e) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    lastfm: { ...prev.lastfm, enabled: e.target.checked },
-                  }))
-                }
-              />
-              <span>Enable Last.fm provider</span>
-            </label>
-
-            <span
-              data-testid="lastfm-approval-gate-status"
-              className="px-2.5 py-1 rounded-full text-[11px] font-semibold"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                border: '1px solid var(--border-default)',
-                color: lastfmStatus?.publicApprovalConfirmed
-                  ? 'var(--accent)'
-                  : 'var(--text-secondary)',
-              }}
-            >
-              Server Gate (LASTFM_PUBLIC_USE_APPROVED):{' '}
-              {lastfmStatus?.publicApprovalConfirmed ? 'true (Approved)' : 'false (Gated)'}
-            </span>
-          </div>
-
-          {usesLastFm && !lastfmStatus?.publicApprovalConfirmed && (
-            <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              Approval gate active: Last.fm images are never used, and public publishing of Last.fm sections is blocked until operator sets <code>LASTFM_PUBLIC_USE_APPROVED=true</code> on the server. Draft Preview remains available, and Custom Discovery can be published anytime.
-            </p>
-          )}
         </div>
       </div>
 

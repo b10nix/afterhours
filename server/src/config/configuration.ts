@@ -66,12 +66,6 @@ export interface AppConfig {
     prefetchEnabled: boolean;
     prefetchMaxConcurrent: number;
   };
-  lastfm: {
-    apiKey?: string;
-    userAgent: string;
-    isConfigured: boolean;
-    publicUseApproved: boolean;
-  };
   r2: {
     accountId?: string;
     accessKeyId?: string;
@@ -204,16 +198,6 @@ export default (): AppConfig => {
       prefetchEnabled: process.env.YTDLP_PREFETCH_ENABLED === 'true',
       prefetchMaxConcurrent: parseInt(process.env.YTDLP_PREFETCH_MAX_CONCURRENT || '1', 10),
     },
-    lastfm: (() => {
-      const rawKey = process.env.LASTFM_API_KEY?.trim().replace(/^['"]+|['"]+$/g, '');
-      const apiKey = rawKey && !rawKey.startsWith('placeholder') ? rawKey : undefined;
-      return {
-        apiKey,
-        userAgent: process.env.LASTFM_USER_AGENT?.trim() || 'Afterhours/2.0 (server-discovery)',
-        isConfigured: Boolean(apiKey),
-        publicUseApproved: process.env.LASTFM_PUBLIC_USE_APPROVED === 'true',
-      };
-    })(),
     r2: (() => {
       const clean = (val?: string) => {
         const trimmed = val?.trim().replace(/^['"]+|['"]+$/g, '');

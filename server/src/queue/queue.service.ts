@@ -10,7 +10,8 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
-import { Room, RoomMember, RoomQueueItem, RoomStatus, Track } from '../database/entities';
+import { Room, RoomMember, RoomQueueItem, RoomStatus, Track, TrackSourceStatus, TrackSourceType } from '../database/entities';
+import { isPreviewOnlyTrack } from '../providers/search-relevance.util';
 import { WsBroadcasterService } from '../rooms/gateway/ws-broadcaster.service';
 import {
   defaultJamStateCoordinator,
@@ -33,6 +34,7 @@ export interface AddToQueueInput {
   durationMs?: number;
   position?: 'end' | 'next';
   allowDuplicate?: boolean;
+  isPreviewOnly?: boolean;
 }
 
 const SMART_QUEUE_TARGET_SIZE = 4;
@@ -96,8 +98,24 @@ export class QueueService {
       throw new BadRequestException('Either trackId or provider and externalId is required');
     }
 
+    if (
+      params.isPreviewOnly === true ||
+      (params.provider &&
+        isPreviewOnlyTrack({
+          provider: params.provider,
+          isPreviewOnly: params.isPreviewOnly,
+          isPlayable: true,
+        }))
+    ) {
+      throw new BadRequestException('Preview-only tracks cannot be added to the queue');
+    }
+
     if (this.roomsPlaybackService) {
-      return this.roomsPlaybackService.ensureTrackEntity(params);
+      const resolved = await this.roomsPlaybackService.ensureTrackEntity(params);
+      if (this.isTrackOnlyDeezerPreview(resolved)) {
+        throw new BadRequestException('Preview-only tracks cannot be added to the queue');
+      }
+      return resolved;
     }
 
     if (!params.trackId) {
@@ -106,12 +124,33 @@ export class QueueService {
 
     const track = await this.trackRepo.findOne({
       where: { id: params.trackId },
-      relations: ['artist', 'album'],
+      relations: ['artist', 'album', 'sources'],
     });
     if (!track) {
       throw new NotFoundException(`Track with ID ${params.trackId} not found`);
     }
+    if (this.isTrackOnlyDeezerPreview(track)) {
+      throw new BadRequestException('Preview-only tracks cannot be added to the queue');
+    }
     return track;
+  }
+
+  private isTrackOnlyDeezerPreview(track: Track | null | undefined): boolean {
+    if (!track?.sources || track.sources.length === 0) {
+      return false;
+    }
+    const activeSources = track.sources.filter(
+      (s) => s.status === TrackSourceStatus.Active,
+    );
+    if (activeSources.length === 0) return false;
+    const hasFullPlayable = activeSources.some(
+      (s) =>
+        s.sourceType === TrackSourceType.LocalFlac ||
+        (s.sourceType === TrackSourceType.External &&
+          (s.provider || '').toLowerCase() !== 'deezer' &&
+          Boolean(s.externalId)),
+    );
+    return !hasFullPlayable;
   }
 
   /**
@@ -156,23 +195,36 @@ export class QueueService {
     if (room.smartQueueEnabled === false) {
       const smartOnly = items.filter((i) => i.origin === 'smart');
       if (smartOnly.length > 0) {
-        await this.queueRepo.remove(smartOnly);
-        await this.compactPositions(roomId);
-        return this.getQueue(roomId);
+        return this.coordinator.runExclusive(roomId, async () => {
+          const latest = await this.getQueue(roomId);
+          const toRemove = latest.filter((i) => i.origin === 'smart');
+          if (toRemove.length > 0) {
+            await this.queueRepo.remove(toRemove);
+            await this.compactPositions(roomId);
+            return this.getQueue(roomId);
+          }
+          return latest;
+        });
       }
       return items;
     }
 
-    let manualItems = items.filter((i) => i.origin !== 'smart');
-    let smartItems = items.filter((i) => i.origin === 'smart');
+    const manualItems = items.filter((i) => i.origin !== 'smart');
+    const smartItems = items.filter((i) => i.origin === 'smart');
 
     if (options?.forceRefresh && smartItems.length > 0) {
-      await this.queueRepo.remove(smartItems);
-      smartItems = [];
-      await this.compactPositions(roomId);
+      await this.coordinator.runExclusive(roomId, async () => {
+        const latest = await this.getQueue(roomId);
+        const existingSmart = latest.filter((i) => i.origin === 'smart');
+        if (existingSmart.length > 0) {
+          await this.queueRepo.remove(existingSmart);
+          await this.compactPositions(roomId);
+        }
+      });
     }
 
-    const needed = Math.max(0, SMART_QUEUE_TARGET_SIZE - smartItems.length);
+    const currentSmartCount = options?.forceRefresh ? 0 : smartItems.length;
+    const needed = Math.max(0, SMART_QUEUE_TARGET_SIZE - currentSmartCount);
     if (needed === 0) {
       return items;
     }
@@ -189,9 +241,11 @@ export class QueueService {
 
     const excludeTrackIds = [
       ...manualItems.map((i) => i.trackId),
-      ...smartItems.map((i) => i.trackId),
+      ...(options?.forceRefresh ? [] : smartItems.map((i) => i.trackId)),
     ];
 
+    // Execute external recommendation lookups outside the room coordinator lock
+    // so Stage B playback start and manual queue mutations are never blocked.
     const candidates = await this.smartQueueService.generateCandidates({
       seedTrackId,
       excludeTrackIds,
@@ -204,20 +258,55 @@ export class QueueService {
       return items;
     }
 
-    const startPos = manualItems.length + smartItems.length;
-    const newSmartRows = candidates.map((candidate, idx) =>
-      this.queueRepo.create({
-        roomId,
-        trackId: candidate.track.id,
-        position: startPos + idx,
-        origin: 'smart',
-        smartReason: candidate.reason,
-        addedById: null,
-      }),
-    );
+    return this.coordinator.runExclusive(roomId, async () => {
+      const latestItems = await this.getQueue(roomId);
+      const latestRoom = await this.roomRepo.findOne({
+        where: { id: roomId },
+        relations: ['playback'],
+      });
+      if (!latestRoom || latestRoom.status === RoomStatus.Closed || latestRoom.smartQueueEnabled === false) {
+        return latestItems;
+      }
 
-    await this.queueRepo.save(newSmartRows);
-    return this.getQueue(roomId);
+      if (
+        options?.currentTrackId &&
+        latestRoom.playback?.trackId &&
+        latestRoom.playback.trackId !== options.currentTrackId
+      ) {
+        return latestItems;
+      }
+
+      const latestManual = latestItems.filter((i) => i.origin !== 'smart');
+      const latestSmart = latestItems.filter((i) => i.origin === 'smart');
+      const stillNeeded = Math.max(0, SMART_QUEUE_TARGET_SIZE - latestSmart.length);
+      if (stillNeeded === 0) {
+        return latestItems;
+      }
+
+      const existingIds = new Set(latestItems.map((i) => i.trackId).filter(Boolean));
+      const uniqueCandidates = candidates
+        .filter((c) => c.track?.id && !existingIds.has(c.track.id))
+        .slice(0, stillNeeded);
+
+      if (uniqueCandidates.length === 0) {
+        return latestItems;
+      }
+
+      const startPos = latestManual.length + latestSmart.length;
+      const newSmartRows = uniqueCandidates.map((candidate, idx) =>
+        this.queueRepo.create({
+          roomId,
+          trackId: candidate.track.id,
+          position: startPos + idx,
+          origin: 'smart',
+          smartReason: candidate.reason,
+          addedById: null,
+        }),
+      );
+
+      await this.queueRepo.save(newSmartRows);
+      return this.getQueue(roomId);
+    });
   }
 
   /**

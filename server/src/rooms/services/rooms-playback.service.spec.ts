@@ -1376,4 +1376,200 @@ describe('RoomsPlaybackService', () => {
       expect(res.source.uri).toBe('https://rr1.googlevideo.com/videoplayback?full=1');
     });
   });
+
+  describe('Personal Direct Play Reuse + Non-Blocking Twin Smart Queue Sync', () => {
+    it('forwards pre-resolved SoundCloud source into downloadAudioToFile without extra yt-dlp spawn and attaches sanitized timing telemetry', async () => {
+      const preResolved = {
+        sourceType: 'url' as const,
+        uri: 'https://cf-media.sndcdn.com/full.m4a?Policy=SECRET_TOKEN',
+        ext: 'm4a',
+        codec: 'mp4a.40.2',
+        isHls: false,
+        seekable: true,
+      };
+      const tmpDir = await require('fs').promises.mkdtemp(
+        require('path').join(require('os').tmpdir(), 'direct-reuse-'),
+      );
+      const fakeM4a = Buffer.from([
+        0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20, 0x00, 0x00, 0x00, 0x00, 0x6d, 0x70, 0x34, 0x61,
+      ]);
+
+      const soundcloudDownloadMock = jest.fn().mockImplementation(async (_extId: string, partPath: string) => {
+        await require('fs').promises.writeFile(partPath, fakeM4a);
+        return { ext: '.m4a', codec: 'mp4a.40.2', bitrateKbps: 160, durationMs: 200000 };
+      });
+      const localProvider = {
+        backend: 'local_disk',
+        headObject: jest.fn().mockResolvedValue({ sizeBytes: fakeM4a.length, etag: '"e1"' }),
+        getReadableInput: jest.fn().mockImplementation(async (key: string) => ({
+          type: 'path',
+          target: require('path').join(tmpDir, key),
+        })),
+      };
+      const hotCacheSvc: any = {
+        isEnabled: () => true,
+        getMaxTrackSizeBytes: () => 50 * 1024 * 1024,
+        getReadyEntry: jest.fn().mockResolvedValue(null),
+        findReadyCanonicalEntry: jest.fn().mockResolvedValue(null),
+        cacheTrackSingleFlight: jest.fn().mockImplementation(async (_meta: any, dl: (p: string) => Promise<any>) => {
+          const partPath = require('path').join(tmpDir, 'hot-cache.m4a.part');
+          await dl(partPath);
+          const finalKey = 'hot-cache.m4a';
+          await require('fs').promises.rename(partPath, require('path').join(tmpDir, finalKey));
+          return {
+            id: 'hc-1',
+            storageBackend: 'local_disk',
+            storageKey: finalKey,
+            codec: 'mp4a.40.2',
+            container: 'mp4',
+          };
+        }),
+      };
+
+      const directSvc = new RoomsPlaybackService(
+        {} as any,
+        {} as any,
+        {
+          findOne: jest.fn().mockResolvedValue({
+            id: 'aaaaaaaa-0000-4000-8000-000000000001',
+            title: 'Midnight Drift',
+            artistName: 'Daft Punk',
+            canonicalTrackId: 'ct-sc-1',
+            sources: [],
+          }),
+        } as any,
+        { findOne: jest.fn().mockResolvedValue(null) } as any,
+        audioService,
+        wsBroadcaster,
+        {
+          getProvider: jest.fn((p: string) => (p === 'soundcloud' ? { getCapabilities: () => ({ canStream: true }), isEnabled: () => true } : null)),
+        } as any,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { getProvider: jest.fn().mockReturnValue(localProvider), getLocalDiskProvider: jest.fn().mockReturnValue({ getRootDir: () => tmpDir }) } as any,
+        hotCacheSvc,
+        { downloadAudioToFile: soundcloudDownloadMock } as any,
+        undefined,
+        { isVaultOnlyMode: jest.fn().mockResolvedValue(false) } as any,
+        { getPolicy: jest.fn().mockResolvedValue({ vaultEnabled: false, deezerEnabled: false, soundcloudEnabled: true, youtubeMode: 'off' }) } as any,
+        undefined,
+        undefined,
+        undefined,
+        {
+          resolveCanonicalTrack: jest.fn().mockResolvedValue({
+            canonicalTrackId: 'ct-sc-1',
+            playable: true,
+            preferredProvider: 'soundcloud',
+            preferredExternalId: 'daftpunk/midnight-drift',
+            resolvedSource: preResolved,
+          }),
+        } as any,
+      );
+
+      const resolved = await directSvc.resolveTrackForPersonalDirectPlay({
+        trackId: 'aaaaaaaa-0000-4000-8000-000000000001',
+      });
+
+      expect(soundcloudDownloadMock).toHaveBeenCalledWith(
+        'daftpunk/midnight-drift',
+        expect.any(String),
+        expect.objectContaining({
+          preResolved,
+          maxBytes: 50 * 1024 * 1024,
+        }),
+      );
+      expect(resolved.timing).toMatchObject({
+        cacheHit: false,
+        provider: 'soundcloud',
+        storageBackend: 'local_disk',
+        sizeBytes: fakeM4a.length,
+      });
+      expect(JSON.stringify(resolved.timing)).not.toContain('SECRET_TOKEN');
+
+      await require('fs').promises.rm(tmpDir, { recursive: true, force: true });
+    });
+
+    it('runs Twin syncSmartQueueBuffer asynchronously without blocking Stage B startup and catches async sync errors cleanly', async () => {
+      let resolveSlowSync!: () => void;
+      const slowSyncStarted = new Promise<void>((res) => {
+        resolveSlowSync = res;
+      });
+      let releaseSync!: () => void;
+      const syncBlocker = new Promise<void>((res) => {
+        releaseSync = res;
+      });
+
+      const mockQueueService: any = {
+        syncSmartQueueBuffer: jest.fn().mockImplementation(async () => {
+          resolveSlowSync();
+          await syncBlocker;
+          throw new Error('Transient Deezer timeout');
+        }),
+        broadcastQueueUpdated: jest.fn(),
+      };
+
+      const playbackState: any = {
+        roomId,
+        trackId: null,
+        isPlaying: false,
+        status: 'idle',
+        basePositionMs: 0,
+        streamGeneration: 1,
+        revision: 1,
+      };
+      roomRepo.findOne.mockResolvedValue({
+        id: roomId,
+        status: RoomStatus.Active,
+        hostId,
+        ownerId,
+        playback: playbackState,
+      });
+      trackRepo.findOne.mockResolvedValue({
+        id: '11111111-2222-4333-8444-555555555555',
+        title: 'Fast Twin Track',
+        artistName: 'Test Artist',
+        durationMs: 180000,
+        sources: [{ sourceType: 'local_flac', mediaAsset: { storageKey: '/app/test-data/sine.wav' } }],
+      });
+      jest.spyOn(require('fs'), 'existsSync').mockReturnValue(true);
+
+      const nonBlockingSvc = new RoomsPlaybackService(
+        roomRepo,
+        {
+          findOne: jest.fn().mockResolvedValue(playbackState),
+          create: jest.fn((x) => x),
+          save: jest.fn(async (x) => Object.assign(playbackState, x)),
+          update: jest.fn(),
+        } as any,
+        trackRepo,
+        trackSourceRepo,
+        audioService,
+        wsBroadcaster,
+        {
+          getProvider: jest.fn().mockReturnValue({
+            getCapabilities: () => ({ canStream: true }),
+          }),
+          getTrackDetails: jest.fn(),
+          resolvePlayback: jest.fn(),
+        } as any,
+        mockQueueService,
+      );
+
+      // Must return promptly BEFORE slow sync finishes!
+      const result = await nonBlockingSvc.startPlayback(roomId, hostId, {
+        trackId: '11111111-2222-4333-8444-555555555555',
+        seekPositionMs: 0,
+      });
+      expect(result.trackId).toBe('11111111-2222-4333-8444-555555555555');
+      await slowSyncStarted;
+      expect(mockQueueService.syncSmartQueueBuffer).toHaveBeenCalledTimes(1);
+
+      releaseSync();
+      await nonBlockingSvc.waitForPreparation(roomId);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+  });
 });

@@ -8,6 +8,7 @@ import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { RedisCacheService } from '../cache/redis-cache.service';
 import {
   IMusicProvider,
   NormalizedAlbum,
@@ -70,6 +71,40 @@ export interface DeezerVerificationResult {
   errorCategory: string;
   details: string;
 }
+
+export interface DeezerSimilarRecommendation {
+  artistName: string;
+  trackName: string;
+  deezerTrackId?: string;
+  deezerArtistId?: string;
+  source: 'deezer_radio' | 'deezer_related';
+}
+
+export interface DeezerRecommendationOptions {
+  artistId?: string | null;
+  maxSeedArtistTracks?: number;
+  maxPerRelatedArtist?: number;
+  minDistinctArtists?: number;
+  maxRelatedArtistsToFetch?: number;
+}
+
+export const DEEZER_REC_CACHE_TTLS_SEC = {
+  ARTIST_ID: 24 * 3600,
+  ARTIST_ID_MISS: 15 * 60,
+  ARTIST_RADIO: 6 * 3600,
+  RELATED_ARTISTS: 24 * 3600,
+  RELATED_TOP_TRACKS: 12 * 3600,
+  FINAL_RECOMMENDATIONS: 6 * 3600,
+} as const;
+
+const DEEZER_REC_DEFAULTS = {
+  MAX_SEED_ARTIST_TRACKS: 1,
+  MAX_PER_RELATED_ARTIST: 2,
+  MIN_DISTINCT_ARTISTS: 3,
+  MAX_RELATED_ARTISTS: 5,
+  RELATED_CONCURRENCY: 2,
+  ARTIST_ERROR_COOLDOWN_MS: 5 * 60_000,
+} as const;
 
 interface DeezerApiErrorPayload {
   type?: string;
@@ -142,8 +177,17 @@ export class DeezerProvider implements IMusicProvider {
     value: { available: boolean; country?: string; reason?: string };
     expiresAtMs: number;
   } | null = null;
+  private publicRecommendCooldownUntilMs = 0;
+  private readonly recommendErrorCooldowns = new Map<string, number>();
+  private readonly memoryRecCache = new Map<
+    string,
+    { value: unknown; expiresAtMs: number }
+  >();
 
-  constructor(@Optional() private readonly configService?: ConfigService) {
+  constructor(
+    @Optional() private readonly configService?: ConfigService,
+    @Optional() private readonly redisCache?: RedisCacheService,
+  ) {
     this.enabled = this.configService?.get<boolean>('deezer.enabled', true) ?? true;
   }
 
@@ -502,6 +546,632 @@ export class DeezerProvider implements IMusicProvider {
     const total = Number.isFinite(data?.total) ? Number(data!.total) : items.length + cleanOffset;
     const hasMore = Boolean(data?.next) || cleanOffset + items.length < total;
     return { items, total, offset: cleanOffset, limit: take, hasMore };
+  }
+
+  /**
+   * Keyless Deezer public catalog recommendation engine used by Smart Queue.
+   * Never returns playable audio URLs (Deezer 30s previews are never treated as full-length audio).
+   */
+  public async findArtistIdByName(artistName: string): Promise<string | null> {
+    const cleanName = (artistName || '').trim();
+    if (!cleanName || !this.isEnabled()) return null;
+
+    const normTarget = this.normalizeRecommendationKey(cleanName);
+    if (!normTarget) return null;
+
+    const cacheKey = `deezer:rec:v1:artist-id:${normTarget}`;
+    const cached = await this.getRecCached<{ artistId: string | null }>(cacheKey);
+    if (cached !== null) {
+      return cached.artistId;
+    }
+
+    if (this.isRecommendationCoolingDown(`lookup:${normTarget}`)) {
+      return null;
+    }
+
+    try {
+      const url = `https://api.deezer.com/search/artist?q=${encodeURIComponent(cleanName)}&limit=8`;
+      const res = await this.fetchJsonPublicRecommendation<DeezerApiListResponse<DeezerApiArtist>>(
+        url,
+        `lookup:${normTarget}`,
+      );
+      if (!res.ok) {
+        return null;
+      }
+
+      const artists = Array.isArray(res.data?.data) ? res.data.data : [];
+      if (artists.length === 0) {
+        await this.setRecCached(
+          cacheKey,
+          { artistId: null },
+          DEEZER_REC_CACHE_TTLS_SEC.ARTIST_ID_MISS,
+        );
+        return null;
+      }
+
+      const normNoLeadingThe = normTarget.replace(/^the\s+/, '');
+      const exactMatches = artists.filter((a) => {
+        const candNorm = this.normalizeRecommendationKey(a.name || '');
+        if (!candNorm) return false;
+        return (
+          candNorm === normTarget ||
+          (normNoLeadingThe.length >= 2 &&
+            candNorm.replace(/^the\s+/, '') === normNoLeadingThe)
+        );
+      });
+
+      if (exactMatches.length === 0) {
+        await this.setRecCached(
+          cacheKey,
+          { artistId: null },
+          DEEZER_REC_CACHE_TTLS_SEC.ARTIST_ID_MISS,
+        );
+        return null;
+      }
+
+      let chosen: DeezerApiArtist | null = null;
+      if (exactMatches.length === 1) {
+        chosen = exactMatches[0];
+      } else {
+        const ranked = [...exactMatches].sort(
+          (a, b) => Number(b.nb_fan ?? 0) - Number(a.nb_fan ?? 0),
+        );
+        const topFans = Number(ranked[0]?.nb_fan ?? 0);
+        const secondFans = Number(ranked[1]?.nb_fan ?? 0);
+        if (topFans >= 1000 && topFans >= secondFans * 3) {
+          chosen = ranked[0];
+        }
+      }
+
+      const artistId = chosen?.id ? String(chosen.id) : null;
+      await this.setRecCached(
+        cacheKey,
+        { artistId },
+        artistId
+          ? DEEZER_REC_CACHE_TTLS_SEC.ARTIST_ID
+          : DEEZER_REC_CACHE_TTLS_SEC.ARTIST_ID_MISS,
+      );
+      return artistId;
+    } catch (err: unknown) {
+      this.logger.debug(
+        `[DeezerRecommend] Artist lookup failed for "${cleanName}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return null;
+    }
+  }
+
+  public async getArtistRadio(
+    artistId: string,
+    limit = 20,
+  ): Promise<DeezerSimilarRecommendation[]> {
+    const cleanId = (artistId || '').trim();
+    if (!/^\d+$/.test(cleanId) || !this.isEnabled()) return [];
+
+    const take = Math.min(Math.max(1, limit), 25);
+    const cacheKey = `deezer:rec:v1:radio:${cleanId}`;
+    const cached = await this.getRecCached<DeezerSimilarRecommendation[]>(cacheKey);
+    if (cached !== null) {
+      return cached.slice(0, take);
+    }
+
+    if (this.isRecommendationCoolingDown(`radio:${cleanId}`)) return [];
+
+    try {
+      const res = await this.fetchJsonPublicRecommendation<DeezerApiListResponse<DeezerApiTrack>>(
+        `https://api.deezer.com/artist/${cleanId}/radio?limit=25`,
+        `radio:${cleanId}`,
+      );
+      if (!res.ok) return [];
+      const rows = Array.isArray(res.data?.data) ? res.data.data : [];
+      const mapped = this.mapPublicRecommendTracks(rows, 'deezer_radio');
+      if (mapped.length > 0) {
+        await this.setRecCached(
+          cacheKey,
+          mapped,
+          DEEZER_REC_CACHE_TTLS_SEC.ARTIST_RADIO,
+        );
+      }
+      return mapped.slice(0, take);
+    } catch (err: unknown) {
+      this.logger.debug(
+        `[DeezerRecommend] /artist/${cleanId}/radio unavailable: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return [];
+    }
+  }
+
+  public async getRelatedArtists(
+    artistId: string,
+    limit = 6,
+  ): Promise<Array<{ id: string; name: string }>> {
+    const cleanId = (artistId || '').trim();
+    if (!/^\d+$/.test(cleanId) || !this.isEnabled()) return [];
+
+    const take = Math.min(Math.max(1, limit), 10);
+    const cacheKey = `deezer:rec:v1:related:${cleanId}`;
+    const cached = await this.getRecCached<Array<{ id: string; name: string }>>(cacheKey);
+    if (cached !== null) {
+      return cached.slice(0, take);
+    }
+
+    if (this.isRecommendationCoolingDown(`related:${cleanId}`)) return [];
+
+    try {
+      const res = await this.fetchJsonPublicRecommendation<DeezerApiListResponse<DeezerApiArtist>>(
+        `https://api.deezer.com/artist/${cleanId}/related?limit=10`,
+        `related:${cleanId}`,
+      );
+      if (!res.ok) return [];
+      const rows = Array.isArray(res.data?.data) ? res.data.data : [];
+      const mapped = rows
+        .map((a) => ({
+          id: a?.id ? String(a.id) : '',
+          name: (a?.name || '').trim(),
+        }))
+        .filter((a) => /^\d+$/.test(a.id) && Boolean(a.name));
+      if (mapped.length > 0) {
+        await this.setRecCached(
+          cacheKey,
+          mapped,
+          DEEZER_REC_CACHE_TTLS_SEC.RELATED_ARTISTS,
+        );
+      }
+      return mapped.slice(0, take);
+    } catch (err: unknown) {
+      this.logger.debug(
+        `[DeezerRecommend] /artist/${cleanId}/related unavailable: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return [];
+    }
+  }
+
+  public async getArtistTopTracksForRecommendations(
+    artistId: string,
+    limit = 5,
+  ): Promise<DeezerSimilarRecommendation[]> {
+    const cleanId = (artistId || '').trim();
+    if (!/^\d+$/.test(cleanId) || !this.isEnabled()) return [];
+
+    const take = Math.min(Math.max(1, limit), 10);
+    const cacheKey = `deezer:rec:v1:top:${cleanId}`;
+    const cached = await this.getRecCached<DeezerSimilarRecommendation[]>(cacheKey);
+    if (cached !== null) {
+      return cached.slice(0, take);
+    }
+
+    if (this.isRecommendationCoolingDown(`top:${cleanId}`)) return [];
+
+    try {
+      const res = await this.fetchJsonPublicRecommendation<DeezerApiListResponse<DeezerApiTrack>>(
+        `https://api.deezer.com/artist/${cleanId}/top?limit=10`,
+        `top:${cleanId}`,
+      );
+      if (!res.ok) return [];
+      const rows = Array.isArray(res.data?.data) ? res.data.data : [];
+      const mapped = this.mapPublicRecommendTracks(rows, 'deezer_related');
+      if (mapped.length > 0) {
+        await this.setRecCached(
+          cacheKey,
+          mapped,
+          DEEZER_REC_CACHE_TTLS_SEC.RELATED_TOP_TRACKS,
+        );
+      }
+      return mapped.slice(0, take);
+    } catch (err: unknown) {
+      this.logger.debug(
+        `[DeezerRecommend] /artist/${cleanId}/top unavailable: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return [];
+    }
+  }
+
+  public async getSimilarTrackRecommendations(
+    artistName: string,
+    excludeTitle?: string,
+    limit = 15,
+    options?: DeezerRecommendationOptions,
+  ): Promise<DeezerSimilarRecommendation[]> {
+    const cleanArtist = (artistName || '').trim();
+    const explicitArtistId =
+      options?.artistId && /^\d+$/.test(options.artistId.trim())
+        ? options.artistId.trim()
+        : null;
+    if ((!cleanArtist && !explicitArtistId) || !this.isEnabled()) return [];
+
+    const artistId = explicitArtistId || (await this.findArtistIdByName(cleanArtist));
+    if (!artistId) {
+      return [];
+    }
+
+    const take = Math.min(Math.max(1, limit), 25);
+    const normExcludeTitle = this.normalizeRecommendationKey(excludeTitle || '');
+    const normSeedArtist = this.normalizeRecommendationKey(cleanArtist);
+
+    const setCacheKey = `deezer:rec:v1:set:${artistId}:${normExcludeTitle || '_'}`;
+    const cachedSet = await this.getRecCached<DeezerSimilarRecommendation[]>(setCacheKey);
+    if (cachedSet !== null) {
+      return cachedSet.slice(0, take);
+    }
+
+    const maxSeedArtistTracks = Math.max(
+      0,
+      options?.maxSeedArtistTracks ?? DEEZER_REC_DEFAULTS.MAX_SEED_ARTIST_TRACKS,
+    );
+    const maxPerRelatedArtist = Math.max(
+      1,
+      options?.maxPerRelatedArtist ?? DEEZER_REC_DEFAULTS.MAX_PER_RELATED_ARTIST,
+    );
+    const minDistinctArtists = Math.max(
+      1,
+      options?.minDistinctArtists ?? DEEZER_REC_DEFAULTS.MIN_DISTINCT_ARTISTS,
+    );
+    const maxRelatedArtistsToFetch = Math.min(
+      Math.max(1, options?.maxRelatedArtistsToFetch ?? DEEZER_REC_DEFAULTS.MAX_RELATED_ARTISTS),
+      8,
+    );
+
+    const radioTracks = await this.getArtistRadio(artistId, Math.max(take * 2, 20));
+    const distinctNonSeedInRadio = new Set<string>();
+    let radioNonSeedCount = 0;
+    for (const item of radioTracks) {
+      const aNorm = this.normalizeRecommendationKey(item.artistName);
+      const tNorm = this.normalizeRecommendationKey(item.trackName);
+      if (!aNorm || !tNorm) continue;
+      if (normSeedArtist && normExcludeTitle && aNorm === normSeedArtist && tNorm === normExcludeTitle) {
+        continue;
+      }
+      if (!this.isSameArtistRecommendation(item, artistId, normSeedArtist)) {
+        distinctNonSeedInRadio.add(aNorm);
+        radioNonSeedCount += 1;
+      }
+    }
+
+    const rawCandidates: DeezerSimilarRecommendation[] = [...radioTracks];
+
+    const needsRelatedSupplement =
+      radioTracks.length < take ||
+      distinctNonSeedInRadio.size < minDistinctArtists ||
+      radioNonSeedCount < Math.min(take, Math.max(3, minDistinctArtists));
+
+    if (needsRelatedSupplement && Date.now() >= this.publicRecommendCooldownUntilMs) {
+      const related = await this.getRelatedArtists(artistId, maxRelatedArtistsToFetch);
+      const targets = related.slice(0, maxRelatedArtistsToFetch);
+      const relatedTrackLists = await this.mapWithBoundedConcurrency(
+        targets,
+        DEEZER_REC_DEFAULTS.RELATED_CONCURRENCY,
+        async (rel) => {
+          if (Date.now() < this.publicRecommendCooldownUntilMs) return [];
+          return this.getArtistTopTracksForRecommendations(rel.id, 4);
+        },
+      );
+      for (const tops of relatedTrackLists) {
+        rawCandidates.push(...tops);
+      }
+    }
+
+    const deduped = this.deduplicateAndExcludeSeed(
+      rawCandidates,
+      normSeedArtist,
+      normExcludeTitle,
+    );
+    const diversified = this.diversifyAndInterleaveRecommendations(
+      deduped,
+      artistId,
+      normSeedArtist,
+      take,
+      maxSeedArtistTracks,
+      maxPerRelatedArtist,
+    );
+
+    if (diversified.length > 0) {
+      await this.setRecCached(
+        setCacheKey,
+        diversified,
+        DEEZER_REC_CACHE_TTLS_SEC.FINAL_RECOMMENDATIONS,
+      );
+    }
+
+    return diversified.slice(0, take);
+  }
+
+  private normalizeRecommendationKey(raw: string): string {
+    return String(raw || '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  private isSameArtistRecommendation(
+    item: DeezerSimilarRecommendation,
+    seedArtistId: string,
+    normSeedArtist: string,
+  ): boolean {
+    if (item.deezerArtistId && seedArtistId && item.deezerArtistId === seedArtistId) {
+      return true;
+    }
+    const itemArtistNorm = this.normalizeRecommendationKey(item.artistName);
+    return Boolean(normSeedArtist && itemArtistNorm && itemArtistNorm === normSeedArtist);
+  }
+
+  private deduplicateAndExcludeSeed(
+    candidates: DeezerSimilarRecommendation[],
+    normSeedArtist: string,
+    normExcludeTitle: string,
+  ): DeezerSimilarRecommendation[] {
+    const deduped: DeezerSimilarRecommendation[] = [];
+    const seenTrackIds = new Set<string>();
+    const seenSignatures = new Set<string>();
+
+    for (const item of candidates) {
+      const normA = this.normalizeRecommendationKey(item.artistName);
+      const normT = this.normalizeRecommendationKey(item.trackName);
+      if (!normA || !normT) continue;
+      if (normExcludeTitle && normSeedArtist && normA === normSeedArtist && normT === normExcludeTitle) {
+        continue;
+      }
+      if (item.deezerTrackId && seenTrackIds.has(item.deezerTrackId)) continue;
+      const sig = `${normA}|${normT}`;
+      if (seenSignatures.has(sig)) continue;
+      if (item.deezerTrackId) seenTrackIds.add(item.deezerTrackId);
+      seenSignatures.add(sig);
+      deduped.push(item);
+    }
+
+    return deduped;
+  }
+
+  private diversifyAndInterleaveRecommendations(
+    candidates: DeezerSimilarRecommendation[],
+    seedArtistId: string,
+    normSeedArtist: string,
+    limit: number,
+    maxSeedArtistTracks: number,
+    maxPerRelatedArtist: number,
+  ): DeezerSimilarRecommendation[] {
+    const seedBucket: DeezerSimilarRecommendation[] = [];
+    const relatedBuckets = new Map<string, DeezerSimilarRecommendation[]>();
+
+    for (const item of candidates) {
+      if (this.isSameArtistRecommendation(item, seedArtistId, normSeedArtist)) {
+        seedBucket.push(item);
+      } else {
+        const artistKey = this.normalizeRecommendationKey(item.artistName);
+        if (!relatedBuckets.has(artistKey)) {
+          relatedBuckets.set(artistKey, []);
+        }
+        relatedBuckets.get(artistKey)!.push(item);
+      }
+    }
+
+    const picked: DeezerSimilarRecommendation[] = [];
+    const pickedTrackKeys = new Set<string>();
+    const addPicked = (item: DeezerSimilarRecommendation): boolean => {
+      if (picked.length >= limit) return false;
+      const key = item.deezerTrackId || `${this.normalizeRecommendationKey(item.artistName)}|${this.normalizeRecommendationKey(item.trackName)}`;
+      if (pickedTrackKeys.has(key)) return false;
+      pickedTrackKeys.add(key);
+      picked.push(item);
+      return true;
+    };
+
+    const artistKeys = Array.from(relatedBuckets.keys());
+    for (let round = 0; round < maxPerRelatedArtist && picked.length < limit; round++) {
+      for (const aKey of artistKeys) {
+        const bucket = relatedBuckets.get(aKey)!;
+        if (round < bucket.length) {
+          addPicked(bucket[round]);
+        }
+        if (picked.length >= limit) break;
+      }
+      // Place capped seed-artist discovery after first round of related artists
+      if (round === 0 && maxSeedArtistTracks > 0 && picked.length < limit) {
+        for (const sItem of seedBucket.slice(0, maxSeedArtistTracks)) {
+          addPicked(sItem);
+        }
+      }
+    }
+
+    if (artistKeys.length === 0 && maxSeedArtistTracks > 0) {
+      for (const sItem of seedBucket.slice(0, maxSeedArtistTracks)) {
+        addPicked(sItem);
+      }
+    }
+
+    // Graceful backfill if diversity caps leave fewer than limit tracks
+    if (picked.length < limit) {
+      for (const item of candidates) {
+        addPicked(item);
+        if (picked.length >= limit) break;
+      }
+    }
+
+    return picked;
+  }
+
+  private async mapWithBoundedConcurrency<T, R>(
+    items: T[],
+    concurrency: number,
+    worker: (item: T) => Promise<R>,
+  ): Promise<R[]> {
+    if (items.length === 0) return [];
+    const results = new Array<R>(items.length);
+    let nextIdx = 0;
+    const workerCount = Math.min(Math.max(1, concurrency), items.length);
+
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (nextIdx < items.length) {
+          const idx = nextIdx++;
+          results[idx] = await worker(items[idx]);
+        }
+      }),
+    );
+
+    return results;
+  }
+
+  private isRecommendationCoolingDown(cooldownKey: string): boolean {
+    const now = Date.now();
+    if (now < this.publicRecommendCooldownUntilMs) return true;
+    const artistUntil = this.recommendErrorCooldowns.get(cooldownKey);
+    if (artistUntil && now < artistUntil) return true;
+    if (artistUntil && now >= artistUntil) {
+      this.recommendErrorCooldowns.delete(cooldownKey);
+    }
+    return false;
+  }
+
+  private setArtistErrorCooldown(cooldownKey?: string): void {
+    if (!cooldownKey) return;
+    this.setBoundedCache(
+      this.recommendErrorCooldowns,
+      cooldownKey,
+      Date.now() + DEEZER_REC_DEFAULTS.ARTIST_ERROR_COOLDOWN_MS,
+      300,
+    );
+  }
+
+  private async getRecCached<T>(key: string): Promise<T | null> {
+    if (this.redisCache) {
+      try {
+        const hit = await this.redisCache.get<T>(key);
+        if (hit !== null && hit !== undefined) {
+          return hit;
+        }
+      } catch {
+        // Fall through to in-memory cache
+      }
+    }
+    const entry = this.memoryRecCache.get(key);
+    if (!entry) return null;
+    if (entry.expiresAtMs <= Date.now()) {
+      this.memoryRecCache.delete(key);
+      return null;
+    }
+    return entry.value as T;
+  }
+
+  private async setRecCached<T>(key: string, value: T, ttlSec: number): Promise<void> {
+    if (this.redisCache) {
+      try {
+        await this.redisCache.set(key, value, ttlSec);
+        return;
+      } catch {
+        // Fall through to in-memory cache
+      }
+    }
+    this.setBoundedCache(
+      this.memoryRecCache,
+      key,
+      {
+        value,
+        expiresAtMs: Date.now() + Math.max(1, ttlSec) * 1000,
+      },
+      300,
+    );
+  }
+
+  private mapPublicRecommendTracks(
+    rows: DeezerApiTrack[],
+    source: 'deezer_radio' | 'deezer_related',
+  ): DeezerSimilarRecommendation[] {
+    const mapped: DeezerSimilarRecommendation[] = [];
+    for (const t of rows) {
+      if (!t || t.readable === false) continue;
+      const trackName = (t.title || '').trim();
+      const artistName = (t.artist?.name || '').trim();
+      if (!trackName || !artistName) continue;
+      mapped.push({
+        artistName,
+        trackName,
+        ...(t.id ? { deezerTrackId: String(t.id) } : {}),
+        ...(t.artist?.id ? { deezerArtistId: String(t.artist.id) } : {}),
+        source,
+      });
+    }
+    return mapped;
+  }
+
+  private setBoundedCache<K, V>(map: Map<K, V>, key: K, value: V, maxSize = 200): void {
+    if (map.size >= maxSize) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey !== undefined) {
+        map.delete(oldestKey);
+      }
+    }
+    map.set(key, value);
+  }
+
+  private async fetchJsonPublicRecommendation<T extends { error?: DeezerApiErrorPayload }>(
+    url: string,
+    cooldownKey?: string,
+  ): Promise<{ ok: true; data: T } | { ok: false }> {
+    if (Date.now() < this.publicRecommendCooldownUntilMs) {
+      return { ok: false };
+    }
+    if (cooldownKey && this.isRecommendationCoolingDown(cooldownKey)) {
+      return { ok: false };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.min(this.timeoutMs, 6000));
+    try {
+      const response = await fetch(url, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+
+      if (response.status === 429) {
+        const retryAfterRaw = response.headers?.get?.('retry-after');
+        const retrySec = retryAfterRaw ? Number(retryAfterRaw) : NaN;
+        const cooldownMs =
+          Number.isFinite(retrySec) && retrySec > 0
+            ? Math.min(retrySec * 1000, 300_000)
+            : 30_000;
+        this.publicRecommendCooldownUntilMs = Date.now() + cooldownMs;
+        this.logger.warn(
+          `[DeezerRecommend] Rate limited (429); backing off for ${Math.round(cooldownMs / 1000)}s`,
+        );
+        return { ok: false };
+      }
+
+      if (response.status === 403 || response.status === 404 || !response.ok) {
+        this.setArtistErrorCooldown(cooldownKey);
+        return { ok: false };
+      }
+
+      let json: T | null = null;
+      try {
+        json = (await response.json()) as T;
+      } catch {
+        this.setArtistErrorCooldown(cooldownKey);
+        return { ok: false };
+      }
+
+      if (json && typeof json === 'object' && json.error) {
+        const code = Number(json.error.code ?? 0);
+        if (code === 4) {
+          this.publicRecommendCooldownUntilMs = Date.now() + 30_000;
+        } else {
+          this.setArtistErrorCooldown(cooldownKey);
+        }
+        return { ok: false };
+      }
+
+      if (!json || typeof json !== 'object') {
+        this.setArtistErrorCooldown(cooldownKey);
+        return { ok: false };
+      }
+
+      return { ok: true, data: json };
+    } catch {
+      this.setArtistErrorCooldown(cooldownKey);
+      return { ok: false };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   public async getTrackDetails(externalId: string): Promise<NormalizedTrack | null> {
@@ -907,7 +1577,7 @@ export class DeezerProvider implements IMusicProvider {
   private normalizeTrack(t: DeezerApiTrack): NormalizedTrack {
     const cover =
       t.album?.cover_xl || t.album?.cover_big || t.album?.cover_medium || undefined;
-    const playable = Boolean(t.preview && t.readable !== false);
+    // Deezer's public API only provides 30s previews; never mark preview-only tracks as full-length playable.
     const contributorNames = Array.isArray(t.contributors)
       ? t.contributors.map((c) => (c?.name || '').trim()).filter(Boolean)
       : [];
@@ -929,12 +1599,12 @@ export class DeezerProvider implements IMusicProvider {
       isrc: t.isrc || undefined,
       explicit: typeof t.explicit_lyrics === 'boolean' ? t.explicit_lyrics : undefined,
       sourceAttribution: 'Deezer',
-      isPlayable: playable,
+      isPlayable: false,
       isAvailable: t.readable !== false,
-      isPreviewOnly: Boolean(t.preview),
+      isPreviewOnly: true,
       playbackCapabilities: {
-        streamType: playable ? 'direct_url' : 'none',
-        seekable: playable,
+        streamType: 'none',
+        seekable: false,
       },
     };
   }

@@ -9,7 +9,6 @@ import { ConfigModule } from '@nestjs/config';
 import { AudiusProvider } from './adapters/audius.provider';
 import { DeezerProvider } from './adapters/deezer.provider';
 import { JamendoProvider } from './adapters/jamendo.provider';
-import { LastFmProvider } from './adapters/lastfm.provider';
 import { MusicBrainzProvider } from './adapters/musicbrainz.provider';
 import { SoundCloudProvider } from './adapters/soundcloud.provider';
 import { YouTubeProvider } from './adapters/youtube.provider';
@@ -34,7 +33,6 @@ import { YtdlpRunnerService } from './youtube/ytdlp-runner.service';
     JamendoProvider,
     YouTubeProvider,
     SoundCloudProvider,
-    LastFmProvider,
     ProviderManagerService,
   ],
   exports: [
@@ -45,7 +43,6 @@ import { YtdlpRunnerService } from './youtube/ytdlp-runner.service';
     JamendoProvider,
     YouTubeProvider,
     SoundCloudProvider,
-    LastFmProvider,
     YouTubeInnertubeService,
     RedisCacheService,
     CookieManagerService,

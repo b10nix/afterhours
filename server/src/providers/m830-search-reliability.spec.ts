@@ -9,6 +9,7 @@ function makeTrack(
   externalId: string,
   title: string,
   artistName: string,
+  overrides: Partial<NormalizedTrack> = {},
 ): NormalizedTrack {
   return {
     id: `${provider}:${externalId}`,
@@ -21,7 +22,9 @@ function makeTrack(
       provider === 'soundcloud' ? 'SoundCloud' : provider === 'deezer' ? 'Deezer' : 'YouTube',
     isPlayable: true,
     isAvailable: true,
+    isPreviewOnly: false,
     playbackCapabilities: { streamType: 'stream', seekable: true },
+    ...overrides,
   };
 }
 
@@ -241,5 +244,83 @@ describe('M8.3.0 Search Provider Reliability & Runner Independence', () => {
     const res: any = await manager.searchDiscovery('M83', 10);
     expect(res.tracks).toHaveLength(2);
     expect(res.tracks[0].sourceProviders).toEqual(['soundcloud', 'deezer']);
+  });
+
+  it('excludes Deezer preview-only results BEFORE pagination slicing and elevates Verified Exact YouTube matches cleanly', async () => {
+    const sc = {
+      ...noopProvider('soundcloud'),
+      isEnabled: () => true,
+      searchTracks: jest.fn().mockResolvedValue([
+        makeTrack('soundcloud', 'sc-cruel', 'Cruel Summer', 'Taylor Swift'),
+      ]),
+    };
+    const dz = {
+      ...noopProvider('deezer'),
+      isEnabled: () => true,
+      searchTracks: jest.fn().mockResolvedValue([
+        makeTrack('deezer', 'dz-prev-1', 'Cruel Summer', 'Taylor Swift', {
+          isPlayable: false,
+          isPreviewOnly: true,
+          playbackCapabilities: { streamType: 'none', seekable: false },
+        }),
+        makeTrack('deezer', 'dz-prev-2', 'Other Preview', 'Other', {
+          isPlayable: false,
+          isPreviewOnly: true,
+          playbackCapabilities: { streamType: 'none', seekable: false },
+        }),
+      ]),
+    };
+    const yt = {
+      ...noopProvider('youtube'),
+      isEnabled: () => true,
+      searchDiscovery: jest.fn().mockResolvedValue({
+        tracks: [
+          makeTrack('youtube', 'yt-wrong', 'Cruel Summer', 'Bananarama', {
+            isOfficialArtist: true,
+            isVerified: true,
+          }),
+          makeTrack('youtube', 'yt-verified-exact', 'Cruel Summer (Official Audio)', 'Taylor Swift', {
+            isOfficialArtist: true,
+            isVerified: true,
+          }),
+        ],
+        playlists: [],
+      }),
+    };
+
+    const manager = new ProviderManagerService(
+      noopProvider('audius') as any,
+      noopProvider('musicbrainz') as any,
+      noopProvider('jamendo') as any,
+      yt as any,
+      undefined,
+      sc as any,
+      undefined,
+      {
+        getPolicy: jest.fn().mockResolvedValue({
+          vaultEnabled: true,
+          deezerEnabled: true,
+          soundcloudEnabled: true,
+          youtubeMode: 'on',
+        }),
+        registerOnPolicyChanged: jest.fn(),
+      } as any,
+      dz as any,
+    );
+
+    const res = await manager.searchDiscovery('Taylor Swift - Cruel Summer', 2);
+    // Limit=2 must NOT be consumed by filtered Deezer previews, and Verified Exact YouTube ranks #1
+    expect(res.tracks).toHaveLength(2);
+    expect(res.tracks[0]).toMatchObject({
+      provider: 'youtube',
+      externalId: 'yt-verified-exact',
+      isOfficialArtist: true,
+    });
+    expect(res.tracks[1].externalId).toBe('yt-wrong');
+    expect(res.tracks[1].isOfficialArtist).toBe(false);
+    expect(res.tracks.some((t) => t.provider === 'deezer' && t.isPreviewOnly !== false)).toBe(false);
+
+    const dzTel = res.providerTelemetry?.find((p) => p.provider === 'deezer');
+    expect(dzTel?.omittedReason).toBe('preview_only_filtered');
   });
 });

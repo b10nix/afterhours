@@ -6,6 +6,7 @@ import {
   Headers,
   HttpCode,
   HttpStatus,
+  Logger,
   Post,
   Query,
   Res,
@@ -71,6 +72,8 @@ export class PausePersonalPlaybackDto {
 @Controller('me/playback')
 @UseGuards(JwtAuthGuard)
 export class PersonalPlaybackController {
+  private readonly logger = new Logger(PersonalPlaybackController.name);
+
   constructor(private readonly personalPlaybackService: PersonalPlaybackService) {}
 
   @Post('play')
@@ -176,6 +179,7 @@ export class PersonalPlaybackController {
     trackId: string | undefined,
     isHead: boolean,
   ): Promise<void> {
+    const reqStartedAtMs = Date.now();
     const opened = await this.personalPlaybackService.openPersonalDirectStream(userId, trackId);
     const { asset, storageProvider, sizeBytes, releaseRef } = opened;
 
@@ -225,7 +229,15 @@ export class PersonalPlaybackController {
         }
       ).raw;
 
+      const onFirstData = () => {
+        this.logger.debug(
+          `[DirectStreamTiming] backend=${asset.storageBackend} purpose=${asset.storagePurpose} status=${parsed.status} rangeKind=${parsed.kind} contentLength=${parsed.contentLength} firstByteMs=${Date.now() - reqStartedAtMs}`,
+        );
+      };
+      stream.once('data', onFirstData);
+
       const cleanup = () => {
+        stream.off?.('data', onFirstData);
         if (!abortController.signal.aborted) {
           abortController.abort();
         }

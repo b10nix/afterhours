@@ -38,7 +38,9 @@ import {
 } from '../../database/entities';
 import { DeezerProvider } from '../../providers/adapters/deezer.provider';
 import { SoundCloudProvider } from '../../providers/adapters/soundcloud.provider';
+import { ResolvedPlaybackSource } from '../../providers/interfaces/music-provider.interface';
 import { ProviderManagerService } from '../../providers/provider-manager.service';
+import { selectBestYouTubeMatch } from '../../providers/youtube/youtube-match.util';
 import { YtdlpRunnerService } from '../../providers/youtube/ytdlp-runner.service';
 import { QueueService } from '../../queue/queue.service';
 import {
@@ -122,6 +124,19 @@ export interface PlaybackSourceDefinition {
   environment: 'development' | 'test';
 }
 
+export interface DirectPlayTimingTelemetry {
+  cacheHit: boolean;
+  resolveMs: number;
+  downloadMs: number;
+  verifyMs: number;
+  promoteMs: number;
+  totalMs: number;
+  storageBackend: string;
+  provider: string;
+  sizeBytes: number;
+  throughputKBps?: number;
+}
+
 export interface ResolvedPersonalDirectAsset {
   track: Track;
   storageBackend: 'local_disk' | 'cloudflare_r2';
@@ -132,6 +147,7 @@ export interface ResolvedPersonalDirectAsset {
   etag: string;
   hotCacheEntryId: string | null;
   codec?: string | null;
+  timing?: DirectPlayTimingTelemetry;
 }
 
 function resolveTestSinePath(): string {
@@ -168,6 +184,8 @@ export class RoomsPlaybackService {
   private readonly logger = new Logger(RoomsPlaybackService.name);
   private readonly activePreparations = new Map<string, Promise<void>>();
   private readonly prewarmControllers = new Map<string, AbortController>();
+  private readonly smartQueueSyncGen = new Map<string, number>();
+  private readonly smartQueueSyncQueues = new Map<string, Promise<void>>();
 
   constructor(
     @InjectRepository(Room)
@@ -249,6 +267,50 @@ export class RoomsPlaybackService {
       return [];
     }
     return this.presenceService.getConnectedUserIds(roomId);
+  }
+
+  private scheduleTwinSmartQueueSync(
+    roomId: string,
+    trackId: string | null | undefined,
+    revision: number,
+  ): void {
+    if (
+      !this.queueService ||
+      typeof this.queueService.syncSmartQueueBuffer !== 'function'
+    ) {
+      return;
+    }
+
+    const nextGen = (this.smartQueueSyncGen.get(roomId) ?? 0) + 1;
+    this.smartQueueSyncGen.set(roomId, nextGen);
+
+    const prevChain = this.smartQueueSyncQueues.get(roomId) ?? Promise.resolve();
+    const runTask = async () => {
+      if (this.smartQueueSyncGen.get(roomId) !== nextGen) {
+        return;
+      }
+      try {
+        const updated = await this.queueService!.syncSmartQueueBuffer(roomId, {
+          currentTrackId: trackId,
+        });
+        if (this.smartQueueSyncGen.get(roomId) !== nextGen) {
+          return;
+        }
+        await this.queueService!.broadcastQueueUpdated(roomId, revision, updated);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logger.warn(
+          `[TwinSmartQueue] Async queue sync failed for room ${roomId}: ${msg}`,
+        );
+      }
+    };
+
+    const nextChain = prevChain.then(runTask, runTask).finally(() => {
+      if (this.smartQueueSyncQueues.get(roomId) === nextChain) {
+        this.smartQueueSyncQueues.delete(roomId);
+      }
+    });
+    this.smartQueueSyncQueues.set(roomId, nextChain);
   }
 
   public async waitForPreparation(roomId: string): Promise<void> {
@@ -1095,10 +1157,15 @@ export class RoomsPlaybackService {
     albumTitle?: string;
     coverUrl?: string;
     durationMs?: number;
+    preResolvedSource?: ResolvedPlaybackSource;
+    _startedAtMs?: number;
   }): Promise<ResolvedPersonalDirectAsset> {
     if (!this.storageService) {
       throw new InternalServerErrorException('StorageService is unavailable for Direct Play');
     }
+
+    const opStartedAtMs = params._startedAtMs ?? Date.now();
+    let verifyMsAcc = 0;
 
     const toLocalRelativeKey = (filePath: string): string => {
       const rootDir = path.resolve(this.storageService!.getLocalDiskProvider().getRootDir());
@@ -1139,7 +1206,9 @@ export class RoomsPlaybackService {
       if (opts.storageBackend === 'local_disk') {
         const readable = await storageProvider.getReadableInput(opts.storageKey).catch(() => null);
         if (readable?.type === 'path' && readable.target) {
+          const verifyStart = Date.now();
           const detected = await detectAudioContainerFromFile(readable.target);
+          verifyMsAcc += Date.now() - verifyStart;
           if (!detected) {
             throw new BadRequestException(
               `Asset "${opts.storageKey}" does not contain a recognized browser-compatible audio container.`,
@@ -1156,7 +1225,9 @@ export class RoomsPlaybackService {
           .readStream(opts.storageKey, { start: 0, end: probeEnd })
           .catch(() => null);
         if (headStream) {
+          const verifyStart = Date.now();
           const detected = await inspectAudioHeaderStream(headStream, 65536);
+          verifyMsAcc += Date.now() - verifyStart;
           if (!detected) {
             throw new BadRequestException(
               `Asset "${opts.storageKey}" does not contain a recognized browser-compatible audio container.`,
@@ -1247,7 +1318,43 @@ export class RoomsPlaybackService {
       albumTitle,
       coverUrl,
       durationMs,
+      preResolvedSource,
     } = params;
+
+    const finalizeWithTiming = (
+      asset: ResolvedPersonalDirectAsset,
+      timing: {
+        cacheHit: boolean;
+        provider: string;
+        resolveMs: number;
+        downloadMs: number;
+        verifyMs: number;
+        promoteMs: number;
+      },
+    ): ResolvedPersonalDirectAsset => {
+      const totalMs = Math.max(0, Date.now() - opStartedAtMs);
+      const throughputKBps =
+        timing.downloadMs > 0 && asset.sizeBytes > 0
+          ? Math.round((asset.sizeBytes / 1024) / (timing.downloadMs / 1000))
+          : undefined;
+      const fullTiming: DirectPlayTimingTelemetry = {
+        cacheHit: timing.cacheHit,
+        resolveMs: Math.max(0, timing.resolveMs),
+        downloadMs: Math.max(0, timing.downloadMs),
+        verifyMs: Math.max(0, timing.verifyMs),
+        promoteMs: Math.max(0, timing.promoteMs),
+        totalMs,
+        storageBackend: asset.storageBackend,
+        provider: timing.provider,
+        sizeBytes: asset.sizeBytes,
+        ...(throughputKBps !== undefined ? { throughputKBps } : {}),
+      };
+      asset.timing = fullTiming;
+      this.logger.log(
+        `[DirectPlayTiming] cacheHit=${fullTiming.cacheHit} provider=${fullTiming.provider} backend=${fullTiming.storageBackend} sizeBytes=${fullTiming.sizeBytes} resolveMs=${fullTiming.resolveMs} downloadMs=${fullTiming.downloadMs} verifyMs=${fullTiming.verifyMs} promoteMs=${fullTiming.promoteMs} totalMs=${fullTiming.totalMs}${fullTiming.throughputKBps !== undefined ? ` throughputKBps=${fullTiming.throughputKBps}` : ''}`,
+      );
+      return asset;
+    };
 
     if (trackId && trackId.includes(':') && !(provider && externalId)) {
       const colonIdx = trackId.indexOf(':');
@@ -1288,6 +1395,8 @@ export class RoomsPlaybackService {
                 trackId: canonicalResolved.preferredTrackId,
                 provider: undefined,
                 externalId: undefined,
+                preResolvedSource: canonicalResolved.resolvedSource,
+                _startedAtMs: opStartedAtMs,
               });
             }
             if (canonicalResolved.preferredProvider && canonicalResolved.preferredExternalId) {
@@ -1296,6 +1405,8 @@ export class RoomsPlaybackService {
                 trackId: undefined,
                 provider: canonicalResolved.preferredProvider,
                 externalId: canonicalResolved.preferredExternalId,
+                preResolvedSource: canonicalResolved.resolvedSource,
+                _startedAtMs: opStartedAtMs,
               });
             }
           }
@@ -1332,7 +1443,14 @@ export class RoomsPlaybackService {
     if (policy.vaultEnabled) {
       const vaultDirect = await resolveFromVaultForTrack(resolvedTrack);
       if (vaultDirect) {
-        return vaultDirect;
+        return finalizeWithTiming(vaultDirect, {
+          cacheHit: true,
+          provider: 'vault',
+          resolveMs: Date.now() - opStartedAtMs - verifyMsAcc,
+          downloadMs: 0,
+          verifyMs: verifyMsAcc,
+          promoteMs: 0,
+        });
       }
     }
 
@@ -1365,11 +1483,16 @@ export class RoomsPlaybackService {
               trackId: canonicalResolved.preferredTrackId,
               provider: undefined,
               externalId: undefined,
+              preResolvedSource: canonicalResolved.resolvedSource,
+              _startedAtMs: opStartedAtMs,
             });
           }
           if (canonicalResolved.preferredProvider && canonicalResolved.preferredExternalId) {
             targetProvider = canonicalResolved.preferredProvider.toLowerCase();
             targetExternalId = canonicalResolved.preferredExternalId;
+            if (canonicalResolved.resolvedSource) {
+              preResolvedSource = canonicalResolved.resolvedSource;
+            }
           }
         }
       }
@@ -1426,7 +1549,16 @@ export class RoomsPlaybackService {
           codec: hit.entry.codec,
           container: hit.entry.container,
         });
-        if (directHit) return directHit;
+        if (directHit) {
+          return finalizeWithTiming(directHit, {
+            cacheHit: true,
+            provider: targetProvider,
+            resolveMs: Date.now() - opStartedAtMs - verifyMsAcc,
+            downloadMs: 0,
+            verifyMs: verifyMsAcc,
+            promoteMs: 0,
+          });
+        }
       }
     }
 
@@ -1448,7 +1580,16 @@ export class RoomsPlaybackService {
           codec: canonicalHit.entry.codec,
           container: canonicalHit.entry.container,
         });
-        if (directHit) return directHit;
+        if (directHit) {
+          return finalizeWithTiming(directHit, {
+            cacheHit: true,
+            provider: canonicalHit.entry.provider || targetProvider,
+            resolveMs: Date.now() - opStartedAtMs - verifyMsAcc,
+            downloadMs: 0,
+            verifyMs: verifyMsAcc,
+            promoteMs: 0,
+          });
+        }
       }
     }
 
@@ -1466,6 +1607,8 @@ export class RoomsPlaybackService {
               trackId: fallbackRes.preferredTrackId,
               provider: undefined,
               externalId: undefined,
+              preResolvedSource: fallbackRes.resolvedSource,
+              _startedAtMs: opStartedAtMs,
             });
           }
           if (
@@ -1475,6 +1618,9 @@ export class RoomsPlaybackService {
           ) {
             targetProvider = fallbackRes.preferredProvider.toLowerCase();
             targetExternalId = fallbackRes.preferredExternalId;
+            if (fallbackRes.resolvedSource) {
+              preResolvedSource = fallbackRes.resolvedSource;
+            }
           }
         }
       }
@@ -1501,7 +1647,16 @@ export class RoomsPlaybackService {
           codec: hitAfterResolve.entry.codec,
           container: hitAfterResolve.entry.container,
         });
-        if (directHit) return directHit;
+        if (directHit) {
+          return finalizeWithTiming(directHit, {
+            cacheHit: true,
+            provider: targetProvider,
+            resolveMs: Date.now() - opStartedAtMs - verifyMsAcc,
+            downloadMs: 0,
+            verifyMs: verifyMsAcc,
+            promoteMs: 0,
+          });
+        }
       }
     }
 
@@ -1518,23 +1673,81 @@ export class RoomsPlaybackService {
     }
 
     // 6. Cache-miss: blocking single-flight full download -> .part -> verify -> atomic Hot Cache promotion
-    const downloadedEntry = await this.hotCacheService.cacheTrackSingleFlight(
-      {
-        provider: targetProvider,
-        externalId: targetExternalId,
-        canonicalTrackId,
-        trackAssetId,
-        title: resolvedTrack.title,
-        artistName: resolvedTrack.artistName,
-        durationMs: resolvedTrack.durationMs,
-      },
-      async (partPath) =>
-        this.downloadProviderToPartFile(targetProvider!, targetExternalId!, partPath),
-    );
+    const resolveMs = Math.max(0, Date.now() - opStartedAtMs);
+    let downloadMs = 0;
+    let downloadVerifyMs = 0;
+    const singleFlightStartMs = Date.now();
+
+    const executeDownloadAndPromote = async (
+      dlProvider: string,
+      dlExternalId: string,
+      preResolved?: ResolvedPlaybackSource,
+    ) => {
+      return this.hotCacheService!.cacheTrackSingleFlight(
+        {
+          provider: dlProvider,
+          externalId: dlExternalId,
+          canonicalTrackId,
+          trackAssetId,
+          title: resolvedTrack.title,
+          artistName: resolvedTrack.artistName,
+          durationMs: resolvedTrack.durationMs,
+        },
+        async (partPath) => {
+          const dlStart = Date.now();
+          const result = await this.downloadProviderToPartFile(
+            dlProvider,
+            dlExternalId,
+            partPath,
+            preResolved,
+          );
+          downloadVerifyMs += result.verifyMs ?? 0;
+          downloadMs += Math.max(0, Date.now() - dlStart - (result.verifyMs ?? 0));
+          return result;
+        },
+      );
+    };
+
+    let activeDownloadProvider = targetProvider;
+    let downloadedEntry;
+    try {
+      downloadedEntry = await executeDownloadAndPromote(
+        targetProvider,
+        targetExternalId,
+        preResolvedSource,
+      );
+    } catch (downloadErr: unknown) {
+      // Controlled YouTube fallback ONLY when SoundCloud download fails AND youtubeMode !== 'off'
+      if (
+        targetProvider === 'soundcloud' &&
+        policy.youtubeMode !== 'off' &&
+        this.providerManager.getProvider('youtube')?.isEnabled()
+      ) {
+        const fallbackYt = await this.resolveYouTubeFallbackForTrack(resolvedTrack).catch(() => null);
+        if (fallbackYt) {
+          this.logger.warn(
+            `[DirectPlayFallback] SoundCloud download failed for "${resolvedTrack.title}"; falling back to YouTube (${fallbackYt.externalId})`,
+          );
+          activeDownloadProvider = 'youtube';
+          downloadedEntry = await executeDownloadAndPromote(
+            'youtube',
+            fallbackYt.externalId,
+            fallbackYt.resolvedSource,
+          );
+        } else {
+          throw downloadErr;
+        }
+      } else {
+        throw downloadErr;
+      }
+    }
+
+    const totalCacheFlightMs = Math.max(0, Date.now() - singleFlightStartMs);
+    const promoteMs = Math.max(0, totalCacheFlightMs - downloadMs - downloadVerifyMs);
 
     if (!downloadedEntry) {
       throw new BadRequestException(
-        `Unable to cache complete audio for "${resolvedTrack.title}" (${targetProvider})`,
+        `Unable to cache complete audio for "${resolvedTrack.title}" (${activeDownloadProvider})`,
       );
     }
 
@@ -1552,7 +1765,57 @@ export class RoomsPlaybackService {
         `Promoted Hot Cache asset missing for "${resolvedTrack.title}"`,
       );
     }
-    return promoted;
+    return finalizeWithTiming(promoted, {
+      cacheHit: false,
+      provider: activeDownloadProvider,
+      resolveMs,
+      downloadMs,
+      verifyMs: downloadVerifyMs + verifyMsAcc,
+      promoteMs,
+    });
+  }
+
+  private async resolveYouTubeFallbackForTrack(track: Track): Promise<{
+    externalId: string;
+    resolvedSource?: ResolvedPlaybackSource;
+  } | null> {
+    const existingYt = track.sources?.find(
+      (s) =>
+        s.provider === 'youtube' &&
+        s.status === TrackSourceStatus.Active &&
+        Boolean(s.externalId),
+    );
+    if (existingYt?.externalId) {
+      const resolved = await this.providerManager
+        .resolvePlayback('youtube', existingYt.externalId, { isFallback: true })
+        .catch(() => null);
+      if (resolved?.uri && !resolved.isPreviewOnly) {
+        return { externalId: existingYt.externalId, resolvedSource: resolved };
+      }
+    }
+
+    const ytProvider = this.providerManager.getProvider('youtube');
+    if (!ytProvider || !ytProvider.isEnabled()) return null;
+
+    const query = `${track.artistName || ''} ${track.title}`.trim();
+    if (!query) return null;
+    const candidates = await ytProvider.searchTracks(query, 6).catch(() => []);
+    const matched = selectBestYouTubeMatch(
+      track.artistName || '',
+      track.title || '',
+      candidates,
+    );
+    if (!matched) return null;
+
+    const playback = await this.providerManager
+      .resolvePlayback('youtube', matched.candidate.externalId, { isFallback: true })
+      .catch(() => null);
+    if (!playback?.uri || playback.isPreviewOnly) return null;
+
+    return {
+      externalId: matched.candidate.externalId,
+      resolvedSource: playback,
+    };
   }
 
   /**
@@ -2722,16 +2985,8 @@ export class RoomsPlaybackService {
         reason: 'user_play',
         sourceId: dto.sourceId,
         pushHistory: true,
-        afterStageABroadcast: async (saved) => {
-          if (
-            this.queueService &&
-            typeof this.queueService.syncSmartQueueBuffer === 'function'
-          ) {
-            const updated = await this.queueService.syncSmartQueueBuffer(roomId, {
-              currentTrackId: saved.trackId,
-            });
-            await this.queueService.broadcastQueueUpdated(roomId, saved.revision, updated);
-          }
+        afterStageABroadcast: (saved) => {
+          this.scheduleTwinSmartQueueSync(roomId, saved.trackId, saved.revision);
         },
         resolveSource: () => this.resolveAudioSourceForDto(dto),
       });
@@ -3740,16 +3995,24 @@ export class RoomsPlaybackService {
     provider: string,
     externalId: string,
     partPath: string,
+    preResolvedSource?: ResolvedPlaybackSource,
   ): Promise<{
     ext: string;
     codec?: string | null;
     container?: string | null;
     bitrateKbps?: number | null;
     durationMs?: number;
+    verifyMs?: number;
   }> {
+    const maxBytes = this.hotCacheService?.getMaxTrackSizeBytes?.();
     if (provider === 'soundcloud' && this.soundcloudProvider) {
-      const sc = await this.soundcloudProvider.downloadAudioToFile(externalId, partPath);
+      const sc = await this.soundcloudProvider.downloadAudioToFile(externalId, partPath, {
+        ...(preResolvedSource ? { preResolved: preResolvedSource } : {}),
+        ...(typeof maxBytes === 'number' && maxBytes > 0 ? { maxBytes } : {}),
+      });
+      const verifyStart = Date.now();
       const detected = await detectAudioContainerFromFile(partPath);
+      const verifyMs = Date.now() - verifyStart;
       if (!detected) {
         throw new BadRequestException(
           'SoundCloud download did not contain a recognized browser-compatible audio container.',
@@ -3768,6 +4031,7 @@ export class RoomsPlaybackService {
         ext: finalExt,
         codec: finalCodec,
         container: finalContainer,
+        verifyMs,
       };
     }
     if (provider === 'deezer' && this.deezerProvider) {
@@ -3785,7 +4049,9 @@ export class RoomsPlaybackService {
         ],
         { timeoutMs: 60_000 },
       );
+      const verifyStart = Date.now();
       const detected = await detectAudioContainerFromFile(partPath);
+      const verifyMs = Date.now() - verifyStart;
       if (!detected) {
         throw new BadRequestException(
           'YouTube download did not contain a recognized browser-compatible audio container.',
@@ -3802,6 +4068,7 @@ export class RoomsPlaybackService {
         ext: finalExt,
         codec: finalCodec,
         container: detected.container,
+        verifyMs,
       };
     }
 

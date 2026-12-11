@@ -7,7 +7,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { IsArray, IsInt, IsOptional, IsString, Max, Min } from 'class-validator';
+import { IsArray, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { User } from '../database/entities';
@@ -17,6 +17,16 @@ export class PersonalSmartQueueDto {
   @IsString()
   @IsOptional()
   currentTrackId?: string;
+
+  @IsString()
+  @MaxLength(200)
+  @IsOptional()
+  seedArtist?: string;
+
+  @IsString()
+  @MaxLength(200)
+  @IsOptional()
+  seedTitle?: string;
 
   @IsArray()
   @IsString({ each: true })
@@ -51,6 +61,8 @@ export class PersonalQueueController {
   ) {
     const candidates = await this.smartQueueService.generateCandidates({
       seedTrackId: dto.currentTrackId ?? null,
+      seedArtist: dto.seedArtist,
+      seedTitle: dto.seedTitle,
       excludeTrackIds: dto.excludeTrackIds ?? [],
       recentlyPlayedTrackIds: dto.recentlyPlayedTrackIds ?? [],
       userIds: [user.id],

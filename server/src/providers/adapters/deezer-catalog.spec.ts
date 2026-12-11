@@ -152,6 +152,8 @@ describe('DeezerProvider — M8.1 Album & Artist Catalog', () => {
       externalId: '3135556',
       isrc: 'GBDUW0000059',
       isPreviewOnly: true,
+      isPlayable: false,
+      playbackCapabilities: { streamType: 'none', seekable: false },
     });
 
     const albums = await provider.getArtistAlbumsPaged('27', 10, 0);
@@ -265,6 +267,214 @@ describe('DeezerProvider — M8.1 Album & Artist Catalog', () => {
       available: false,
       country: 'IN',
       reason: 'region_restricted',
+    });
+  });
+
+  describe('Deezer Public Catalog Smart Queue Recommendations', () => {
+    it('resolves exact artist ID, uses /artist/{id}/radio, caps seed artist, interleaves related artists, and caches in Redis', async () => {
+      const redisStore = new Map<string, any>();
+      const redisMock = {
+        get: jest.fn(async (k: string) => redisStore.get(k) ?? null),
+        set: jest.fn(async (k: string, v: any) => {
+          redisStore.set(k, v);
+        }),
+      } as any;
+      const cfg = {
+        get: jest.fn((key: string, def?: any) => (key === 'deezer.enabled' ? true : def)),
+      } as unknown as ConfigService;
+      const cachedProvider = new DeezerProvider(cfg, redisMock);
+
+      const mockFetch = jest
+        .fn()
+        // 1. search/artist
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [
+              { id: 27, name: 'Daft Punk' },
+              { id: 999, name: 'Daft Punk Tribute' },
+            ],
+          }),
+        })
+        // 2. /artist/27/radio (3 seed artist tracks + 2 distinct artists)
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [
+              { id: 3135565, title: 'Face to Face', readable: true, artist: { id: 27, name: 'Daft Punk' } },
+              { id: 3135566, title: 'One More Time', readable: true, artist: { id: 27, name: 'Daft Punk' } },
+              { id: 3135567, title: 'Face to Face', readable: true, artist: { id: 27, name: 'Daft Punk' } },
+              { id: 3135568, title: 'Digital Love', readable: true, artist: { id: 27, name: 'Daft Punk' } },
+              { id: 4001, title: 'Nightcall', readable: true, artist: { id: 528, name: 'Kavinsky' } },
+              { id: 4002, title: 'Odd Look', readable: true, artist: { id: 528, name: 'Kavinsky' } },
+              { id: 4003, title: 'Roadgame', readable: true, artist: { id: 528, name: 'Kavinsky' } },
+              { id: 5001, title: 'Midnight City', readable: true, artist: { id: 499, name: 'M83' } },
+            ],
+          }),
+        })
+        // 3. /artist/27/related (supplements because distinct non-seed artists < 3)
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [{ id: 6404, name: 'Justice' }],
+          }),
+        })
+        // 4. /artist/6404/top
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [{ id: 1001, title: 'D.A.N.C.E.', readable: true, artist: { id: 6404, name: 'Justice' } }],
+          }),
+        });
+      global.fetch = mockFetch as any;
+
+      const first = await cachedProvider.getSimilarTrackRecommendations('Daft Punk', 'Digital Love', 6);
+      expect(first.some((t) => t.trackName === 'Digital Love')).toBe(false);
+      // Distinct artists present and interleaved (Kavinsky, M83, Justice, max 1-2 from seed/related)
+      expect(first[0].artistName).toBe('Kavinsky');
+      expect(first[1].artistName).toBe('M83');
+      expect(first[2].artistName).toBe('Justice');
+      const kavinskyCount = first.filter((t) => t.artistName === 'Kavinsky').length;
+      expect(kavinskyCount).toBeLessThanOrEqual(2);
+      expect(redisMock.set).toHaveBeenCalledWith(
+        'deezer:rec:v1:artist-id:daft punk',
+        { artistId: '27' },
+        86400,
+      );
+      expect(redisMock.set).toHaveBeenCalledWith(
+        'deezer:rec:v1:radio:27',
+        expect.any(Array),
+        21600,
+      );
+      expect(redisMock.set).toHaveBeenCalledWith(
+        'deezer:rec:v1:related:27',
+        expect.any(Array),
+        86400,
+      );
+      expect(redisMock.set).toHaveBeenCalledWith(
+        'deezer:rec:v1:top:6404',
+        expect.any(Array),
+        43200,
+      );
+      expect(redisMock.set).toHaveBeenCalledWith(
+        'deezer:rec:v1:set:27:digital love',
+        expect.any(Array),
+        21600,
+      );
+
+      // Cached on repeated call
+      const callsBefore = mockFetch.mock.calls.length;
+      const second = await cachedProvider.getSimilarTrackRecommendations('Daft Punk', 'Digital Love', 6);
+      expect(second).toHaveLength(first.length);
+      expect(mockFetch).toHaveBeenCalledTimes(callsBefore);
+    });
+
+    it('rejects unrelated or ambiguous artist lookup candidates instead of blindly taking artists[0]', async () => {
+      global.fetch = jest.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [{ id: 777, name: 'Completely Different Band', nb_fan: 50000 }],
+        }),
+      }) as any;
+      expect(await provider.findArtistIdByName('Obscure Local Duo')).toBeNull();
+
+      // Ambiguous homonyms with close fan counts must be rejected as null
+      global.fetch = jest.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [
+            { id: 101, name: 'Luna', nb_fan: 1200 },
+            { id: 102, name: 'Luna', nb_fan: 950 },
+          ],
+        }),
+      }) as any;
+      expect(await provider.findArtistIdByName('Luna')).toBeNull();
+    });
+
+    it('falls back to /artist/{id}/related -> bounded /artist/{id}/top when /radio returns empty', async () => {
+      const mockFetch = jest
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({ data: [{ id: 27, name: 'Daft Punk' }] }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 404,
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [
+              { id: 6404, name: 'Justice' },
+              { id: 528, name: 'Kavinsky' },
+            ],
+          }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [{ id: 1001, title: 'D.A.N.C.E.', readable: true, artist: { id: 6404, name: 'Justice' } }],
+          }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [{ id: 1002, title: 'Nightcall', readable: true, artist: { id: 528, name: 'Kavinsky' } }],
+          }),
+        });
+      global.fetch = mockFetch as any;
+
+      const recs = await provider.getSimilarTrackRecommendations('Daft Punk', 'Around the World', 8);
+      expect(recs).toEqual([
+        expect.objectContaining({ artistName: 'Justice', trackName: 'D.A.N.C.E.', deezerTrackId: '1001', source: 'deezer_related' }),
+        expect.objectContaining({ artistName: 'Kavinsky', trackName: 'Nightcall', deezerTrackId: '1002', source: 'deezer_related' }),
+      ]);
+    });
+
+    it('handles 403, 429 Retry-After cooldown, timeout, per-artist cooldown, and malformed JSON gracefully without throwing', async () => {
+      const err403Fetch = jest.fn().mockResolvedValueOnce({
+        ok: false,
+        status: 403,
+      });
+      global.fetch = err403Fetch as any;
+      expect(await provider.getArtistRadio('27', 5)).toEqual([]);
+      // Per-artist cooldown suppresses immediate retry for artist 27
+      expect(await provider.getArtistRadio('27', 5)).toEqual([]);
+      expect(err403Fetch).toHaveBeenCalledTimes(1);
+
+      global.fetch = jest.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new SyntaxError('Unexpected token');
+        },
+      }) as any;
+      expect(await provider.getRelatedArtists('28', 5)).toEqual([]);
+
+      global.fetch = jest.fn().mockRejectedValueOnce(new Error('ETIMEDOUT')) as any;
+      expect(await provider.getArtistTopTracksForRecommendations('29', 5)).toEqual([]);
+
+      // 429 with Retry-After activates global cooldown and avoids subsequent requests
+      const rateLimitFetch = jest.fn().mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        headers: { get: (k: string) => (k.toLowerCase() === 'retry-after' ? '30' : null) },
+      });
+      global.fetch = rateLimitFetch as any;
+      expect(await provider.getArtistRadio('30', 5)).toEqual([]);
+      expect(await provider.getRelatedArtists('31', 5)).toEqual([]);
+      expect(rateLimitFetch).toHaveBeenCalledTimes(1);
     });
   });
 });

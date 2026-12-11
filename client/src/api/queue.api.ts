@@ -95,6 +95,8 @@ export const queueApi = {
 
   async getPersonalSmartSuggestions(params: {
     currentTrackId?: string;
+    seedArtist?: string;
+    seedTitle?: string;
     excludeTrackIds?: string[];
     recentlyPlayedTrackIds?: string[];
     limit?: number;

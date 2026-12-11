@@ -1,8 +1,8 @@
 import { apiClient } from './client';
 import type { TrackDto } from '../types/api.types';
 
-export type DiscoverySongSource = 'lastfm' | 'custom';
-export type DiscoveryAlbumSource = 'lastfm_tags' | 'custom';
+export type DiscoverySongSource = 'custom';
+export type DiscoveryAlbumSource = 'custom';
 
 export interface CustomDiscoverySongItem {
   id: string;
@@ -27,22 +27,13 @@ export interface CustomDiscoveryAlbumItem {
 export interface DiscoveryConfig {
   trendingSongs: {
     source: DiscoverySongSource;
-    lastfmMode: 'global' | 'country';
-    country: string;
     limit: number;
     customItems: CustomDiscoverySongItem[];
   };
   trendingAlbums: {
     source: DiscoveryAlbumSource;
-    tags: string[];
     limit: number;
     customItems: CustomDiscoveryAlbumItem[];
-  };
-  lastfm: {
-    enabled: boolean;
-    refreshIntervalMinutes: number;
-    publicApprovalConfirmed: boolean;
-    attributionText: string;
   };
 }
 
@@ -59,7 +50,6 @@ export interface DiscoverySongDto {
   description?: string | null;
   source: DiscoverySongSource;
   isPlayable: boolean;
-  lastfmUrl?: string | null;
   attribution?: string | null;
 }
 
@@ -73,7 +63,6 @@ export interface DiscoveryAlbumDto {
   source: DiscoveryAlbumSource;
   tag?: string | null;
   tagLabel?: string | null;
-  lastfmUrl?: string | null;
   attribution?: string | null;
   trackCount: number;
   playableTrackCount: number;
@@ -89,21 +78,7 @@ export interface DiscoveryViewDto {
   albumsSource: DiscoveryAlbumSource;
   trendingSongs: DiscoverySongDto[];
   trendingAlbums: DiscoveryAlbumDto[];
-  attribution: {
-    usesLastFm: boolean;
-    text: string;
-    url: string;
-  };
   warnings: string[];
-}
-
-export interface LastFmStatusDto {
-  configured: boolean;
-  enabled: boolean;
-  publicApprovalConfirmed: boolean;
-  cacheStatus: 'idle' | 'fresh' | 'error';
-  lastSuccessfulRefreshAt: string | null;
-  lastError: string | null;
 }
 
 export interface AdminDiscoveryConfigResponse {
@@ -111,7 +86,6 @@ export interface AdminDiscoveryConfigResponse {
   published: DiscoveryConfig | null;
   isPublished: boolean;
   publishedAt: string | null;
-  lastfmStatus: LastFmStatusDto;
 }
 
 export const discoveryApi = {
@@ -152,7 +126,6 @@ export const adminDiscoveryApi = {
 
   async saveDraft(config: DiscoveryConfig): Promise<{
     draft: DiscoveryConfig;
-    lastfmStatus: LastFmStatusDto;
   }> {
     return apiClient.put('/admin/discovery/draft', config);
   },

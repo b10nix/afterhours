@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Disc3,
-  ExternalLink,
   Loader2,
   Music2,
   Play,
@@ -184,12 +183,10 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
               className="text-lg sm:text-xl font-bold font-editorial-display tracking-tight"
               style={{ color: 'var(--text-primary)' }}
             >
-              {view.songsSource === 'lastfm' ? 'Trending Songs' : 'Featured Songs'}
+              Featured Songs
             </h2>
             <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              {view.songsSource === 'lastfm'
-                ? 'Chart tracks via Last.fm'
-                : 'Selected by Afterhours'}
+              Selected by Afterhours
             </p>
           </div>
         </div>
@@ -252,12 +249,10 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
             className="text-lg sm:text-xl font-bold font-editorial-display tracking-tight"
             style={{ color: 'var(--text-primary)' }}
           >
-            {view.albumsSource === 'lastfm_tags' ? 'Trending Albums' : 'Featured Albums'}
+            Featured Albums
           </h2>
           <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            {view.albumsSource === 'lastfm_tags'
-              ? 'Popular albums across configured Last.fm tags'
-              : 'Selected by Afterhours'}
+            Selected by Afterhours
           </p>
         </div>
 
@@ -337,18 +332,6 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
                           ? `${album.playableTrackCount} playable`
                           : 'Tracklist view'}
                     </span>
-                    {album.lastfmUrl && (
-                      <a
-                        href={album.lastfmUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={(e) => e.stopPropagation()}
-                        style={{ color: 'var(--text-muted)' }}
-                        title="View on Last.fm"
-                      >
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                    )}
                   </div>
                 </div>
               </div>
@@ -356,30 +339,6 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
           </div>
         )}
       </section>
-
-      {/* Last.fm Attribution */}
-      {view.attribution.usesLastFm && (
-        <footer
-          data-testid="discovery-lastfm-attribution"
-          className="pt-3 border-t flex items-center justify-between gap-2 text-xs"
-          style={{
-            borderColor: 'var(--border-default)',
-            color: 'var(--text-muted)',
-          }}
-        >
-          <span>{view.attribution.text || 'Data provided by Last.fm'}</span>
-          <a
-            href={view.attribution.url || 'https://www.last.fm'}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 underline"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            <span>Last.fm</span>
-            <ExternalLink className="w-3 h-3" />
-          </a>
-        </footer>
-      )}
 
       {/* Album Tracklist Modal */}
       {selectedAlbum && (
@@ -429,18 +388,6 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
                 <p className="text-sm font-medium" style={{ color: 'var(--text-secondary)' }}>
                   No playable catalog tracks linked to this album yet
                 </p>
-                {selectedAlbum.lastfmUrl && (
-                  <a
-                    href={selectedAlbum.lastfmUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-xs underline"
-                    style={{ color: 'var(--accent)' }}
-                  >
-                    <span>View album on Last.fm</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
-                )}
               </div>
             ) : (
               <>

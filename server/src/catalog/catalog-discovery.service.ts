@@ -25,6 +25,7 @@ import {
   DeezerProvider,
 } from '../providers/adapters/deezer.provider';
 import { RedisCacheService } from '../providers/cache/redis-cache.service';
+import { isPreviewOnlyTrack } from '../providers/search-relevance.util';
 import {
   NormalizedAlbum,
   NormalizedAlbumTrackItem,
@@ -1092,19 +1093,23 @@ export class CatalogDiscoveryService {
       }));
     }
 
+    // Never surface Deezer 30s preview-only tracks in user-facing album tracklists
+    // while keeping internal CanonicalTrack + TrackAsset records for full-track resolution.
+    const visibleTracksDto = tracksDto.filter((dto) => this.isVisibleCatalogTrack(dto));
+
     const isCachedFallback =
       (providerStatus === 'unavailable' || providerStatus === 'disabled') && Boolean(album);
 
     const dto: CatalogAlbumDetailDto = {
       ...this.toAlbumSummaryDto(album),
-      trackCount: album.trackCount ?? tracksDto.length,
+      trackCount: visibleTracksDto.length,
       artists: albumCredits.map((ac) => ({
         id: ac.artist?.id ?? ac.artistId,
         providerArtistId: ac.artist?.providerArtistId ?? null,
         name: ac.artist?.name || 'Unknown Artist',
         role: ac.role,
       })),
-      tracks: tracksDto,
+      tracks: visibleTracksDto,
       providerStatus,
       ...(availabilityReason ? { availabilityReason } : {}),
       ...(isCachedFallback
@@ -1312,8 +1317,13 @@ export class CatalogDiscoveryService {
     );
     const compilations = albumDtos.filter((a) => a.albumType === AlbumType.Compilation);
 
+    const filteredMappedTopTracks = mappedTopTracks.filter((t) =>
+      this.isVisibleCatalogTrack(t),
+    );
+    const filteredOutCount = mappedTopTracks.length - filteredMappedTopTracks.length;
+
     // Fallback top tracks from local DB tracks or persisted album/artist canonical tracks if no remote top tracks returned
-    let topTracks = mappedTopTracks;
+    let topTracks = filteredMappedTopTracks;
     if (topTracks.length === 0) {
       const localTracks = artist.tracks || [];
       topTracks = localTracks.map((t, idx) => ({
@@ -1358,14 +1368,15 @@ export class CatalogDiscoveryService {
         seenCanonical.add(at.canonicalTrackId);
         const parentAlbum = at.album || albumByIdLookup.get(at.albumId);
         if (!parentAlbum) continue;
-        topTracks.push(
-          this.toCatalogTrackDtoFromAlbumTrack(
-            parentAlbum,
-            at,
-            [{ id: artist.id, name: artist.name, role: ArtistCreditRole.Primary }],
-            policy,
-          ),
+        const candidateDto = this.toCatalogTrackDtoFromAlbumTrack(
+          parentAlbum,
+          at,
+          [{ id: artist.id, name: artist.name, role: ArtistCreditRole.Primary }],
+          policy,
         );
+        if (this.isVisibleCatalogTrack(candidateDto)) {
+          topTracks.push(candidateDto);
+        }
       }
     }
 
@@ -1373,11 +1384,15 @@ export class CatalogDiscoveryService {
       (providerStatus === 'unavailable' || providerStatus === 'disabled') &&
       Boolean(artist);
 
+    const adjustedTotal = topTracksHasMore
+      ? Math.max(topTracks.length, topTracksTotal - filteredOutCount)
+      : topTracks.length;
+
     const dto: CatalogArtistDetailDto = {
       ...this.toArtistSummaryDto(artist),
       topTracks,
       tracks: topTracks,
-      topTracksTotal: Math.max(topTracksTotal, topTracks.length),
+      topTracksTotal: adjustedTotal,
       topTracksHasMore,
       albums,
       singlesAndEps,
@@ -1456,9 +1471,14 @@ export class CatalogDiscoveryService {
             ),
           );
         }
+        const visibleItems = items.filter((dto) => this.isVisibleCatalogTrack(dto));
+        const filteredOnPage = items.length - visibleItems.length;
+        const totalAdjusted = paged.hasMore
+          ? Math.max(offset + visibleItems.length, paged.total - filteredOnPage)
+          : offset + visibleItems.length;
         const res: PagedCatalogApiResponse<CatalogTrackItemDto> = {
-          items,
-          total: paged.total,
+          items: visibleItems,
+          total: totalAdjusted,
           page: safePage,
           limit: take,
           hasMore: paged.hasMore,
@@ -1679,6 +1699,15 @@ export class CatalogDiscoveryService {
       preferredProvider: null,
       preferredExternalId: null,
     };
+  }
+
+  private isVisibleCatalogTrack(dto: CatalogTrackItemDto): boolean {
+    return !isPreviewOnlyTrack({
+      provider: dto.preferredProvider || dto.provider,
+      preferredProvider: dto.preferredProvider,
+      isPlayable: dto.isPlayable,
+      isPreviewOnly: dto.isPreviewOnly,
+    });
   }
 
   private toCatalogTrackDtoFromAlbumTrack(

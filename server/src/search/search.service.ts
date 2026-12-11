@@ -25,6 +25,10 @@ import {
 } from '../providers/interfaces/music-provider.interface';
 import { ProviderManagerService } from '../providers/provider-manager.service';
 import { RedisCacheService } from '../providers/cache/redis-cache.service';
+import {
+  isPreviewOnlyTrack,
+  rankSearchTracks,
+} from '../providers/search-relevance.util';
 
 export interface CatalogSearchSectionMeta {
   total: number;
@@ -230,10 +234,14 @@ export class SearchService {
               ),
             );
 
-            results.externalTracks = externalResults.filter((ext) => {
+            const filteredExternal = externalResults.filter((ext) => {
+              if (isPreviewOnlyTrack(ext)) return false;
               const extSig = `${ext.title.toLowerCase().trim()}|${ext.artistName.toLowerCase().trim()}`;
               return !localSignatures.has(extSig);
             });
+
+            results.externalTracks =
+              !cleanCont && q ? rankSearchTracks(filteredExternal, q) : filteredExternal;
 
             if (this.canonicalCatalog && results.externalTracks.length > 0) {
               await Promise.allSettled(

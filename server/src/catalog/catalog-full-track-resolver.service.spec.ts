@@ -290,4 +290,98 @@ describe('CatalogFullTrackResolverService (M8.2.1)', () => {
       expect(service.selectConservativeMatch(canonical, badCandidates)).toBeNull();
     });
   });
+
+  describe('Source Reuse & YouTube Fallback Policy', () => {
+    it('passes isFallback: true to ProviderManager.resolvePlayback when youtubeMode=fallback_only and forwards resolvedSource in-memory only', async () => {
+      const canonical = baseCanonical({
+        assets: [
+          {
+            id: 'a-sc-1',
+            provider: 'soundcloud',
+            providerTrackId: 'artist/track-1',
+            availabilityState: TrackAssetAvailabilityState.Available,
+          } as any,
+        ],
+      });
+      const scResolved = {
+        sourceType: 'url',
+        uri: 'https://cf-media.sndcdn.com/full.m4a',
+        ext: 'm4a',
+        codec: 'mp4a.40.2',
+        isHls: false,
+        seekable: true,
+        isPreviewOnly: false,
+      };
+      const redisSet = jest.fn().mockResolvedValue(undefined);
+      const { service: scSvc, providerManager: scMgr } = makeService({
+        canonical,
+        policy: {
+          vaultEnabled: false,
+          soundcloudEnabled: true,
+          youtubeMode: 'fallback_only',
+          deezerEnabled: false,
+        },
+        providers: { soundcloud: { isEnabled: () => true } },
+        resolvePlayback: jest.fn().mockResolvedValueOnce(scResolved),
+        redisCache: { get: jest.fn().mockResolvedValue(null), set: redisSet },
+      });
+
+      const res = await scSvc.resolveCanonicalTrack('ct-1');
+      expect(scMgr.resolvePlayback).toHaveBeenCalledWith('soundcloud', 'artist/track-1', undefined);
+      expect(res.playable).toBe(true);
+      expect(res.resolvedSource).toEqual(scResolved);
+      // Signed CDN URL is NOT written into Redis catalog resolution cache
+      expect(redisSet.mock.calls[0][1].resolvedSource).toBeUndefined();
+
+      // Now test youtubeMode = 'fallback_only' when SoundCloud fails
+      const ytResolveSpy = jest.fn().mockResolvedValueOnce({
+        sourceType: 'url',
+        uri: 'https://rr1.googlevideo.com/videoplayback?yt=1',
+        seekable: true,
+        isPreviewOnly: false,
+      });
+      const ytOnlyCanonical = baseCanonical({
+        assets: [
+          {
+            id: 'a-yt-1',
+            provider: 'youtube',
+            providerTrackId: 'yt-id-1',
+            availabilityState: TrackAssetAvailabilityState.Available,
+          } as any,
+        ],
+      });
+      const { service: fbSvc } = makeService({
+        canonical: ytOnlyCanonical,
+        policy: {
+          vaultEnabled: false,
+          soundcloudEnabled: false,
+          youtubeMode: 'fallback_only',
+          deezerEnabled: false,
+        },
+        providers: { youtube: { isEnabled: () => true } },
+        resolvePlayback: ytResolveSpy,
+      });
+
+      const fbRes = await fbSvc.resolveCanonicalTrack('ct-1');
+      expect(fbRes.playable).toBe(true);
+      expect(ytResolveSpy).toHaveBeenCalledWith('youtube', 'yt-id-1', { isFallback: true });
+
+      // youtubeMode = 'off' blocks YouTube resolution completely
+      const ytOffSpy = jest.fn();
+      const { service: offSvc } = makeService({
+        canonical: ytOnlyCanonical,
+        policy: {
+          vaultEnabled: false,
+          soundcloudEnabled: false,
+          youtubeMode: 'off',
+          deezerEnabled: false,
+        },
+        providers: { youtube: { isEnabled: () => true } },
+        resolvePlayback: ytOffSpy,
+      });
+      const offRes = await offSvc.resolveCanonicalTrack('ct-1');
+      expect(offRes.playable).toBe(false);
+      expect(ytOffSpy).not.toHaveBeenCalled();
+    });
+  });
 });

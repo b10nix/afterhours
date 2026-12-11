@@ -16,6 +16,7 @@ import {
   playbackService,
   toPlayableTrackFromCatalog,
 } from '../services/playback.service';
+import { isPreviewOnlyClientTrack } from '../utils/search-relevance';
 import { AlbumDto, ArtistDto, TrackDto } from '../types/api.types';
 import { useRoomStore } from '../stores/room.store';
 import { usePlayerStore } from '../stores/player.store';
@@ -90,8 +91,10 @@ export const ArtistPage: React.FC<ArtistPageProps> = ({
     };
   }, [id, reloadTick]);
 
-  const baseTopTracks = artist?.topTracks || artist?.tracks || [];
-  const topTracks = [...baseTopTracks, ...extraTopTracks];
+  const baseTopTracks = (artist?.topTracks || artist?.tracks || []).filter(
+    (t) => !isPreviewOnlyClientTrack(t),
+  );
+  const topTracks = [...baseTopTracks, ...extraTopTracks.filter((t) => !isPreviewOnlyClientTrack(t))];
   const topTracksHasMore =
     topTracksHasMoreOverride !== null
       ? topTracksHasMoreOverride
