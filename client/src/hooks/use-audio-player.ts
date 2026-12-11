@@ -9,6 +9,8 @@ import type { DecodedAudioFrame } from '../types/ws.types';
 export function useAudioPlayer() {
   const playbackState = usePlayerStore((s) => s.playbackState);
   const playbackError = usePlayerStore((s) => s.playbackError);
+  const playbackErrorRetryable = usePlayerStore((s) => s.playbackErrorRetryable);
+  const playbackErrorCode = usePlayerStore((s) => s.playbackErrorCode);
   const isAutoplayBlocked = usePlayerStore((s) => s.isAutoplayBlocked);
   const currentTrack = usePlayerStore((s) => s.currentTrack);
   const volume = usePlayerStore((s) => s.volume);
@@ -103,6 +105,8 @@ export function useAudioPlayer() {
   return {
     playbackState,
     playbackError,
+    playbackErrorRetryable,
+    playbackErrorCode,
     isAutoplayBlocked,
     isPlaying,
     isBuffering,

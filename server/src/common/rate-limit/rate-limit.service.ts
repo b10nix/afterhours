@@ -8,6 +8,7 @@ export type RateLimitCategory =
   | 'search'
   | 'playback_init'
   | 'room_join'
+  | 'playlist_import'
   | 'storage_migration'
   | 'upload'
   | 'default';
@@ -38,6 +39,7 @@ export const DEFAULT_RATE_LIMIT_POLICY: RateLimitPolicyConfig = {
     search: { limit: 60, windowSec: 60 },
     playback_init: { limit: 45, windowSec: 60 },
     room_join: { limit: 30, windowSec: 60 },
+    playlist_import: { limit: 6, windowSec: 60 },
     storage_migration: { limit: 12, windowSec: 60 },
     upload: { limit: 15, windowSec: 60 },
     default: { limit: 240, windowSec: 60 },
@@ -63,6 +65,7 @@ export class RateLimitService {
         search: { ...DEFAULT_RATE_LIMIT_POLICY.rules.search },
         playback_init: { ...DEFAULT_RATE_LIMIT_POLICY.rules.playback_init },
         room_join: { ...DEFAULT_RATE_LIMIT_POLICY.rules.room_join },
+        playlist_import: { ...DEFAULT_RATE_LIMIT_POLICY.rules.playlist_import },
         storage_migration: { ...DEFAULT_RATE_LIMIT_POLICY.rules.storage_migration },
         upload: { ...DEFAULT_RATE_LIMIT_POLICY.rules.upload },
         default: { ...DEFAULT_RATE_LIMIT_POLICY.rules.default },
@@ -127,6 +130,12 @@ export class RateLimitService {
     }
     if (m === 'POST' && (p === '/api/rooms/join' || /^\/api\/rooms\/[^/]+\/join$/.test(p))) {
       return 'room_join';
+    }
+    if (
+      m === 'POST' &&
+      (p === '/api/playlists/import/url' || /^\/api\/playlists\/import\/jobs\/[^/]+\/retry$/.test(p))
+    ) {
+      return 'playlist_import';
     }
     if (m === 'POST' && p.startsWith('/api/admin/storage/migrations')) {
       return 'storage_migration';

@@ -29,6 +29,7 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  IsUrl,
   IsUUID,
   MaxLength,
   Min,
@@ -36,6 +37,7 @@ import {
 } from 'class-validator';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { RateLimitPolicy } from '../common/rate-limit/rate-limit.guard';
 import { Playlist, PlaylistItem, User } from '../database/entities';
 import {
   ConfirmM3uImportEntryInput,
@@ -210,6 +212,33 @@ export class ReorderPlaylistTracksDto {
   targetPosition!: number;
 }
 
+export class ImportPlaylistUrlDto {
+  @IsString()
+  @IsNotEmpty()
+  @IsUrl({ protocols: ['http', 'https'], require_protocol: true })
+  @MaxLength(2048)
+  url!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  title?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  description?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  isPublic?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  idempotencyKey?: string;
+}
+
 @ApiTags('Playlists')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard)
@@ -253,6 +282,47 @@ export class PlaylistsController {
     @CurrentUser() user: User,
   ): Promise<Playlist> {
     return this.playlistsService.createPlaylist(user.id, dto);
+  }
+
+  @Post('import/url')
+  @RateLimitPolicy('playlist_import')
+  @HttpCode(HttpStatus.ACCEPTED)
+  @ApiOperation({ summary: 'Start YouTube-first URL playlist import (Spotify, Apple Music, YouTube)' })
+  public async startUrlImport(
+    @Body() dto: ImportPlaylistUrlDto,
+    @CurrentUser() user: User,
+  ) {
+    if (!this.playlistImportService) {
+      throw new Error('PlaylistImportService is unavailable');
+    }
+    return this.playlistImportService.startUrlImport(user.id, dto);
+  }
+
+  @Get('import/jobs/:jobId')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Get live status and per-track progress for a URL playlist import job' })
+  public async getImportJob(
+    @Param('jobId', new ParseUUIDPipe({ version: '4' })) jobId: string,
+    @CurrentUser() user: User,
+  ) {
+    if (!this.playlistImportService) {
+      throw new Error('PlaylistImportService is unavailable');
+    }
+    return this.playlistImportService.getImportJob(user.id, jobId);
+  }
+
+  @Post('import/jobs/:jobId/retry')
+  @RateLimitPolicy('playlist_import')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Retry unmatched or failed tracks in an imported playlist job' })
+  public async retryImportJob(
+    @Param('jobId', new ParseUUIDPipe({ version: '4' })) jobId: string,
+    @CurrentUser() user: User,
+  ) {
+    if (!this.playlistImportService) {
+      throw new Error('PlaylistImportService is unavailable');
+    }
+    return this.playlistImportService.retryImportJob(user.id, jobId);
   }
 
   @Get(':id')

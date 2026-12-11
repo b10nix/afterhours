@@ -196,7 +196,22 @@ export class PersonalPlaybackController {
         releaseRef();
         reply.code(HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE);
         reply.header('Content-Range', parsed.contentRange);
-        reply.send('');
+        if (isHead) {
+          reply.send('');
+        } else {
+          reply.header('Content-Type', 'application/json; charset=utf-8');
+          reply.send(
+            JSON.stringify({
+              success: false,
+              error: {
+                code: 'INVALID_RANGE_REQUEST',
+                message: 'Requested audio range is not valid for this track.',
+                retryable: false,
+                ...(trackId ? { trackId } : {}),
+              },
+            }),
+          );
+        }
         return;
       }
 

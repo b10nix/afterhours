@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, UnprocessableEntityException } from '@nestjs/common';
 import { NormalizedTrack } from './interfaces/music-provider.interface';
 import { ProviderManagerService } from './provider-manager.service';
 import { SoundCloudPreviewOnlyError } from './adapters/soundcloud.provider';
@@ -181,6 +181,6 @@ describe('ProviderManagerService — SoundCloud Primary Search & YouTube Fallbac
         artistName: 'M83',
         durationMs: 243_000,
       }),
-    ).rejects.toThrow(BadRequestException);
+    ).rejects.toThrow(UnprocessableEntityException);
   });
 });

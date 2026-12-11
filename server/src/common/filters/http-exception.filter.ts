@@ -30,6 +30,9 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     let errorCode = 'INTERNAL_SERVER_ERROR';
     let errorMessage = 'An unexpected internal error occurred';
     let details: Array<{ field?: string; message: string }> | undefined;
+    let retryable: boolean | undefined;
+    let trackId: string | undefined;
+    let provider: string | undefined;
 
     if (exception instanceof HttpException) {
       status = exception.getStatus();
@@ -41,7 +44,19 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       } else if (typeof res === 'object' && res !== null) {
         const resObj = res as Record<string, unknown>;
         errorMessage = (resObj.message as string) || exception.message;
-        errorCode = (resObj.error as string) || this.mapStatusToErrorCode(status);
+        errorCode =
+          (typeof resObj.code === 'string' && resObj.code) ||
+          (typeof resObj.error === 'string' && resObj.error) ||
+          this.mapStatusToErrorCode(status);
+        if (typeof resObj.retryable === 'boolean') {
+          retryable = resObj.retryable;
+        }
+        if (typeof resObj.trackId === 'string' && resObj.trackId) {
+          trackId = resObj.trackId;
+        }
+        if (typeof resObj.provider === 'string' && resObj.provider) {
+          provider = resObj.provider;
+        }
 
         // Check if message is an array from class-validator
         if (Array.isArray(resObj.message)) {
@@ -83,6 +98,10 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       error: {
         code: errorCode,
         message: StructuredLogger.redact(errorMessage),
+        requestId,
+        ...(retryable !== undefined && { retryable }),
+        ...(trackId !== undefined && { trackId }),
+        ...(provider !== undefined && { provider }),
         ...(details && { details }),
       },
       request_id: requestId,

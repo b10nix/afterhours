@@ -12,6 +12,8 @@ export interface PlayerStoreState {
   playbackGeneration: number;
   playbackState: PlaybackState;
   playbackError: string | null;
+  playbackErrorRetryable: boolean;
+  playbackErrorCode: string | null;
   isAutoplayBlocked: boolean;
   isSeeking: boolean;
   currentTrack: AudioMetadata | null;
@@ -30,7 +32,11 @@ export interface PlayerStoreState {
     options?: BeginTrackSelectionOptions,
   ) => number;
   setPlaybackState: (state: PlaybackState, expectedPlaybackGen?: number) => void;
-  setPlaybackError: (error: string | null, expectedPlaybackGen?: number) => void;
+  setPlaybackError: (
+    error: string | null,
+    expectedPlaybackGen?: number,
+    meta?: { retryable?: boolean; code?: string | null },
+  ) => void;
   setAutoplayBlocked: (blocked: boolean, expectedPlaybackGen?: number) => void;
   setSeeking: (isSeeking: boolean, expectedPlaybackGen?: number) => void;
   setCurrentTrack: (track: AudioMetadata | null) => void;
@@ -60,6 +66,8 @@ export const usePlayerStore = create<PlayerStoreState>()((set, get) => ({
   playbackGeneration: 0,
   playbackState: 'idle',
   playbackError: null,
+  playbackErrorRetryable: true,
+  playbackErrorCode: null,
   isAutoplayBlocked: false,
   isSeeking: false,
   currentTrack: null,
@@ -102,6 +110,8 @@ export const usePlayerStore = create<PlayerStoreState>()((set, get) => ({
         currentTrack: track,
         playbackState: nextState,
         playbackError: null,
+        playbackErrorRetryable: true,
+        playbackErrorCode: null,
         isAutoplayBlocked: false,
         isSeeking: false,
         telemetry: shouldResetProgress
@@ -131,6 +141,8 @@ export const usePlayerStore = create<PlayerStoreState>()((set, get) => ({
       return {
         playbackState,
         playbackError: playbackState === 'error' ? state.playbackError : null,
+        playbackErrorRetryable: playbackState === 'error' ? state.playbackErrorRetryable : true,
+        playbackErrorCode: playbackState === 'error' ? state.playbackErrorCode : null,
         isAutoplayBlocked:
           playbackState === 'playing' ||
           playbackState === 'idle' ||
@@ -142,7 +154,7 @@ export const usePlayerStore = create<PlayerStoreState>()((set, get) => ({
       };
     }),
 
-  setPlaybackError: (playbackError, expectedPlaybackGen) =>
+  setPlaybackError: (playbackError, expectedPlaybackGen, meta) =>
     set((state) => {
       if (
         typeof expectedPlaybackGen === 'number' &&
@@ -150,7 +162,13 @@ export const usePlayerStore = create<PlayerStoreState>()((set, get) => ({
       ) {
         return state;
       }
-      return { playbackError };
+      return {
+        playbackError,
+        playbackErrorRetryable:
+          playbackError === null ? true : (meta?.retryable ?? true),
+        playbackErrorCode:
+          playbackError === null ? null : (meta?.code ?? null),
+      };
     }),
 
   setAutoplayBlocked: (isAutoplayBlocked, expectedPlaybackGen) =>
@@ -248,6 +266,8 @@ export const usePlayerStore = create<PlayerStoreState>()((set, get) => ({
       playbackGeneration: state.playbackGeneration + 1,
       playbackState: 'idle',
       playbackError: null,
+      playbackErrorRetryable: true,
+      playbackErrorCode: null,
       isAutoplayBlocked: false,
       isSeeking: false,
       currentTrack: null,

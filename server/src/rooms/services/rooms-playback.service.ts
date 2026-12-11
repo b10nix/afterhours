@@ -3,6 +3,7 @@ import {
   ConflictException,
   ForbiddenException,
   forwardRef,
+  HttpStatus,
   Inject,
   Injectable,
   InternalServerErrorException,
@@ -32,6 +33,7 @@ import {
   Track,
   TrackAsset,
   TrackAssetAvailabilityState,
+  TrackAssetPlaybackCapability,
   TrackSource,
   TrackSourceStatus,
   TrackSourceType,
@@ -42,6 +44,10 @@ import { ResolvedPlaybackSource } from '../../providers/interfaces/music-provide
 import { ProviderManagerService } from '../../providers/provider-manager.service';
 import { selectBestYouTubeMatch } from '../../providers/youtube/youtube-match.util';
 import { YtdlpRunnerService } from '../../providers/youtube/ytdlp-runner.service';
+import {
+  classifyUpstreamPlaybackError,
+  createPlaybackHttpException,
+} from '../playback-error.util';
 import { QueueService } from '../../queue/queue.service';
 import {
   detectAudioContainerFromFile,
@@ -803,6 +809,36 @@ export class RoomsPlaybackService {
     return playback;
   }
 
+  private throwUnplayableCanonicalError(
+    resolved: { playable: boolean; status?: string; reason: string },
+    context?: { trackId?: string; provider?: string },
+  ): never {
+    const isTemp =
+      resolved.status === 'provider_disabled' ||
+      resolved.status === 'temporarily_unavailable';
+    const isPreviewOrMeta =
+      resolved.status === 'preview_only' ||
+      resolved.status === 'metadata_only';
+    throw createPlaybackHttpException(
+      isTemp
+        ? HttpStatus.SERVICE_UNAVAILABLE
+        : isPreviewOrMeta
+          ? HttpStatus.UNPROCESSABLE_ENTITY
+          : HttpStatus.BAD_GATEWAY,
+      {
+        code: isTemp
+          ? 'PROVIDER_UNAVAILABLE'
+          : isPreviewOrMeta
+            ? 'NO_PLAYABLE_SOURCE'
+            : 'SOURCE_UNAVAILABLE',
+        message: resolved.reason,
+        retryable: isTemp,
+        ...(context?.trackId ? { trackId: context.trackId } : {}),
+        ...(context?.provider ? { provider: context.provider } : {}),
+      },
+    );
+  }
+
   /**
    * Resolves audio source (local file or external direct URL) for a track.
    * Supports:
@@ -829,15 +865,57 @@ export class RoomsPlaybackService {
         throw new BadRequestException(`Unknown music provider: "${provider}"`);
       }
       if (!providerInstance.getCapabilities().canStream) {
-        // If a catalog/metadata-only provider (e.g. Deezer) is passed, attempt full-track cross-provider resolution
+        // Metadata-only providers (e.g. Deezer) must resolve a full-track canonical sibling; never treat preview audio as full playback
+        const cleanProvider = provider.toLowerCase();
         if (this.fullTrackResolver && this.canonicalCatalog) {
           const existingAsset = await this.canonicalCatalog
-            .findAssetByProvider(provider.toLowerCase(), externalId)
+            .findAssetByProvider(cleanProvider, externalId)
             .catch(() => null);
-          if (existingAsset?.canonicalTrackId) {
-            const resolved = await this.fullTrackResolver.resolveCanonicalTrack(
-              existingAsset.canonicalTrackId,
-            );
+          let canonicalTrackId = existingAsset?.canonicalTrackId ?? null;
+
+          if (!canonicalTrackId) {
+            let trackTitle = title;
+            let trackArtist = artistName;
+            let trackAlbum = albumTitle;
+            let trackDuration = durationMs;
+            let trackArtwork = coverUrl;
+            let trackIsrc: string | undefined;
+
+            if (!trackTitle || !trackArtist) {
+              const details = await this.providerManager
+                .getTrackDetails(cleanProvider, externalId)
+                .catch(() => null);
+              if (details) {
+                trackTitle = trackTitle || details.title;
+                trackArtist = trackArtist || details.artistName;
+                trackAlbum = trackAlbum || details.albumTitle || undefined;
+                trackDuration = trackDuration || details.durationMs;
+                trackArtwork = trackArtwork || details.artworkUrl || undefined;
+                trackIsrc = details.isrc || undefined;
+              }
+            }
+
+            if (trackTitle) {
+              const upserted = await this.canonicalCatalog
+                .upsertProviderTrackAsset({
+                  provider: cleanProvider,
+                  providerTrackId: externalId,
+                  playbackCapability: TrackAssetPlaybackCapability.Preview,
+                  availabilityState: TrackAssetAvailabilityState.PreviewOnly,
+                  title: trackTitle,
+                  artistName: trackArtist || 'Unknown Artist',
+                  albumTitle: trackAlbum ?? null,
+                  durationMs: trackDuration ?? 0,
+                  artworkUrl: trackArtwork ?? null,
+                  isrc: trackIsrc ?? null,
+                })
+                .catch(() => null);
+              canonicalTrackId = upserted?.canonicalTrack.id ?? null;
+            }
+          }
+
+          if (canonicalTrackId) {
+            const resolved = await this.fullTrackResolver.resolveCanonicalTrack(canonicalTrackId);
             if (resolved.playable) {
               if (resolved.preferredTrackId) {
                 return this.resolveTrackAudioSource({
@@ -847,7 +925,11 @@ export class RoomsPlaybackService {
                   externalId: undefined,
                 });
               }
-              if (resolved.preferredProvider && resolved.preferredExternalId) {
+              if (
+                resolved.preferredProvider &&
+                resolved.preferredExternalId &&
+                resolved.preferredProvider.toLowerCase() !== cleanProvider
+              ) {
                 return this.resolveTrackAudioSource({
                   ...params,
                   trackId: undefined,
@@ -856,12 +938,16 @@ export class RoomsPlaybackService {
                 });
               }
             }
-            throw new BadRequestException(resolved.reason);
+            this.throwUnplayableCanonicalError(resolved, { trackId, provider: cleanProvider });
           }
         }
-        throw new BadRequestException(
-          `Provider "${provider}" is metadata-only and does not support audio streaming`,
-        );
+        throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+          code: 'NO_PLAYABLE_SOURCE',
+          message: `Provider "${provider}" is preview-only and no full-length playable source is available`,
+          retryable: false,
+          ...(trackId ? { trackId } : {}),
+          provider: cleanProvider,
+        });
       }
 
       let trackSource = await this.trackSourceRepository.findOne({
@@ -921,9 +1007,13 @@ export class RoomsPlaybackService {
         }
 
         if (!metadata.isPlayable) {
-          throw new BadRequestException(
-            `Track "${metadata.title}" is metadata-only and cannot be streamed`,
-          );
+          throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+            code: 'NO_PLAYABLE_SOURCE',
+            message: `Track "${metadata.title}" is metadata-only and cannot be streamed`,
+            retryable: false,
+            ...(trackId ? { trackId } : {}),
+            provider: provider.toLowerCase(),
+          });
         }
 
         // Persist distinct external track identity (never substitute another track by title/artist)
@@ -1004,7 +1094,7 @@ export class RoomsPlaybackService {
           .catch(() => null);
         if (resolved) {
           if (!resolved.playable) {
-            throw new BadRequestException(resolved.reason);
+            this.throwUnplayableCanonicalError(resolved, { trackId });
           }
           if (resolved.preferredTrackId) {
             return this.resolveTrackAudioSource({
@@ -1129,17 +1219,25 @@ export class RoomsPlaybackService {
         }
       }
       if (resolved && !resolved.playable) {
-        throw new BadRequestException(resolved.reason);
+        this.throwUnplayableCanonicalError(resolved, { trackId: track.id });
       }
     }
 
     if (!vaultEnabled) {
-      throw new ServiceUnavailableException(
-        'Telegram Vault is currently disabled by administrator policy.',
-      );
+      throw createPlaybackHttpException(HttpStatus.SERVICE_UNAVAILABLE, {
+        code: 'PROVIDER_UNAVAILABLE',
+        message: 'Telegram Vault is currently disabled by administrator policy.',
+        retryable: false,
+        trackId: track.id,
+      });
     }
 
-    throw new BadRequestException(`No audio file or playable stream found for track "${track.title}" on server`);
+    throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+      code: 'NO_PLAYABLE_SOURCE',
+      message: `No audio file or playable stream found for track "${track.title}" on server`,
+      retryable: false,
+      trackId: track.id,
+    });
   }
 
   /**
@@ -1210,9 +1308,12 @@ export class RoomsPlaybackService {
           const detected = await detectAudioContainerFromFile(readable.target);
           verifyMsAcc += Date.now() - verifyStart;
           if (!detected) {
-            throw new BadRequestException(
-              `Asset "${opts.storageKey}" does not contain a recognized browser-compatible audio container.`,
-            );
+            throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+              code: 'UNSUPPORTED_AUDIO_FORMAT',
+              message: `Asset "${opts.storageKey}" does not contain a recognized browser-compatible audio container.`,
+              retryable: false,
+              trackId: opts.track.id,
+            });
           }
           effectiveExtOrContainer = detected.ext;
           if (detected.codec) {
@@ -1229,9 +1330,12 @@ export class RoomsPlaybackService {
           const detected = await inspectAudioHeaderStream(headStream, 65536);
           verifyMsAcc += Date.now() - verifyStart;
           if (!detected) {
-            throw new BadRequestException(
-              `Asset "${opts.storageKey}" does not contain a recognized browser-compatible audio container.`,
-            );
+            throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+              code: 'UNSUPPORTED_AUDIO_FORMAT',
+              message: `Asset "${opts.storageKey}" does not contain a recognized browser-compatible audio container.`,
+              retryable: false,
+              trackId: opts.track.id,
+            });
           }
           effectiveExtOrContainer = detected.ext;
           if (detected.codec) {
@@ -1242,9 +1346,12 @@ export class RoomsPlaybackService {
 
       const mimeType = resolveDirectPlayMimeType(effectiveExtOrContainer);
       if (!mimeType || !isBrowserDirectPlayCompatible(effectiveExtOrContainer, effectiveCodec)) {
-        throw new BadRequestException(
-          `Asset format "${effectiveExtOrContainer || effectiveCodec || 'unknown'}" is not browser-compatible for Personal Direct Play without transcoding.`,
-        );
+        throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+          code: 'UNSUPPORTED_AUDIO_FORMAT',
+          message: `Asset format "${effectiveExtOrContainer || effectiveCodec || 'unknown'}" is not browser-compatible for Personal Direct Play without transcoding.`,
+          retryable: false,
+          trackId: opts.track.id,
+        });
       }
 
       const cleanEtag = stat.etag
@@ -1411,10 +1518,15 @@ export class RoomsPlaybackService {
             }
           }
           if (canonicalResolved && !canonicalResolved.playable) {
-            throw new BadRequestException(canonicalResolved.reason);
+            this.throwUnplayableCanonicalError(canonicalResolved, { trackId });
           }
         }
-        throw new NotFoundException(`Track with ID ${trackId} not found`);
+        throw createPlaybackHttpException(HttpStatus.NOT_FOUND, {
+          code: 'TRACK_NOT_FOUND',
+          message: `Track with ID ${trackId} not found`,
+          retryable: false,
+          trackId,
+        });
       }
     } else if (provider && externalId) {
       resolvedTrack = await this.ensureTrackEntity({
@@ -1427,7 +1539,11 @@ export class RoomsPlaybackService {
         durationMs,
       });
     } else {
-      throw new BadRequestException('Either trackId or provider and externalId must be provided');
+      throw createPlaybackHttpException(HttpStatus.BAD_REQUEST, {
+        code: 'PLAYBACK_REQUEST_INVALID',
+        message: 'Either trackId or provider and externalId must be provided',
+        retryable: false,
+      });
     }
 
     const policy = this.musicSourceConfig
@@ -1454,16 +1570,25 @@ export class RoomsPlaybackService {
       }
     }
 
-    // 2. Determine target external provider & externalId
+    // 2. Determine target external provider & externalId (prefer streamable enabled sources over metadata-only)
     let targetProvider = provider?.toLowerCase();
     let targetExternalId = externalId;
     if (!targetProvider || !targetExternalId) {
-      const extSrc = resolvedTrack.sources?.find(
+      const externalSources = (resolvedTrack.sources ?? []).filter(
         (s) =>
           s.sourceType === TrackSourceType.External &&
           s.status === TrackSourceStatus.Active &&
           Boolean(s.provider && s.externalId),
       );
+      const extSrc =
+        (policy.soundcloudEnabled
+          ? externalSources.find((s) => s.provider?.toLowerCase() === 'soundcloud')
+          : undefined) ||
+        (policy.youtubeMode !== 'off'
+          ? externalSources.find((s) => s.provider?.toLowerCase() === 'youtube')
+          : undefined) ||
+        externalSources.find((s) => s.provider?.toLowerCase() !== 'deezer') ||
+        externalSources[0];
       targetProvider = extSrc?.provider?.toLowerCase();
       targetExternalId = extSrc?.externalId ?? undefined;
     }
@@ -1499,18 +1624,25 @@ export class RoomsPlaybackService {
     }
 
     if (!targetProvider || !targetExternalId) {
-      throw new BadRequestException(
-        `No playable Vault or external asset found for "${resolvedTrack.title}"`,
-      );
+      throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+        code: 'NO_PLAYABLE_SOURCE',
+        message: `No playable Vault or external asset found for "${resolvedTrack.title}"`,
+        retryable: false,
+        trackId: resolvedTrack.id,
+      });
     }
 
     if (
       (targetProvider === 'soundcloud' && !policy.soundcloudEnabled) ||
       (targetProvider === 'youtube' && policy.youtubeMode === 'off')
     ) {
-      throw new ServiceUnavailableException(
-        `Music source "${targetProvider}" is currently disabled by administrator policy.`,
-      );
+      throw createPlaybackHttpException(HttpStatus.SERVICE_UNAVAILABLE, {
+        code: 'PROVIDER_UNAVAILABLE',
+        message: `Music source "${targetProvider}" is currently disabled by administrator policy.`,
+        retryable: false,
+        trackId: resolvedTrack.id,
+        provider: targetProvider,
+      });
     }
 
     let canonicalTrackId: string | null = resolvedTrack.canonicalTrackId ?? null;
@@ -1534,12 +1666,12 @@ export class RoomsPlaybackService {
       }
     }
 
-    // 3. Hot Cache exact hit (zero FFmpeg)
+    // 3. Hot Cache exact hit (zero FFmpeg) — never skip genuine short non-Deezer full tracks
     if (this.hotCacheService && targetProvider !== 'deezer') {
       const hit = await this.hotCacheService
         .getReadyEntry(targetProvider, targetExternalId)
         .catch(() => null);
-      if (hit && (!hit.entry.durationMs || hit.entry.durationMs >= 32_000)) {
+      if (hit) {
         const directHit = await buildDirectAsset({
           track: resolvedTrack,
           storageBackend: hit.entry.storageBackend as 'local_disk' | 'cloudflare_r2',
@@ -1627,9 +1759,13 @@ export class RoomsPlaybackService {
     }
 
     if (targetProvider === 'deezer') {
-      throw new BadRequestException(
-        `Track "${resolvedTrack.title}" on Deezer only provides a preview and has no full-track alternative.`,
-      );
+      throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+        code: 'NO_PLAYABLE_SOURCE',
+        message: `Track "${resolvedTrack.title}" on Deezer only provides a preview and has no full-track alternative.`,
+        retryable: false,
+        trackId: resolvedTrack.id,
+        provider: 'deezer',
+      });
     }
 
     // Re-check Hot Cache after cross-provider promotion
@@ -1729,16 +1865,29 @@ export class RoomsPlaybackService {
             `[DirectPlayFallback] SoundCloud download failed for "${resolvedTrack.title}"; falling back to YouTube (${fallbackYt.externalId})`,
           );
           activeDownloadProvider = 'youtube';
-          downloadedEntry = await executeDownloadAndPromote(
-            'youtube',
-            fallbackYt.externalId,
-            fallbackYt.resolvedSource,
-          );
+          try {
+            downloadedEntry = await executeDownloadAndPromote(
+              'youtube',
+              fallbackYt.externalId,
+              fallbackYt.resolvedSource,
+            );
+          } catch (ytErr: unknown) {
+            throw classifyUpstreamPlaybackError(ytErr, {
+              trackId: resolvedTrack.id,
+              provider: 'youtube',
+            });
+          }
         } else {
-          throw downloadErr;
+          throw classifyUpstreamPlaybackError(downloadErr, {
+            trackId: resolvedTrack.id,
+            provider: activeDownloadProvider,
+          });
         }
       } else {
-        throw downloadErr;
+        throw classifyUpstreamPlaybackError(downloadErr, {
+          trackId: resolvedTrack.id,
+          provider: activeDownloadProvider,
+        });
       }
     }
 
@@ -1746,9 +1895,13 @@ export class RoomsPlaybackService {
     const promoteMs = Math.max(0, totalCacheFlightMs - downloadMs - downloadVerifyMs);
 
     if (!downloadedEntry) {
-      throw new BadRequestException(
-        `Unable to cache complete audio for "${resolvedTrack.title}" (${activeDownloadProvider})`,
-      );
+      throw createPlaybackHttpException(HttpStatus.SERVICE_UNAVAILABLE, {
+        code: 'SOURCE_UNAVAILABLE',
+        message: `Unable to cache complete audio for "${resolvedTrack.title}" (${activeDownloadProvider})`,
+        retryable: true,
+        trackId: resolvedTrack.id,
+        provider: activeDownloadProvider,
+      });
     }
 
     const promoted = await buildDirectAsset({
@@ -1761,9 +1914,13 @@ export class RoomsPlaybackService {
       container: downloadedEntry.container,
     });
     if (!promoted) {
-      throw new NotFoundException(
-        `Promoted Hot Cache asset missing for "${resolvedTrack.title}"`,
-      );
+      throw createPlaybackHttpException(HttpStatus.SERVICE_UNAVAILABLE, {
+        code: 'SOURCE_UNAVAILABLE',
+        message: `Promoted Hot Cache asset missing for "${resolvedTrack.title}"`,
+        retryable: true,
+        trackId: resolvedTrack.id,
+        provider: activeDownloadProvider,
+      });
     }
     return finalizeWithTiming(promoted, {
       cacheHit: false,
@@ -1891,7 +2048,13 @@ export class RoomsPlaybackService {
     }
 
     if (!filePath || !fs.existsSync(filePath)) {
-      throw new BadRequestException(`No audio file found for track "${track.title}" on server`);
+      throw createPlaybackHttpException(HttpStatus.NOT_FOUND, {
+        code: 'SOURCE_UNAVAILABLE',
+        message: `No audio file found for track "${track.title}" on server`,
+        retryable: false,
+        trackId: track.id,
+        provider: 'vault',
+      });
     }
 
     return { track, filePath };
@@ -1941,10 +2104,17 @@ export class RoomsPlaybackService {
       track = resolved.track;
       filePath = resolved.filePath;
     } catch (err) {
-      if (err instanceof NotFoundException) throw err;
-      throw new BadRequestException(
-        'Native HTTP Range streaming supports Vault-hosted files only; external or YouTube tracks must use FFmpeg/MSE.',
-      );
+      const errResp =
+        err instanceof NotFoundException ? (err.getResponse() as Record<string, any>) : null;
+      if (err instanceof NotFoundException && errResp?.code !== 'SOURCE_UNAVAILABLE') {
+        throw err;
+      }
+      throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+        code: 'UNSUPPORTED_AUDIO_FORMAT',
+        message: 'Native HTTP Range streaming supports Vault-hosted files only; external or YouTube tracks must use FFmpeg/MSE.',
+        retryable: false,
+        trackId: targetTrackId,
+      });
     }
 
     const stats = fs.statSync(filePath);
@@ -2035,29 +2205,35 @@ export class RoomsPlaybackService {
 
   private validatePlayDtoSync(dto: PlaybackPlayDto): void {
     if (!dto.trackId && !(dto.provider && dto.externalId) && !dto.sourceId) {
-      throw new BadRequestException(
-        'Either trackId, provider + externalId, or sourceId must be provided',
-      );
+      throw createPlaybackHttpException(HttpStatus.BAD_REQUEST, {
+        code: 'PLAYBACK_REQUEST_INVALID',
+        message: 'Either trackId, provider + externalId, or sourceId must be provided',
+        retryable: false,
+      });
     }
 
     if (dto.provider && dto.externalId) {
       const providerInstance = this.providerManager.getProvider(dto.provider);
       if (!providerInstance) {
-        throw new BadRequestException(`Unknown music provider: "${dto.provider}"`);
+        throw createPlaybackHttpException(HttpStatus.BAD_REQUEST, {
+          code: 'PLAYBACK_REQUEST_INVALID',
+          message: `Unknown music provider: "${dto.provider}"`,
+          retryable: false,
+          provider: dto.provider,
+        });
       }
-      if (!providerInstance.getCapabilities().canStream) {
-        throw new BadRequestException(
-          `Provider "${dto.provider}" is metadata-only and does not support audio streaming`,
-        );
-      }
+      // Allow metadata-only providers (e.g. deezer) to proceed into resolveTrackAudioSource
+      // where cross-provider canonical full-track sibling resolution (Vault/SoundCloud/YouTube) runs.
     }
 
     if (dto.sourceId && !dto.trackId && !(dto.provider && dto.externalId)) {
       const sourceDef = ALLOWED_PLAYBACK_SOURCES[dto.sourceId];
       if (!sourceDef) {
-        throw new BadRequestException(
-          `Invalid or unallowlisted audio source identifier: "${dto.sourceId}"`,
-        );
+        throw createPlaybackHttpException(HttpStatus.BAD_REQUEST, {
+          code: 'PLAYBACK_REQUEST_INVALID',
+          message: `Invalid or unallowlisted audio source identifier: "${dto.sourceId}"`,
+          retryable: false,
+        });
       }
       const nodeEnv = process.env.NODE_ENV || 'development';
       if (nodeEnv !== 'development' && nodeEnv !== 'test') {
@@ -3077,7 +3253,11 @@ export class RoomsPlaybackService {
 
       const playback = room.playback;
       if (!playback) {
-        throw new BadRequestException('No playback session to resume');
+        throw createPlaybackHttpException(HttpStatus.CONFLICT, {
+          code: 'PLAYBACK_SESSION_INVALID',
+          message: 'No playback session to resume',
+          retryable: false,
+        });
       }
       if (playback.isPlaying) {
         return playback;
@@ -3152,7 +3332,11 @@ export class RoomsPlaybackService {
 
       const playback = room.playback;
       if (!playback || !playback.trackId) {
-        throw new BadRequestException('No active playback session to seek');
+        throw createPlaybackHttpException(HttpStatus.CONFLICT, {
+          code: 'PLAYBACK_SESSION_INVALID',
+          message: 'No active playback session to seek',
+          retryable: false,
+        });
       }
 
       const clampedPositionMs = Math.max(0, Math.round(positionMs || 0));
@@ -3305,7 +3489,11 @@ export class RoomsPlaybackService {
       const prevTrackId = history.pop() ?? playback?.trackId ?? null;
 
       if (!prevTrackId) {
-        throw new BadRequestException('No previous track available');
+        throw createPlaybackHttpException(HttpStatus.CONFLICT, {
+          code: 'PLAYBACK_SESSION_INVALID',
+          message: 'No previous track available',
+          retryable: false,
+        });
       }
 
       const trackSummary = await this.resolveQuickTrackSummary(prevTrackId);
@@ -3345,7 +3533,11 @@ export class RoomsPlaybackService {
     expectedRevision?: number,
   ): Promise<RoomPlayback> {
     if (!this.queueService) {
-      throw new BadRequestException('Queue service is unavailable');
+      throw createPlaybackHttpException(HttpStatus.SERVICE_UNAVAILABLE, {
+        code: 'PROVIDER_UNAVAILABLE',
+        message: 'Queue service is unavailable',
+        retryable: true,
+      });
     }
 
     return this.coordinator.runExclusive(roomId, async () => {
@@ -3657,12 +3849,12 @@ export class RoomsPlaybackService {
     const deezerDisabledByPolicy = cleanProvider === 'deezer' && !policy.deezerEnabled;
 
     // 1. Check exact Hot Cache hit first (Local Disk or Cloudflare R2)
-    // Never treat a Deezer preview-only or <32s entry as a valid full-track Hot Cache hit
+    // Never treat a Deezer preview-only entry as a valid full-track Hot Cache hit
     if (this.hotCacheService && cleanProvider !== 'deezer') {
       const cached = await this.hotCacheService
         .getReadyEntry(cleanProvider, externalId)
         .catch(() => null);
-      if (cached && (!cached.entry.durationMs || cached.entry.durationMs >= 32_000)) {
+      if (cached) {
         return {
           sourceType: cached.readableInput.type === 'path' ? 'file' : 'url',
           uri: cached.readableInput.target,
@@ -3846,9 +4038,13 @@ export class RoomsPlaybackService {
     this.perfMetrics?.recordTiming('providerResolveMs', Date.now() - resolveStartedAt);
 
     if (!resolved || !resolved.uri) {
-      throw new BadRequestException(
-        `Unable to resolve playable audio stream for "${track.title}"`,
-      );
+      throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+        code: 'NO_PLAYABLE_SOURCE',
+        message: `Unable to resolve playable audio stream for "${track.title}"`,
+        retryable: true,
+        trackId: track.id,
+        provider: actualProvider,
+      });
     }
 
     if (resolved.isPreviewOnly === true) {
@@ -3857,9 +4053,13 @@ export class RoomsPlaybackService {
       if (fallbackSource) {
         return fallbackSource;
       }
-      throw new BadRequestException(
-        `Track "${track.title}" on ${actualProvider} only provides a 30-second preview and no full-track alternative was found on enabled providers.`,
-      );
+      throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+        code: 'NO_PLAYABLE_SOURCE',
+        message: `Track "${track.title}" on ${actualProvider} only provides a 30-second preview and no full-track alternative was found on enabled providers.`,
+        retryable: false,
+        trackId: track.id,
+        provider: actualProvider,
+      });
     }
 
     // 3. If fallback switched providers (and fallback provider is enabled), check Hot Cache
@@ -4014,17 +4214,24 @@ export class RoomsPlaybackService {
       const detected = await detectAudioContainerFromFile(partPath);
       const verifyMs = Date.now() - verifyStart;
       if (!detected) {
-        throw new BadRequestException(
-          'SoundCloud download did not contain a recognized browser-compatible audio container.',
-        );
+        throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+          code: 'UNSUPPORTED_AUDIO_FORMAT',
+          message:
+            'SoundCloud download did not contain a recognized browser-compatible audio container.',
+          retryable: false,
+          provider: 'soundcloud',
+        });
       }
       const finalExt = detected.ext;
       const finalCodec = detected.codec ?? sc.codec ?? null;
       const finalContainer = detected.container;
       if (!isBrowserDirectPlayCompatible(finalExt, finalCodec)) {
-        throw new BadRequestException(
-          `SoundCloud downloaded format "${finalExt}" (${finalCodec || 'unknown'}) is not browser-compatible without transcoding.`,
-        );
+        throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+          code: 'UNSUPPORTED_AUDIO_FORMAT',
+          message: `SoundCloud downloaded format "${finalExt}" (${finalCodec || 'unknown'}) is not browser-compatible without transcoding.`,
+          retryable: false,
+          provider: 'soundcloud',
+        });
       }
       return {
         ...sc,
@@ -4034,14 +4241,19 @@ export class RoomsPlaybackService {
         verifyMs,
       };
     }
-    if (provider === 'deezer' && this.deezerProvider) {
-      return this.deezerProvider.downloadPreviewToFile(externalId, partPath);
+    if (provider === 'deezer') {
+      throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+        code: 'NO_PLAYABLE_SOURCE',
+        message: 'Deezer 30-second previews cannot be cached as full-length playback assets.',
+        retryable: false,
+        provider: 'deezer',
+      });
     }
     if (provider === 'youtube' && this.ytdlpRunner) {
       await this.ytdlpRunner.execute(
         [
           '-f',
-          'bestaudio[ext=m4a][acodec^=mp4a]/bestaudio[ext=webm][acodec=opus]/bestaudio[ext=mp3]',
+          'bestaudio[ext=m4a][acodec^=mp4a]/bestaudio[ext=m4a]/bestaudio[ext=webm][acodec^=opus]/bestaudio[ext=webm]/bestaudio[ext=mp3]',
           '--no-playlist',
           '-o',
           partPath,
@@ -4053,16 +4265,23 @@ export class RoomsPlaybackService {
       const detected = await detectAudioContainerFromFile(partPath);
       const verifyMs = Date.now() - verifyStart;
       if (!detected) {
-        throw new BadRequestException(
-          'YouTube download did not contain a recognized browser-compatible audio container.',
-        );
+        throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+          code: 'UNSUPPORTED_AUDIO_FORMAT',
+          message:
+            'YouTube download did not contain a recognized browser-compatible audio container.',
+          retryable: false,
+          provider: 'youtube',
+        });
       }
       const finalExt = detected.ext;
       const finalCodec = detected.codec ?? null;
       if (!isBrowserDirectPlayCompatible(finalExt, finalCodec)) {
-        throw new BadRequestException(
-          `YouTube downloaded format "${finalExt}" (${finalCodec || 'unknown'}) is not browser-compatible without transcoding.`,
-        );
+        throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+          code: 'UNSUPPORTED_AUDIO_FORMAT',
+          message: `YouTube downloaded format "${finalExt}" (${finalCodec || 'unknown'}) is not browser-compatible without transcoding.`,
+          retryable: false,
+          provider: 'youtube',
+        });
       }
       return {
         ext: finalExt,
@@ -4078,7 +4297,12 @@ export class RoomsPlaybackService {
       if (resolved?.uri && resolved.sourceType === 'url') {
         const finalUrl = /^https?:\/\//i.test(resolved.uri) ? resolved.uri : null;
         if (!finalUrl) {
-          throw new BadRequestException(`Unsupported URI for Hot Cache download (${provider})`);
+          throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+            code: 'NO_PLAYABLE_SOURCE',
+            message: `Unsupported URI for Hot Cache download (${provider})`,
+            retryable: false,
+            provider,
+          });
         }
         await UrlValidator.validateUrl(finalUrl, [new URL(finalUrl).hostname]);
         const controller = new AbortController();
@@ -4090,9 +4314,12 @@ export class RoomsPlaybackService {
             signal: controller.signal,
           });
           if (!response.ok || !response.body) {
-            throw new BadRequestException(
-              `Provider "${provider}" returned HTTP ${response.status} during download`,
-            );
+            throw createPlaybackHttpException(HttpStatus.BAD_GATEWAY, {
+              code: 'SOURCE_UNAVAILABLE',
+              message: `Provider "${provider}" returned HTTP ${response.status} during download`,
+              retryable: true,
+              provider,
+            });
           }
           const writeStream = fs.createWriteStream(partPath);
           const reader = response.body.getReader();
@@ -4119,14 +4346,20 @@ export class RoomsPlaybackService {
 
         const detected = await detectAudioContainerFromFile(partPath);
         if (!detected) {
-          throw new BadRequestException(
-            `Provider "${provider}" did not return a recognized browser-compatible audio container.`,
-          );
+          throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+            code: 'UNSUPPORTED_AUDIO_FORMAT',
+            message: `Provider "${provider}" did not return a recognized browser-compatible audio container.`,
+            retryable: false,
+            provider,
+          });
         }
         if (!isBrowserDirectPlayCompatible(detected.ext, detected.codec)) {
-          throw new BadRequestException(
-            `Provider "${provider}" format "${detected.ext}" (${detected.codec || 'unknown'}) is not browser-compatible without transcoding.`,
-          );
+          throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+            code: 'UNSUPPORTED_AUDIO_FORMAT',
+            message: `Provider "${provider}" format "${detected.ext}" (${detected.codec || 'unknown'}) is not browser-compatible without transcoding.`,
+            retryable: false,
+            provider,
+          });
         }
         return {
           ext: detected.ext,

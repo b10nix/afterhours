@@ -10,12 +10,17 @@
 import {
   BadRequestException,
   HttpException,
+  HttpStatus,
   Injectable,
   Logger,
   NotFoundException,
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import {
+  classifyUpstreamPlaybackError,
+  createPlaybackHttpException,
+} from '../rooms/playback-error.util';
 import { OperationalSwitchesService } from '../storage/operational-switches.service';
 import {
   DEFAULT_MUSIC_SOURCES_POLICY,
@@ -674,20 +679,31 @@ export class ProviderManagerService {
 
     const provider = this.getProvider(providerId);
     if (!provider) {
-      throw new BadRequestException(`Unknown music provider: "${providerId}"`);
+      throw createPlaybackHttpException(HttpStatus.BAD_REQUEST, {
+        code: 'PLAYBACK_REQUEST_INVALID',
+        message: `Unknown music provider: "${providerId}"`,
+        retryable: false,
+        provider: providerId,
+      });
     }
 
     if (!provider.isEnabled()) {
-      throw new BadRequestException(
-        `Music provider "${provider.name}" is currently disabled`,
-      );
+      throw createPlaybackHttpException(HttpStatus.SERVICE_UNAVAILABLE, {
+        code: 'PROVIDER_UNAVAILABLE',
+        message: `Music provider "${provider.name}" is currently disabled`,
+        retryable: false,
+        provider: provider.id,
+      });
     }
 
     const caps = provider.getCapabilities();
     if (!caps.canStream) {
-      throw new BadRequestException(
-        `Provider "${provider.name}" does not support direct audio playback (search/metadata only)`,
-      );
+      throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+        code: 'NO_PLAYABLE_SOURCE',
+        message: `Provider "${provider.name}" does not support direct audio playback (search/metadata only)`,
+        retryable: false,
+        provider: provider.id,
+      });
     }
 
     const cleanProviderId = providerId.toLowerCase();
@@ -720,9 +736,12 @@ export class ProviderManagerService {
       try {
         const resolved = await provider.resolvePlayback(externalId);
         if (!resolved || !resolved.uri) {
-          throw new BadRequestException(
-            `Failed to resolve playable media source for track "${externalId}" from provider "${provider.name}"`,
-          );
+          throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+            code: 'NO_PLAYABLE_SOURCE',
+            message: `Failed to resolve playable media source for track "${externalId}" from provider "${provider.name}"`,
+            retryable: true,
+            provider: cleanProviderId,
+          });
         }
 
         // Cache full-track resolved stream URL with safe, bounded TTL (never cache preview-only results)
@@ -747,18 +766,7 @@ export class ProviderManagerService {
         if (err instanceof HttpException) {
           throw err;
         }
-        if (
-          err instanceof YtdlpClassifiedError &&
-          err.category === YtdlpErrorCategory.BOT_VERIFICATION_REQUIRED
-        ) {
-          throw new BadRequestException(
-            `Provider "${provider.name}" requires authentication/cookies for this track: ${err.message}`,
-          );
-        }
-        if (err instanceof YtdlpClassifiedError) {
-          throw new BadRequestException(err.consumerMessage || err.message);
-        }
-        throw err;
+        throw classifyUpstreamPlaybackError(err, { provider: cleanProviderId });
       } finally {
         this.inFlightResolutions.delete(flightKey);
       }
@@ -824,9 +832,13 @@ export class ProviderManagerService {
       }
 
       if (!title || !artistName) {
-        throw new BadRequestException(
-          'SoundCloud track is preview-only or unavailable, and insufficient metadata exists for YouTube fallback.',
-        );
+        throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+          code: 'NO_PLAYABLE_SOURCE',
+          message:
+            'SoundCloud track is preview-only or unavailable, and insufficient metadata exists for YouTube fallback.',
+          retryable: false,
+          provider: cleanProvider,
+        });
       }
 
       const ytCandidates = await this.youtubeProvider.searchTracks(`${artistName} ${title}`, 8);
@@ -839,9 +851,12 @@ export class ProviderManagerService {
 
       const match = selectBestYouTubeMatch(artistName, title, filteredByDuration);
       if (!match) {
-        throw new BadRequestException(
-          `SoundCloud track "${title}" is unavailable/preview-only and no reliable YouTube match was found.`,
-        );
+        throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+          code: 'NO_PLAYABLE_SOURCE',
+          message: `SoundCloud track "${title}" is unavailable/preview-only and no reliable YouTube match was found.`,
+          retryable: false,
+          provider: cleanProvider,
+        });
       }
 
       const ytResolved = await this.resolvePlayback('youtube', match.candidate.externalId, {

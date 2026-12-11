@@ -69,6 +69,7 @@ export const MiniPlayer: React.FC = () => {
     currentTrack,
     playbackState,
     playbackError,
+    playbackErrorRetryable,
     isAutoplayBlocked,
     isPlaying,
     isBuffering,
@@ -116,7 +117,12 @@ export const MiniPlayer: React.FC = () => {
       return;
     }
     if (playbackState === 'error') {
-      void playbackService.retryJamPlayback();
+      if (playbackErrorRetryable) {
+        void playbackService.retryJamPlayback();
+      } else {
+        usePlayerStore.getState().setPlaybackError(null);
+        usePlayerStore.getState().setPlaybackState('idle');
+      }
       return;
     }
     togglePlayPause();
@@ -237,11 +243,11 @@ export const MiniPlayer: React.FC = () => {
                 </button>
               ) : statusInfo.label ? (
                 <span
-                  className="text-[11px] shrink-0 font-medium"
+                  className="text-[11px] shrink-0 font-medium truncate max-w-[180px]"
                   style={{ color: statusInfo.isError ? 'var(--danger)' : 'var(--text-muted)' }}
                   title={statusInfo.isError && playbackError ? playbackError : undefined}
                 >
-                  {statusInfo.label}
+                  {statusInfo.isError && playbackError ? playbackError : statusInfo.label}
                 </span>
               ) : null}
             </div>
@@ -281,11 +287,31 @@ export const MiniPlayer: React.FC = () => {
                       color: 'var(--button-primary-text)',
                     }
               }
-              title={playbackState === 'error' ? 'Retry Playback' : isPlaying || isBuffering ? 'Pause' : 'Play'}
-              aria-label={playbackState === 'error' ? 'Retry Playback' : isPlaying || isBuffering ? 'Pause' : 'Play'}
+              title={
+                playbackState === 'error'
+                  ? playbackErrorRetryable
+                    ? 'Retry Playback'
+                    : 'Dismiss Error'
+                  : isPlaying || isBuffering
+                    ? 'Pause'
+                    : 'Play'
+              }
+              aria-label={
+                playbackState === 'error'
+                  ? playbackErrorRetryable
+                    ? 'Retry Playback'
+                    : 'Dismiss Error'
+                  : isPlaying || isBuffering
+                    ? 'Pause'
+                    : 'Play'
+              }
             >
               {playbackState === 'error' ? (
-                <RefreshCw className="w-4 h-4" />
+                playbackErrorRetryable ? (
+                  <RefreshCw className="w-4 h-4" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4" />
+                )
               ) : isPlaying || isBuffering ? (
                 <Pause className="w-4 h-4 fill-current" />
               ) : (
@@ -373,11 +399,31 @@ export const MiniPlayer: React.FC = () => {
                       color: 'var(--button-primary-text)',
                     }
               }
-              title={playbackState === 'error' ? 'Retry Playback' : isPlaying || isBuffering ? 'Pause' : 'Play'}
-              aria-label={playbackState === 'error' ? 'Retry Playback' : isPlaying || isBuffering ? 'Pause' : 'Play'}
+              title={
+                playbackState === 'error'
+                  ? playbackErrorRetryable
+                    ? 'Retry Playback'
+                    : 'Dismiss Error'
+                  : isPlaying || isBuffering
+                    ? 'Pause'
+                    : 'Play'
+              }
+              aria-label={
+                playbackState === 'error'
+                  ? playbackErrorRetryable
+                    ? 'Retry Playback'
+                    : 'Dismiss Error'
+                  : isPlaying || isBuffering
+                    ? 'Pause'
+                    : 'Play'
+              }
             >
               {playbackState === 'error' ? (
-                <RefreshCw className="w-4 h-4" />
+                playbackErrorRetryable ? (
+                  <RefreshCw className="w-4 h-4" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4" />
+                )
               ) : isPlaying || isBuffering ? (
                 <Pause className="w-4 h-4 fill-current" />
               ) : (

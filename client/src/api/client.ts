@@ -3,17 +3,38 @@
  * Coordinator Owned & Frozen (Pre-Delegation)
  */
 
-import { ApiErrorResponse } from '../types/api.types';
+export interface ApiErrorMeta {
+  code?: string;
+  retryable?: boolean;
+  trackId?: string;
+  provider?: string;
+  requestId?: string;
+}
 
 export class ApiError extends Error {
   public readonly statusCode: number;
   public readonly details?: string | string[];
+  public readonly code?: string;
+  public readonly retryable?: boolean;
+  public readonly trackId?: string;
+  public readonly provider?: string;
+  public readonly requestId?: string;
 
-  constructor(statusCode: number, message: string, details?: string | string[]) {
+  constructor(
+    statusCode: number,
+    message: string,
+    details?: string | string[],
+    meta?: ApiErrorMeta,
+  ) {
     super(message);
     this.name = 'ApiError';
     this.statusCode = statusCode;
     this.details = details;
+    this.code = meta?.code;
+    this.retryable = meta?.retryable;
+    this.trackId = meta?.trackId;
+    this.provider = meta?.provider;
+    this.requestId = meta?.requestId;
   }
 }
 
@@ -87,21 +108,55 @@ class ApiClient {
     }
 
     if (!response.ok) {
-      let errorBody: ApiErrorResponse | null = null;
-      let errorMessage = `HTTP ${response.status} ${response.statusText}`;
+      let errorBody: Record<string, any> | null = null;
+      let errorMessage = `Request failed (${response.status})`;
+      let details: string | string[] | undefined;
+      let meta: ApiErrorMeta | undefined;
 
       try {
-        errorBody = (await response.json()) as ApiErrorResponse;
-        if (errorBody && errorBody.message) {
-          errorMessage = Array.isArray(errorBody.message)
-            ? errorBody.message.join(', ')
-            : errorBody.message;
+        errorBody = (await response.json()) as Record<string, any>;
+        const nestedErr =
+          errorBody && typeof errorBody.error === 'object' && errorBody.error !== null
+            ? (errorBody.error as Record<string, any>)
+            : null;
+
+        const rawMsg = nestedErr?.message ?? errorBody?.message;
+        if (rawMsg) {
+          details = rawMsg;
+          errorMessage = Array.isArray(rawMsg) ? rawMsg.join(', ') : String(rawMsg);
         }
+
+        meta = {
+          code:
+            typeof nestedErr?.code === 'string'
+              ? nestedErr.code
+              : typeof errorBody?.code === 'string'
+                ? errorBody.code
+                : undefined,
+          retryable:
+            typeof nestedErr?.retryable === 'boolean'
+              ? nestedErr.retryable
+              : typeof errorBody?.retryable === 'boolean'
+                ? errorBody.retryable
+                : undefined,
+          trackId:
+            typeof nestedErr?.trackId === 'string' ? nestedErr.trackId : undefined,
+          provider:
+            typeof nestedErr?.provider === 'string' ? nestedErr.provider : undefined,
+          requestId:
+            typeof nestedErr?.requestId === 'string'
+              ? nestedErr.requestId
+              : typeof errorBody?.request_id === 'string'
+                ? errorBody.request_id
+                : typeof errorBody?.requestId === 'string'
+                  ? errorBody.requestId
+                  : undefined,
+        };
       } catch {
-        // Response was not JSON, fallback to status text
+        // Response was not JSON, fallback to status code message
       }
 
-      throw new ApiError(response.status, errorMessage, errorBody?.message);
+      throw new ApiError(response.status, errorMessage, details, meta);
     }
 
     if (response.status === 204) {

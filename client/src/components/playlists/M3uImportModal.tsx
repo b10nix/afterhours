@@ -1,13 +1,17 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  ExternalLink,
   FileUp,
   ImagePlus,
+  Link2,
   ListMusic,
   Loader2,
+  RefreshCw,
   Search,
   Trash2,
   X,
@@ -16,15 +20,34 @@ import { searchApi } from '../../api/search.api';
 import {
   M3uImportPreviewDto,
   M3uPreviewEntryDto,
+  PlaylistImportJobSnapshotDto,
+  PlaylistImportJobStage,
   playlistsApi,
 } from '../../api/playlists.api';
 import { useUiStore } from '../../stores/ui.store';
+import { formatPlaybackError } from '../../utils/playback-errors';
 import { OverlayPortal } from '../common/OverlayPortal';
+
+const URL_IMPORT_STAGE_ORDER: Array<{ key: PlaylistImportJobStage; label: string }> = [
+  { key: 'extracting', label: 'Extracting playlist' },
+  { key: 'matching', label: 'Matching tracks' },
+  { key: 'resolving', label: 'Resolving playable assets' },
+  { key: 'creating', label: 'Creating playlist' },
+  { key: 'completed', label: 'Completed' },
+];
+
+const DEFAULT_POLL_INTERVAL_MS = 1200;
+const DEFAULT_MAX_POLL_ATTEMPTS = 120;
+const DEFAULT_MAX_CONSECUTIVE_ERRORS = 4;
+const MAX_POLL_DURATION_MS = 180_000;
 
 export interface M3uImportModalProps {
   isOpen: boolean;
   onClose: () => void;
   onImported: (playlistId: string) => void;
+  pollIntervalMs?: number;
+  maxPollAttempts?: number;
+  maxConsecutiveErrors?: number;
 }
 
 interface EditableEntry extends M3uPreviewEntryDto {
@@ -41,10 +64,28 @@ export const M3uImportModal: React.FC<M3uImportModalProps> = ({
   isOpen,
   onClose,
   onImported,
+  pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
+  maxPollAttempts = DEFAULT_MAX_POLL_ATTEMPTS,
+  maxConsecutiveErrors = DEFAULT_MAX_CONSECUTIVE_ERRORS,
 }) => {
   const navigate = useNavigate();
   const { addToast } = useUiStore();
 
+  const [importMode, setImportMode] = useState<'url' | 'm3u'>('url');
+
+  // URL import state (Spotify, Apple Music, YouTube)
+  const [playlistUrl, setPlaylistUrl] = useState('');
+  const [urlCustomTitle, setUrlCustomTitle] = useState('');
+  const [urlIsPublic, setUrlIsPublic] = useState(true);
+  const [urlJob, setUrlJob] = useState<PlaylistImportJobSnapshotDto | null>(null);
+  const [isStartingUrlImport, setIsStartingUrlImport] = useState(false);
+  const [isRetryingUrlImport, setIsRetryingUrlImport] = useState(false);
+  const [urlError, setUrlError] = useState<string | null>(null);
+  const [pollWarning, setPollWarning] = useState<string | null>(null);
+  const [pollResumeToken, setPollResumeToken] = useState(0);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // M3U import state
   const [step, setStep] = useState<'upload' | 'preview'>('upload');
   const [rawContent, setRawContent] = useState('');
   const [filename, setFilename] = useState('playlist.m3u8');
@@ -65,7 +106,185 @@ export const M3uImportModal: React.FC<M3uImportModalProps> = ({
   const [searchResults, setSearchResults] = useState<any[]>([]);
   const [isSearching, setIsSearching] = useState(false);
 
+  const stopPolling = () => {
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    if (!isOpen) {
+      stopPolling();
+    }
+    return () => {
+      stopPolling();
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !urlJob) {
+      stopPolling();
+      return;
+    }
+    const isActive =
+      urlJob.stage === 'extracting' ||
+      urlJob.stage === 'matching' ||
+      urlJob.stage === 'resolving' ||
+      urlJob.stage === 'creating';
+    if (!isActive) {
+      stopPolling();
+      return;
+    }
+
+    let cancelled = false;
+    let attempts = 0;
+    let consecutiveErrors = 0;
+    const startedAtMs = Date.now();
+    const targetJobId = urlJob.jobId;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      pollTimerRef.current = setTimeout(() => {
+        void runPollStep();
+      }, pollIntervalMs);
+    };
+
+    const runPollStep = async () => {
+      if (cancelled) return;
+
+      if (attempts >= maxPollAttempts || Date.now() - startedAtMs >= MAX_POLL_DURATION_MS) {
+        setPollWarning(
+          'Checking import progress timed out. Click Refresh Status to check whether it finished.',
+        );
+        stopPolling();
+        return;
+      }
+
+      attempts += 1;
+      try {
+        const fresh = await playlistsApi.getImportJob(targetJobId);
+        if (cancelled) return;
+        consecutiveErrors = 0;
+        setPollWarning(null);
+        setUrlJob(fresh);
+
+        if (fresh.stage === 'completed' && fresh.playlistId) {
+          stopPolling();
+          onImported(fresh.playlistId);
+          return;
+        }
+        if (fresh.stage === 'failed') {
+          stopPolling();
+          setUrlError(fresh.error || 'Playlist import was interrupted.');
+          return;
+        }
+        scheduleNext();
+      } catch (err: unknown) {
+        if (cancelled) return;
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= maxConsecutiveErrors) {
+          stopPolling();
+          const formatted = formatPlaybackError(err);
+          setPollWarning(
+            formatted.message ||
+              'Unable to reach the server to check import progress. Click Refresh Status to check again.',
+          );
+          return;
+        }
+        scheduleNext();
+      }
+    };
+
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      stopPolling();
+    };
+  }, [
+    isOpen,
+    urlJob?.jobId,
+    urlJob?.stage,
+    pollResumeToken,
+    pollIntervalMs,
+    maxPollAttempts,
+    maxConsecutiveErrors,
+  ]);
+
   if (!isOpen) return null;
+
+  const handleStartUrlImport = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const cleanUrl = playlistUrl.trim();
+    if (!cleanUrl || isStartingUrlImport) return;
+    setUrlError(null);
+    setPollWarning(null);
+    setIsStartingUrlImport(true);
+    try {
+      const idempotencyKey = `url:${cleanUrl}:${urlCustomTitle.trim() || 'auto'}`;
+      const job = await playlistsApi.startUrlImport({
+        url: cleanUrl,
+        title: urlCustomTitle.trim() || undefined,
+        isPublic: urlIsPublic,
+        idempotencyKey,
+      });
+      setUrlJob(job);
+      if (job.stage === 'completed' && job.playlistId) {
+        onImported(job.playlistId);
+      } else if (job.stage === 'failed' && job.error) {
+        setUrlError(job.error);
+      }
+    } catch (err: unknown) {
+      const formatted = formatPlaybackError(err);
+      const msg = formatted.message || 'Could not start playlist import.';
+      setUrlError(msg);
+      addToast({ type: 'error', message: msg });
+    } finally {
+      setIsStartingUrlImport(false);
+    }
+  };
+
+  const handleRefreshJobStatus = async () => {
+    if (!urlJob) return;
+    setPollWarning(null);
+    try {
+      const fresh = await playlistsApi.getImportJob(urlJob.jobId);
+      setUrlJob(fresh);
+      if (fresh.stage === 'completed' && fresh.playlistId) {
+        onImported(fresh.playlistId);
+      } else if (fresh.stage === 'failed') {
+        setUrlError(fresh.error || 'Playlist import was interrupted.');
+      } else {
+        setPollResumeToken((n) => n + 1);
+      }
+    } catch (err: unknown) {
+      const formatted = formatPlaybackError(err);
+      setPollWarning(
+        formatted.message || 'Could not refresh import status. Please try again.',
+      );
+    }
+  };
+
+  const handleRetryUnmatched = async () => {
+    if (!urlJob || isRetryingUrlImport) return;
+    setUrlError(null);
+    setPollWarning(null);
+    setIsRetryingUrlImport(true);
+    try {
+      const updated = await playlistsApi.retryImportJob(urlJob.jobId);
+      setUrlJob(updated);
+      if (updated.stage === 'failed' && updated.error) {
+        setUrlError(updated.error);
+      } else if (updated.playlistId) {
+        onImported(updated.playlistId);
+      }
+    } catch (err: unknown) {
+      const formatted = formatPlaybackError(err);
+      addToast({ type: 'error', message: formatted.message || 'Could not retry unmatched tracks.' });
+    } finally {
+      setIsRetryingUrlImport(false);
+    }
+  };
 
   const handleFileChange = (file: File) => {
     setFilename(file.name);
@@ -193,12 +412,14 @@ export const M3uImportModal: React.FC<M3uImportModalProps> = ({
           >
             <div className="min-w-0">
               <h3 className="text-base font-bold font-editorial-display">
-                Import M3U / M3U8 Playlist
+                {importMode === 'url' ? 'Import Playlist by URL' : 'Import M3U / M3U8 Playlist'}
               </h3>
               <p className="text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
-                {step === 'upload'
-                  ? 'Upload an .m3u or .m3u8 file to match tracks against the catalog'
-                  : `${preview?.filename} · ${preview?.totalEntries} entries`}
+                {importMode === 'url'
+                  ? 'Paste a Spotify, Apple Music, or YouTube playlist link'
+                  : step === 'upload'
+                    ? 'Upload an .m3u or .m3u8 file to match tracks against the catalog'
+                    : `${preview?.filename} · ${preview?.totalEntries} entries`}
               </p>
             </div>
             <button
@@ -212,10 +433,353 @@ export const M3uImportModal: React.FC<M3uImportModalProps> = ({
           </div>
 
           <div
+            className="shrink-0 flex items-center gap-2 px-5 pt-3 pb-2 border-b"
+            style={{ borderColor: 'var(--border-default)' }}
+          >
+            <button
+              type="button"
+              data-testid="import-tab-url"
+              onClick={() => setImportMode('url')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors"
+              style={
+                importMode === 'url'
+                  ? {
+                      backgroundColor: 'var(--button-primary-bg)',
+                      color: 'var(--button-primary-text)',
+                      borderColor: 'transparent',
+                    }
+                  : {
+                      borderColor: 'var(--border-default)',
+                      color: 'var(--text-secondary)',
+                    }
+              }
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              <span>Playlist URL</span>
+            </button>
+            <button
+              type="button"
+              data-testid="import-tab-m3u"
+              onClick={() => setImportMode('m3u')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors"
+              style={
+                importMode === 'm3u'
+                  ? {
+                      backgroundColor: 'var(--button-primary-bg)',
+                      color: 'var(--button-primary-text)',
+                      borderColor: 'transparent',
+                    }
+                  : {
+                      borderColor: 'var(--border-default)',
+                      color: 'var(--text-secondary)',
+                    }
+              }
+            >
+              <FileUp className="w-3.5 h-3.5" />
+              <span>M3U File</span>
+            </button>
+          </div>
+
+          <div
             className="flex-1 overflow-y-auto px-5 py-4 space-y-4"
             style={{ paddingBottom: 'max(1.5rem, env(safe-area-inset-bottom, 0px))' }}
           >
-            {step === 'upload' ? (
+            {importMode === 'url' ? (
+              <div className="space-y-4">
+                <form onSubmit={handleStartUrlImport} className="space-y-3">
+                  <div>
+                    <label
+                      htmlFor="playlist-url-input"
+                      className="block text-xs font-medium mb-1"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      Spotify, Apple Music, or YouTube Playlist URL
+                    </label>
+                    <input
+                      id="playlist-url-input"
+                      data-testid="playlist-url-input"
+                      type="url"
+                      value={playlistUrl}
+                      onChange={(e) => setPlaylistUrl(e.target.value)}
+                      placeholder="https://open.spotify.com/playlist/... or https://www.youtube.com/playlist?list=..."
+                      className="w-full h-10 px-3 rounded-xl text-sm theme-input"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <input
+                      type="text"
+                      value={urlCustomTitle}
+                      onChange={(e) => setUrlCustomTitle(e.target.value)}
+                      placeholder="Custom playlist name (optional)"
+                      className="h-9 px-3 rounded-xl text-xs theme-input"
+                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setUrlIsPublic(!urlIsPublic)}
+                        className="px-3 py-1.5 rounded-full text-xs font-semibold border"
+                        style={{ borderColor: 'var(--border-default)' }}
+                      >
+                        {urlIsPublic ? 'Public' : 'Private'}
+                      </button>
+                      <button
+                        type="submit"
+                        data-testid="url-import-submit-btn"
+                        disabled={!playlistUrl.trim() || isStartingUrlImport}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold theme-btn-primary disabled:opacity-40"
+                      >
+                        {isStartingUrlImport && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        <span>Import Playlist</span>
+                      </button>
+                    </div>
+                  </div>
+                </form>
+
+                {urlError && (
+                  <div
+                    data-testid="url-import-error"
+                    className="flex items-start gap-2 p-3 rounded-xl border text-xs"
+                    style={{
+                      backgroundColor: 'var(--danger-soft)',
+                      borderColor: 'var(--danger)',
+                      color: 'var(--danger)',
+                    }}
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{urlError}</span>
+                  </div>
+                )}
+
+                {urlJob && (
+                  <div
+                    data-testid="url-import-progress"
+                    className="p-4 rounded-2xl border space-y-3"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-default)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <p className="text-sm font-semibold">
+                          {urlJob.playlistTitle || 'Importing Playlist...'}
+                        </p>
+                        <p className="text-[11px] uppercase font-mono" style={{ color: 'var(--text-muted)' }}>
+                          {urlJob.platform.replace('_', ' ')} · {urlJob.processedTracks}/{urlJob.totalTracks || '?'} tracks
+                        </p>
+                      </div>
+                      <span
+                        data-testid="url-import-stage-badge"
+                        className="px-2.5 py-1 rounded-full text-[11px] font-semibold border"
+                        style={{ borderColor: 'var(--border-default)' }}
+                      >
+                        {urlJob.stage === 'completed' &&
+                        (urlJob.truncated || urlJob.isComplete === false)
+                          ? 'Partially Imported'
+                          : URL_IMPORT_STAGE_ORDER.find((s) => s.key === urlJob.stage)?.label ||
+                            (urlJob.stage === 'failed' ? 'Failed' : urlJob.stage)}
+                      </span>
+                    </div>
+
+                    {/* Stage Progress Bar */}
+                    <div className="grid grid-cols-5 gap-1.5">
+                      {URL_IMPORT_STAGE_ORDER.map((stageItem, idx) => {
+                        const currentIdx = URL_IMPORT_STAGE_ORDER.findIndex(
+                          (s) => s.key === urlJob.stage,
+                        );
+                        const done = currentIdx >= idx && urlJob.stage !== 'failed';
+                        return (
+                          <div key={stageItem.key} className="space-y-1">
+                            <div
+                              className="h-1.5 rounded-full transition-colors"
+                              style={{
+                                backgroundColor: done
+                                  ? 'var(--accent)'
+                                  : 'var(--bg-active)',
+                              }}
+                            />
+                            <p
+                              className="text-[10px] truncate"
+                              style={{
+                                color: done ? 'var(--text-primary)' : 'var(--text-muted)',
+                              }}
+                            >
+                              {stageItem.label}
+                            </p>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Summary Counters */}
+                    <div className="flex flex-wrap gap-2 text-[11px]">
+                      <span className="px-2 py-0.5 rounded-full border" style={{ borderColor: 'var(--border-default)', color: 'var(--jam-indicator)' }}>
+                        YouTube matched: {urlJob.summary.youtubeMatched}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full border" style={{ borderColor: 'var(--border-default)', color: 'var(--accent)' }}>
+                        Fallback matched: {urlJob.summary.fallbackMatched}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full border" style={{ borderColor: 'var(--border-default)', color: 'var(--text-muted)' }}>
+                        Unmatched: {urlJob.summary.unmatched}
+                      </span>
+                      {urlJob.summary.failed > 0 && (
+                        <span className="px-2 py-0.5 rounded-full border" style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}>
+                          Failed: {urlJob.summary.failed}
+                        </span>
+                      )}
+                    </div>
+
+                    {(urlJob.truncated ||
+                      urlJob.isComplete === false ||
+                      (urlJob.warnings && urlJob.warnings.length > 0)) && (
+                      <div
+                        data-testid="url-import-partial-warning"
+                        className="flex items-start gap-2 p-2.5 rounded-xl border text-xs"
+                        style={{
+                          backgroundColor: 'var(--bg-surface)',
+                          borderColor: 'var(--accent)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--accent)' }} />
+                        <span>
+                          {urlJob.warnings && urlJob.warnings.length > 0
+                            ? urlJob.warnings.join(' ')
+                            : `Partial import: extracted ${urlJob.totalTracks}${
+                                urlJob.sourceTrackCount ? ` of ${urlJob.sourceTrackCount}` : ''
+                              } tracks from the source playlist.`}
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Track-by-Track List */}
+                    {urlJob.tracks.length > 0 && (
+                      <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+                        {urlJob.tracks.map((trk) => {
+                          const badgeLabel =
+                            trk.status === 'youtube_matched'
+                              ? 'YouTube matched'
+                              : trk.status === 'fallback_matched'
+                                ? `Fallback matched${trk.provider ? ` (${trk.provider})` : ''}`
+                                : trk.status === 'unmatched'
+                                  ? 'Unmatched'
+                                  : trk.status === 'failed'
+                                    ? 'Failed'
+                                    : 'Pending';
+                          const badgeColor =
+                            trk.status === 'youtube_matched'
+                              ? 'var(--jam-indicator)'
+                              : trk.status === 'fallback_matched'
+                                ? 'var(--accent)'
+                                : trk.status === 'failed'
+                                  ? 'var(--danger)'
+                                  : 'var(--text-muted)';
+
+                          return (
+                            <div
+                              key={`${trk.position}-${trk.title}`}
+                              className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border text-xs"
+                              style={{
+                                backgroundColor: 'var(--bg-surface)',
+                                borderColor: 'var(--border-default)',
+                              }}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <p className="font-medium truncate">
+                                  <span className="font-mono text-[10px] mr-1.5" style={{ color: 'var(--text-muted)' }}>
+                                    #{trk.position + 1}
+                                  </span>
+                                  {trk.title}
+                                  {trk.isDuplicate && (
+                                    <span className="ml-1.5 text-[10px] font-mono" style={{ color: 'var(--accent)' }}>
+                                      Duplicate
+                                    </span>
+                                  )}
+                                </p>
+                                <p className="text-[11px] truncate" style={{ color: 'var(--text-secondary)' }}>
+                                  {trk.artist} · {trk.reason}
+                                </p>
+                              </div>
+                              <span
+                                className="px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0"
+                                style={{ borderColor: 'var(--border-default)', color: badgeColor }}
+                              >
+                                {badgeLabel}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Polling Timeout / Connection Warning */}
+                    {pollWarning && (
+                      <div
+                        data-testid="url-import-poll-warning"
+                        className="flex items-center justify-between gap-2 p-2.5 rounded-xl border text-xs"
+                        style={{
+                          backgroundColor: 'var(--bg-surface)',
+                          borderColor: 'var(--border-default)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        <span>{pollWarning}</span>
+                        <button
+                          type="button"
+                          data-testid="refresh-import-status-btn"
+                          onClick={() => void handleRefreshJobStatus()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold border shrink-0 hover:bg-[var(--bg-active)]"
+                          style={{ borderColor: 'var(--border-default)', color: 'var(--text-primary)' }}
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          <span>Refresh Status</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Action Row on Completion or Interrupted Failure */}
+                    {((urlJob.stage === 'completed' && urlJob.playlistId) || urlJob.stage === 'failed') && (
+                      <div className="flex items-center justify-end gap-2 pt-2 border-t" style={{ borderColor: 'var(--border-default)' }}>
+                        {(urlJob.stage === 'failed' || urlJob.summary.unmatched + urlJob.summary.failed > 0) && (
+                          <button
+                            type="button"
+                            data-testid="retry-unmatched-btn"
+                            disabled={isRetryingUrlImport}
+                            onClick={() => void handleRetryUnmatched()}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border hover:bg-[var(--bg-active)] disabled:opacity-40"
+                            style={{ borderColor: 'var(--border-default)' }}
+                          >
+                            {isRetryingUrlImport ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="w-3.5 h-3.5" />
+                            )}
+                            <span>{urlJob.stage === 'failed' ? 'Resume / Retry Import' : 'Retry Unmatched'}</span>
+                          </button>
+                        )}
+                        {urlJob.stage === 'completed' && urlJob.playlistId && (
+                          <button
+                            type="button"
+                            data-testid="open-imported-playlist-btn"
+                            onClick={() => {
+                              const id = urlJob.playlistId!;
+                              onImported(id);
+                              onClose();
+                              navigate(`/playlist/${id}`);
+                            }}
+                            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-semibold theme-btn-primary"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>Open Playlist</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : step === 'upload' ? (
               <>
                 <label
                   className="flex flex-col items-center justify-center gap-2 p-6 rounded-2xl border-2 border-dashed cursor-pointer hover:bg-[var(--bg-elevated)] transition-colors"

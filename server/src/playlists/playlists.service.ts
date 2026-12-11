@@ -169,6 +169,204 @@ export class PlaylistsService {
     return saved;
   }
 
+  public async findImportedPlaylistByJobId(
+    importJobId: string,
+    userId: string,
+  ): Promise<Playlist | null> {
+    const cleanJobId = (importJobId || '').trim();
+    if (!cleanJobId) return null;
+    const found = await this.playlistRepo.findOne({
+      where: { importJobId: cleanJobId, userId },
+      relations: ['items'],
+    });
+    if (!found) return null;
+    found.items = (found.items || []).slice().sort((a, b) => a.position - b.position);
+    return found;
+  }
+
+  private async reconcileExistingImportedPlaylist(
+    existing: Playlist,
+    items: Array<{
+      trackId: string | null;
+      titleOverride?: string | null;
+      artistOverride?: string | null;
+      isAvailable: boolean;
+    }>,
+    itemRepo: Repository<PlaylistItem>,
+  ): Promise<Playlist> {
+    const existingItems = await itemRepo.find({
+      where: { playlistId: existing.id },
+      order: { position: 'ASC' },
+    });
+    const byPos = new Map<number, PlaylistItem>();
+    for (const item of existingItems) {
+      byPos.set(item.position, item);
+    }
+
+    const missingRows: PlaylistItem[] = [];
+    for (let idx = 0; idx < items.length; idx++) {
+      if (!byPos.has(idx)) {
+        const entry = items[idx];
+        missingRows.push(
+          itemRepo.create({
+            playlistId: existing.id,
+            trackId: entry.trackId ?? null,
+            position: idx,
+            titleOverride: entry.titleOverride ?? null,
+            artistOverride: entry.artistOverride ?? null,
+            isAvailable: entry.isAvailable,
+          }),
+        );
+      }
+    }
+
+    if (missingRows.length > 0) {
+      await itemRepo.save(missingRows);
+      const refreshed = await itemRepo.find({
+        where: { playlistId: existing.id },
+        order: { position: 'ASC' },
+      });
+      existing.items = refreshed.length >= existingItems.length ? refreshed : [...existingItems, ...missingRows].sort((a, b) => a.position - b.position);
+    } else {
+      existing.items = existingItems;
+    }
+
+    return existing;
+  }
+
+  /**
+   * Creates an imported playlist idempotently using PostgreSQL `import_job_id`
+   * uniqueness, preserving exact track order, duplicate track occurrences, and
+   * unmatched/unresolved items with original metadata.
+   */
+  public async createImportedPlaylist(
+    userId: string,
+    params: {
+      title: string;
+      description?: string;
+      coverUrl?: string | null;
+      isPublic?: boolean;
+      importJobId?: string | null;
+      items: Array<{
+        trackId: string | null;
+        titleOverride?: string | null;
+        artistOverride?: string | null;
+        isAvailable: boolean;
+      }>;
+    },
+  ): Promise<Playlist> {
+    const cleanTitle = (params.title || 'Imported Playlist').trim().slice(0, 100);
+    const cleanDescription = params.description?.trim()
+      ? params.description.trim().slice(0, 500)
+      : null;
+    const isPublic = params.isPublic !== undefined ? params.isPublic : true;
+    const cleanImportJobId = params.importJobId?.trim() || null;
+
+    const persistWithRepositories = async (
+      plRepo: Repository<Playlist>,
+      itemRepo: Repository<PlaylistItem>,
+    ) => {
+      if (cleanImportJobId) {
+        const alreadyCommitted = await plRepo.findOne({
+          where: { importJobId: cleanImportJobId, userId },
+          relations: ['items'],
+        });
+        if (alreadyCommitted) {
+          return this.reconcileExistingImportedPlaylist(alreadyCommitted, params.items, itemRepo);
+        }
+      }
+
+      let created: Playlist;
+      try {
+        created = await plRepo.save(
+          plRepo.create({
+            userId,
+            importJobId: cleanImportJobId,
+            title: cleanTitle,
+            description: cleanDescription,
+            coverUrl: params.coverUrl || null,
+            isPublic,
+          }),
+        );
+      } catch (err: any) {
+        if (
+          cleanImportJobId &&
+          (err?.code === '23505' ||
+            String(err?.message || '').toLowerCase().includes('unique'))
+        ) {
+          const raced = await plRepo.findOne({
+            where: { importJobId: cleanImportJobId, userId },
+            relations: ['items'],
+          });
+          if (raced) {
+            return this.reconcileExistingImportedPlaylist(raced, params.items, itemRepo);
+          }
+        }
+        throw err;
+      }
+
+      if (params.items.length > 0) {
+        const rows = params.items.map((entry, idx) =>
+          itemRepo.create({
+            playlistId: created.id,
+            trackId: entry.trackId ?? null,
+            position: idx,
+            titleOverride: entry.titleOverride ?? null,
+            artistOverride: entry.artistOverride ?? null,
+            isAvailable: entry.isAvailable,
+          }),
+        );
+        await itemRepo.save(rows);
+        created.items = rows;
+      } else {
+        created.items = [];
+      }
+
+      return created;
+    };
+
+    if (this.playlistRepo.manager?.transaction) {
+      return this.playlistRepo.manager.transaction(async (em) =>
+        persistWithRepositories(em.getRepository(Playlist), em.getRepository(PlaylistItem)),
+      );
+    }
+
+    return persistWithRepositories(this.playlistRepo, this.playlistItemRepo);
+  }
+
+  /**
+   * Updates an imported playlist item slot by its immutable PlaylistItem.id
+   * so user reordering or deletions cannot cause wrong-row overwrites on retry.
+   */
+  public async updateImportedPlaylistItem(
+    playlistId: string,
+    userId: string,
+    itemId: string,
+    update: {
+      trackId: string | null;
+      titleOverride?: string | null;
+      artistOverride?: string | null;
+      isAvailable: boolean;
+    },
+  ): Promise<boolean> {
+    if (!itemId) return false;
+    const playlist = await this.getPlaylistById(playlistId, userId);
+    if (playlist.userId !== userId) {
+      throw new ForbiddenException('You can only update your own playlists');
+    }
+    const existing = await this.playlistItemRepo.findOne({
+      where: { id: itemId, playlistId },
+    });
+    if (!existing) return false;
+
+    existing.trackId = update.trackId;
+    existing.titleOverride = update.titleOverride ?? null;
+    existing.artistOverride = update.artistOverride ?? null;
+    existing.isAvailable = update.isAvailable;
+    await this.playlistItemRepo.save(existing);
+    return true;
+  }
+
   public async updatePlaylist(
     playlistId: string,
     userId: string,

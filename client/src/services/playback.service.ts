@@ -24,6 +24,7 @@ import {
   isPositionBuffered,
 } from '../audio';
 import { playbackDiagnostics } from '../audio/playback-diagnostics';
+import { formatPlaybackError } from '../utils/playback-errors';
 import type { QueueItem } from '../types/player.types';
 import type {
   CreateRoomDto,
@@ -344,15 +345,9 @@ function startJamDriftMonitor(): void {
   jamDriftInterval = setInterval(evaluateJamDriftTick, JAM_DRIFT_CHECK_INTERVAL_MS);
 }
 
-function extractApiErrorMessage(err: any, fallback: string): string {
-  return (
-    err?.response?.data?.error?.message ||
-    err?.response?.data?.message ||
-    err?.data?.error?.message ||
-    err?.data?.message ||
-    err?.message ||
-    fallback
-  );
+function extractApiErrorMessage(err: any, fallback: string, trackTitle?: string): string {
+  const formatted = formatPlaybackError(err, { trackTitle });
+  return formatted.message || fallback;
 }
 
 function isConflictError(err: any): boolean {
@@ -827,9 +822,17 @@ export const playbackService = {
         lastPreparedTransitionKey = null;
         audioEngine.clearScheduledStart();
         audioEngine.stop();
+        const formattedWsErr = formatPlaybackError(normalizedPayload.error || 'Playback failed', {
+          trackTitle:
+            normalizedPayload.track?.title ||
+            usePlayerStore.getState().currentTrack?.title,
+        });
         usePlayerStore
           .getState()
-          .setPlaybackError(normalizedPayload.error || 'Playback failed');
+          .setPlaybackError(formattedWsErr.message, undefined, {
+            retryable: formattedWsErr.retryable,
+            code: formattedWsErr.code,
+          });
         usePlayerStore.getState().setPlaybackState('error');
         syncTrackMetadataIfChanged();
         syncQueueAfterMetadata();
@@ -1663,13 +1666,32 @@ export const playbackService = {
           return false;
         }
         console.error('[PlaybackService] Room playback request failed:', err);
+        const formatted = formatPlaybackError(err, {
+          trackTitle: track.title,
+          action: 'play',
+        });
+        if (!formatted.shouldDisplay) {
+          return false;
+        }
         audioEngine.stop();
-        const errorMessage = extractApiErrorMessage(err, 'Failed to start room playback.');
-        usePlayerStore.getState().setPlaybackError(errorMessage, playbackGen);
+        usePlayerStore.getState().setPlaybackError(formatted.message, playbackGen, {
+          retryable: formatted.retryable,
+          code: formatted.code,
+        });
         usePlayerStore.getState().setPlaybackState('error', playbackGen);
         addToast({
           type: 'error',
-          message: errorMessage,
+          message: formatted.message,
+          ...(formatted.retryable
+            ? {
+                action: {
+                  label: 'Retry',
+                  onClick: () => {
+                    void this.playTrack(track, _navigate, queueContext, _options);
+                  },
+                },
+              }
+            : {}),
         });
         return false;
       }
@@ -1792,13 +1814,32 @@ export const playbackService = {
         pendingTrackSelection.awaitingStreamConfirmation = false;
       }
       console.error('[PlaybackService] Personal playback request failed:', err);
+      const formatted = formatPlaybackError(err, {
+        trackTitle: track.title,
+        action: 'play',
+      });
+      if (!formatted.shouldDisplay) {
+        return false;
+      }
       audioEngine.stop();
-      const errorMessage = extractApiErrorMessage(err, 'Failed to start personal playback.');
-      usePlayerStore.getState().setPlaybackError(errorMessage, playbackGen);
+      usePlayerStore.getState().setPlaybackError(formatted.message, playbackGen, {
+        retryable: formatted.retryable,
+        code: formatted.code,
+      });
       usePlayerStore.getState().setPlaybackState('error', playbackGen);
       addToast({
         type: 'error',
-        message: errorMessage,
+        message: formatted.message,
+        ...(formatted.retryable
+          ? {
+              action: {
+                label: 'Retry',
+                onClick: () => {
+                  void this.playTrack(track, _navigate, queueContext, _options);
+                },
+              },
+            }
+          : {}),
       });
       return false;
     }
@@ -2113,15 +2154,23 @@ export const playbackService = {
           useUiStore.getState().addToast({ type: 'info', message: 'Twin state synced with latest update.' });
           return false;
         }
-        useUiStore.getState().addToast({
-          type: 'error',
-          message: extractApiErrorMessage(err, 'Failed to seek Twin playback.'),
-        });
         console.warn('[PlaybackService] Room seek failed:', err);
-        const msg = extractApiErrorMessage(err, 'Failed to seek Twin playback.');
+        const formattedSeek = formatPlaybackError(err, {
+          trackTitle: currentTrack?.title,
+          action: 'seek',
+        });
         usePlayerStore.getState().setSeeking(false, currentGen);
-        usePlayerStore.getState().setPlaybackError(msg, currentGen);
-        usePlayerStore.getState().setPlaybackState('error', currentGen);
+        if (formattedSeek.shouldDisplay) {
+          usePlayerStore.getState().setPlaybackError(formattedSeek.message, currentGen, {
+            retryable: formattedSeek.retryable,
+            code: formattedSeek.code,
+          });
+          usePlayerStore.getState().setPlaybackState('error', currentGen);
+          useUiStore.getState().addToast({
+            type: 'error',
+            message: formattedSeek.message,
+          });
+        }
         return false;
       }
     }
@@ -2198,10 +2247,18 @@ export const playbackService = {
       if (currentGen === usePlayerStore.getState().playbackGeneration) {
         minPersonalServerGen = Math.min(minPersonalServerGen, preSeekDbGen);
         usePlayerStore.getState().updateTelemetry({ currentPlayheadSec: preSeekPlayheadSec }, currentGen);
-        const msg = extractApiErrorMessage(err, 'Failed to seek playback.');
-        usePlayerStore.getState().setPlaybackError(msg, currentGen);
-        usePlayerStore.getState().setPlaybackState('error', currentGen);
-        useUiStore.getState().addToast({ type: 'error', message: msg });
+        const formatted = formatPlaybackError(err, {
+          trackTitle: currentTrack?.title,
+          action: 'seek',
+        });
+        if (formatted.shouldDisplay) {
+          usePlayerStore.getState().setPlaybackError(formatted.message, currentGen, {
+            retryable: formatted.retryable,
+            code: formatted.code,
+          });
+          usePlayerStore.getState().setPlaybackState('error', currentGen);
+          useUiStore.getState().addToast({ type: 'error', message: formatted.message });
+        }
       }
       console.warn('[PlaybackService] Personal seek failed:', err);
       return false;
@@ -2723,10 +2780,18 @@ export const playbackService = {
           useUiStore.getState().addToast({ type: 'info', message: 'Twin state synced with latest update.' });
           return;
         }
-        const msg = extractApiErrorMessage(err, 'Room playback action failed.');
-        usePlayerStore.getState().setPlaybackError(msg, currentGen);
-        usePlayerStore.getState().setPlaybackState('error', currentGen);
-        useUiStore.getState().addToast({ type: 'error', message: msg });
+        const formatted = formatPlaybackError(err, {
+          trackTitle: currentTrack?.title,
+          action: 'play',
+        });
+        if (formatted.shouldDisplay) {
+          usePlayerStore.getState().setPlaybackError(formatted.message, currentGen, {
+            retryable: formatted.retryable,
+            code: formatted.code,
+          });
+          usePlayerStore.getState().setPlaybackState('error', currentGen);
+          useUiStore.getState().addToast({ type: 'error', message: formatted.message });
+        }
       }
       return;
     }
@@ -2758,10 +2823,18 @@ export const playbackService = {
           }
         } catch (err: any) {
           if (currentGen !== usePlayerStore.getState().playbackGeneration) return;
-          const msg = extractApiErrorMessage(err, 'Playback action failed.');
-          usePlayerStore.getState().setPlaybackError(msg, currentGen);
-          usePlayerStore.getState().setPlaybackState('error', currentGen);
-          useUiStore.getState().addToast({ type: 'error', message: msg });
+          const formatted = formatPlaybackError(err, {
+            trackTitle: currentTrack?.title,
+            action: 'play',
+          });
+          if (formatted.shouldDisplay) {
+            usePlayerStore.getState().setPlaybackError(formatted.message, currentGen, {
+              retryable: formatted.retryable,
+              code: formatted.code,
+            });
+            usePlayerStore.getState().setPlaybackState('error', currentGen);
+            useUiStore.getState().addToast({ type: 'error', message: formatted.message });
+          }
         }
         return;
       }
@@ -2834,10 +2907,18 @@ export const playbackService = {
       } catch (err: any) {
         if (currentGen !== usePlayerStore.getState().playbackGeneration) return;
         minPersonalServerGen = Math.min(minPersonalServerGen, preResumeDbGen);
-        const msg = extractApiErrorMessage(err, 'Playback action failed.');
-        usePlayerStore.getState().setPlaybackError(msg, currentGen);
-        usePlayerStore.getState().setPlaybackState('error', currentGen);
-        useUiStore.getState().addToast({ type: 'error', message: msg });
+        const formatted = formatPlaybackError(err, {
+          trackTitle: currentTrack?.title,
+          action: 'play',
+        });
+        if (formatted.shouldDisplay) {
+          usePlayerStore.getState().setPlaybackError(formatted.message, currentGen, {
+            retryable: formatted.retryable,
+            code: formatted.code,
+          });
+          usePlayerStore.getState().setPlaybackState('error', currentGen);
+          useUiStore.getState().addToast({ type: 'error', message: formatted.message });
+        }
       }
     }
   },

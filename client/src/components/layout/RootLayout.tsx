@@ -19,6 +19,7 @@ import { playbackService } from '../../services/playback.service';
 import { searchApi } from '../../api/search.api';
 import { audioEngine } from '../../audio';
 import { parseJamStartParam, parseTrackStartParam, telegramService } from '../../services/telegram.service';
+import { formatPlaybackError } from '../../utils/playback-errors';
 import { catalogApi } from '../../api/catalog.api';
 import { WsEvent, PlaybackStateEventPayload } from '../../types';
 import { TopBar } from './TopBar';
@@ -289,8 +290,19 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
           }
           playbackService.recordPersonalServerGeneration(payload.streamGeneration);
           if (payload.reason === 'error' || payload.state === 'error') {
-            usePlayerStore.getState().setPlaybackError(payload.error || 'Playback failed', activeClientGen);
-            usePlayerStore.getState().setPlaybackState('error', activeClientGen);
+            const formatted = formatPlaybackError(payload.error || 'Playback failed', {
+              trackTitle: currentTrack?.title,
+              action: 'stream',
+            });
+            if (formatted.shouldDisplay) {
+              usePlayerStore
+                .getState()
+                .setPlaybackError(formatted.message, activeClientGen, {
+                  retryable: formatted.retryable,
+                  code: formatted.code,
+                });
+              usePlayerStore.getState().setPlaybackState('error', activeClientGen);
+            }
             return;
           }
           if (payload.reason === 'paused' || payload.state === 'paused') {

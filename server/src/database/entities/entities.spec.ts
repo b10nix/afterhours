@@ -34,6 +34,7 @@ import { AddAuthSessionsAndWsTickets1700000000001 } from '../migrations/17000000
 import { CreatePersonalPlayback1700000000004 } from '../migrations/1700000000004-CreatePersonalPlayback';
 import { AlbumArtistCatalogSystem1700000000019 } from '../migrations/1700000000019-AlbumArtistCatalogSystem';
 import { TwinSecurityInviteLengthAndApprovals1700000000023 } from '../migrations/1700000000023-TwinSecurityInviteLengthAndApprovals';
+import { PlaylistImportIdempotency1700000000024 } from '../migrations/1700000000024-PlaylistImportIdempotency';
 
 describe('TypeORM Domain Entities & Metadata', () => {
   const metadata = getMetadataArgsStorage();
@@ -169,6 +170,11 @@ describe('TypeORM Domain Entities & Metadata', () => {
     expect(migration23.name).toBe('TwinSecurityInviteLengthAndApprovals1700000000023');
     expect(typeof migration23.up).toBe('function');
     expect(typeof migration23.down).toBe('function');
+
+    const migration24 = new PlaylistImportIdempotency1700000000024();
+    expect(migration24.name).toBe('PlaylistImportIdempotency1700000000024');
+    expect(typeof migration24.up).toBe('function');
+    expect(typeof migration24.down).toBe('function');
 
     const tables = metadata.tables.map((t) => ({ target: t.target, name: t.name }));
     expect(tables).toContainEqual({ target: RoomJoinRequest, name: 'room_join_requests' });

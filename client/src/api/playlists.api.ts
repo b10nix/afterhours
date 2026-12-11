@@ -50,6 +50,68 @@ export interface M3uImportPreviewDto {
   entries: M3uPreviewEntryDto[];
 }
 
+export type PlaylistImportJobStage =
+  | 'extracting'
+  | 'matching'
+  | 'resolving'
+  | 'creating'
+  | 'completed'
+  | 'failed';
+
+export interface PlaylistImportTrackProgressDto {
+  position: number;
+  playlistItemId?: string | null;
+  title: string;
+  artist: string;
+  durationMs: number;
+  status: 'pending' | 'youtube_matched' | 'fallback_matched' | 'unmatched' | 'failed';
+  provider: string | null;
+  externalId: string | null;
+  trackId: string | null;
+  matchTier: string | null;
+  matchMethod: string | null;
+  confidence: number;
+  reason: string;
+  isDuplicate: boolean;
+}
+
+export interface PlaylistImportJobSnapshotDto {
+  jobId: string;
+  userId: string;
+  sourceUrl: string;
+  platform: 'youtube' | 'spotify' | 'apple_music';
+  stage: PlaylistImportJobStage;
+  status?: 'active' | 'completed' | 'failed';
+  playlistTitle: string | null;
+  playlistDescription: string | null;
+  coverUrl: string | null;
+  playlistId: string | null;
+  isComplete?: boolean;
+  truncated?: boolean;
+  sourceTrackCount?: number | null;
+  warnings?: string[];
+  totalTracks: number;
+  processedTracks: number;
+  summary: {
+    youtubeMatched: number;
+    fallbackMatched: number;
+    unmatched: number;
+    failed: number;
+  };
+  tracks: PlaylistImportTrackProgressDto[];
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StartUrlImportPayload {
+  url: string;
+  title?: string;
+  description?: string;
+  isPublic?: boolean;
+  idempotencyKey?: string;
+}
+
 export const playlistsApi = {
   async getUserPlaylists(): Promise<PlaylistDto[]> {
     return apiClient.get('/playlists');
@@ -125,5 +187,17 @@ export const playlistsApi = {
     }>;
   }): Promise<{ playlist: PlaylistDto; importedCount: number; excludedCount: number }> {
     return apiClient.post('/playlists/import/m3u/confirm', payload);
+  },
+
+  async startUrlImport(payload: StartUrlImportPayload): Promise<PlaylistImportJobSnapshotDto> {
+    return apiClient.post('/playlists/import/url', payload);
+  },
+
+  async getImportJob(jobId: string): Promise<PlaylistImportJobSnapshotDto> {
+    return apiClient.get(`/playlists/import/jobs/${encodeURIComponent(jobId)}`);
+  },
+
+  async retryImportJob(jobId: string): Promise<PlaylistImportJobSnapshotDto> {
+    return apiClient.post(`/playlists/import/jobs/${encodeURIComponent(jobId)}/retry`);
   },
 };

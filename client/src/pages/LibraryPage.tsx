@@ -141,7 +141,7 @@ export const LibraryPage: FC = () => {
             }}
           >
             <FileUp className="w-3.5 h-3.5" />
-            <span>Import M3U</span>
+            <span>Import Playlist</span>
           </button>
           <button
             type="button"

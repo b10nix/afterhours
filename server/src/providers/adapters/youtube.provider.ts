@@ -10,7 +10,15 @@
  * - Fault tolerance (never throws on search failure to preserve multi-provider resilience)
  */
 
-import { BadRequestException, ForbiddenException, Injectable, Logger, Optional } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  HttpException,
+  HttpStatus,
+  Injectable,
+  Logger,
+  Optional,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { RedisCacheService } from '../cache/redis-cache.service';
 import {
@@ -28,6 +36,7 @@ import {
 } from '../youtube/ytdlp-error.types';
 import { YtdlpRunnerService } from '../youtube/ytdlp-runner.service';
 import { YouTubeInnertubeService } from '../youtube/youtube-innertube.service';
+import { createPlaybackHttpException } from '../../rooms/playback-error.util';
 
 export const ALLOWED_YOUTUBE_HOSTS = [
   '.googlevideo.com',
@@ -323,7 +332,7 @@ export class YouTubeProvider implements IMusicProvider {
 
       return track;
     } catch (err: unknown) {
-      if (err instanceof BadRequestException || err instanceof ForbiddenException) {
+      if (err instanceof HttpException) {
         throw err;
       }
       const classified = err instanceof YtdlpClassifiedError ? err : classifyYtdlpError(err);
@@ -332,21 +341,41 @@ export class YouTubeProvider implements IMusicProvider {
       );
 
       if (classified.category === YtdlpErrorCategory.BOT_VERIFICATION_REQUIRED) {
-        throw new BadRequestException(
-          `Content verification challenge required by platform for track "${cleanId}".`,
-        );
+        throw createPlaybackHttpException(HttpStatus.SERVICE_UNAVAILABLE, {
+          code: 'PROVIDER_UNAVAILABLE',
+          message: `Content verification challenge required by platform for track "${cleanId}".`,
+          retryable: true,
+          provider: 'youtube',
+        });
       }
       if (classified.category === YtdlpErrorCategory.AGE_RESTRICTED) {
-        throw new ForbiddenException(
-          `Track "${cleanId}" is age-restricted and requires authenticated account access.`,
-        );
+        throw createPlaybackHttpException(HttpStatus.FORBIDDEN, {
+          code: 'SOURCE_UNAVAILABLE',
+          message: `Track "${cleanId}" is age-restricted and requires authenticated account access.`,
+          retryable: false,
+          provider: 'youtube',
+        });
       }
       if (classified.category === YtdlpErrorCategory.CONTENT_UNAVAILABLE) {
         return null;
       }
-      throw new BadRequestException(
-        classified.consumerMessage || `Failed to process track "${cleanId}".`,
-      );
+      if (
+        classified.category === YtdlpErrorCategory.NETWORK_TIMEOUT ||
+        classified.category === YtdlpErrorCategory.NETWORK_CONNECTION_FAILED
+      ) {
+        throw createPlaybackHttpException(HttpStatus.BAD_GATEWAY, {
+          code: 'NETWORK_ERROR',
+          message: classified.consumerMessage || `Network error while resolving track "${cleanId}".`,
+          retryable: true,
+          provider: 'youtube',
+        });
+      }
+      throw createPlaybackHttpException(HttpStatus.BAD_GATEWAY, {
+        code: 'SOURCE_UNAVAILABLE',
+        message: classified.consumerMessage || `Failed to process track "${cleanId}".`,
+        retryable: true,
+        provider: 'youtube',
+      });
     }
   }
 
@@ -470,7 +499,7 @@ export class YouTubeProvider implements IMusicProvider {
       await this.cache.set(cacheKey, resolved, ttlSec);
       return resolved;
     } catch (err: unknown) {
-      if (err instanceof BadRequestException || err instanceof ForbiddenException) {
+      if (err instanceof HttpException) {
         throw err;
       }
       const classified = err instanceof YtdlpClassifiedError ? err : classifyYtdlpError(err);
@@ -479,18 +508,46 @@ export class YouTubeProvider implements IMusicProvider {
       );
 
       if (classified.category === YtdlpErrorCategory.BOT_VERIFICATION_REQUIRED) {
-        throw new BadRequestException(
-          `Content verification challenge required by platform for track "${cleanId}".`,
-        );
+        throw createPlaybackHttpException(HttpStatus.SERVICE_UNAVAILABLE, {
+          code: 'PROVIDER_UNAVAILABLE',
+          message: `Content verification challenge required by platform for track "${cleanId}".`,
+          retryable: true,
+          provider: 'youtube',
+        });
       }
       if (classified.category === YtdlpErrorCategory.AGE_RESTRICTED) {
-        throw new ForbiddenException(
-          `Track "${cleanId}" is age-restricted and requires authenticated account access.`,
-        );
+        throw createPlaybackHttpException(HttpStatus.FORBIDDEN, {
+          code: 'SOURCE_UNAVAILABLE',
+          message: `Track "${cleanId}" is age-restricted and requires authenticated account access.`,
+          retryable: false,
+          provider: 'youtube',
+        });
       }
-      throw new BadRequestException(
-        classified.consumerMessage || `Failed to extract media for track "${cleanId}".`,
-      );
+      if (classified.category === YtdlpErrorCategory.CONTENT_UNAVAILABLE) {
+        throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+          code: 'SOURCE_UNAVAILABLE',
+          message: classified.consumerMessage || `Track "${cleanId}" is unavailable on YouTube.`,
+          retryable: false,
+          provider: 'youtube',
+        });
+      }
+      if (
+        classified.category === YtdlpErrorCategory.NETWORK_TIMEOUT ||
+        classified.category === YtdlpErrorCategory.NETWORK_CONNECTION_FAILED
+      ) {
+        throw createPlaybackHttpException(HttpStatus.BAD_GATEWAY, {
+          code: 'NETWORK_ERROR',
+          message: classified.consumerMessage || `Network error while resolving track "${cleanId}".`,
+          retryable: true,
+          provider: 'youtube',
+        });
+      }
+      throw createPlaybackHttpException(HttpStatus.BAD_GATEWAY, {
+        code: 'SOURCE_UNAVAILABLE',
+        message: classified.consumerMessage || `Failed to extract media for track "${cleanId}".`,
+        retryable: true,
+        provider: 'youtube',
+      });
     }
   }
 }

@@ -46,6 +46,19 @@ export const Toaster: FC = () => {
       >
         {iconMap[toast.type]}
         <div className="flex-1 font-medium leading-5">{toast.message}</div>
+        {toast.action && (
+          <button
+            type="button"
+            onClick={() => {
+              const handler = toast.action?.onClick;
+              clearToast();
+              handler?.();
+            }}
+            className="px-2.5 py-1 rounded-full text-xs font-semibold shrink-0 transition-opacity hover:opacity-90 theme-btn-primary"
+          >
+            {toast.action.label}
+          </button>
+        )}
         <button
           onClick={clearToast}
           aria-label="Dismiss toast"

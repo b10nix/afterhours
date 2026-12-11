@@ -335,11 +335,18 @@ export const PlaylistPage: FC = () => {
               cloudItems.length > 0 ? (
                 cloudItems.map((item, idx) => {
                   const t = item.track;
+                  const isPlayableRow = Boolean(t) && item.isAvailable !== false;
+                  const displayTitle = t?.title || item.titleOverride || 'Unmatched Track';
+                  const displayArtist = t?.artistName || item.artistOverride || 'Unknown Artist';
                   return (
                     <div
                       key={item.id}
+                      data-testid={`playlist-item-row-${idx}`}
                       className="flex items-center justify-between gap-2 py-2.5 px-1"
-                      style={{ borderColor: 'var(--border-default)' }}
+                      style={{
+                        borderColor: 'var(--border-default)',
+                        opacity: isPlayableRow ? 1 : 0.72,
+                      }}
                     >
                       <div className="flex items-center gap-3 min-w-0 flex-1">
                         <span className="w-5 text-xs font-mono text-right shrink-0" style={{ color: 'var(--text-muted)' }}>
@@ -347,32 +354,47 @@ export const PlaylistPage: FC = () => {
                         </span>
                         <button
                           type="button"
+                          disabled={!isPlayableRow}
                           onClick={() => {
-                            if (!t) return;
+                            if (!t || !isPlayableRow) return;
                             void playbackService.playTrack(t, navigate);
                           }}
-                          className="w-9 h-9 rounded-lg overflow-hidden shrink-0 flex items-center justify-center border"
+                          className="w-9 h-9 rounded-lg overflow-hidden shrink-0 flex items-center justify-center border disabled:opacity-45 disabled:cursor-not-allowed"
                           style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-default)' }}
-                          title="Play track"
+                          title={isPlayableRow ? 'Play track' : 'No playable source matched during import'}
                         >
                           {t?.coverUrl ? (
                             <img
                               src={t.coverUrl}
-                              alt={t.title}
+                              alt={displayTitle}
                               loading="lazy"
                               decoding="async"
                               className="w-full h-full object-cover"
                             />
                           ) : (
-                            <Play className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+                            <Play className="w-4 h-4" style={{ color: isPlayableRow ? 'var(--accent)' : 'var(--text-muted)' }} />
                           )}
                         </button>
                         <div className="min-w-0 flex-1">
-                          <p className="text-sm font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
-                            {t?.title || 'Unavailable Track'}
-                          </p>
+                          <div className="flex items-center gap-2 min-w-0">
+                            <p className="text-sm font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                              {displayTitle}
+                            </p>
+                            {!isPlayableRow && (
+                              <span
+                                data-testid={`playlist-unmatched-badge-${idx}`}
+                                className="px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0"
+                                style={{
+                                  borderColor: 'var(--border-default)',
+                                  color: 'var(--text-muted)',
+                                }}
+                              >
+                                Unmatched
+                              </span>
+                            )}
+                          </div>
                           <p className="text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
-                            {t?.artistName || 'Unknown Artist'}
+                            {displayArtist}
                           </p>
                         </div>
                       </div>

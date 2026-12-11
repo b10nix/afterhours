@@ -163,6 +163,8 @@ export const FullPlayer: React.FC = () => {
     setFullPlayerOpen,
     currentTrack,
     playbackState,
+    playbackError,
+    playbackErrorRetryable,
     isAutoplayBlocked,
     isPlaying,
     currentRoom,
@@ -508,17 +510,40 @@ export const FullPlayer: React.FC = () => {
                   >
                     Playback Interrupted
                   </span>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void playbackService.retryJamPlayback();
-                    }}
-                    className="mt-1 px-4 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 theme-btn-primary"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    Tap to Retry
-                  </button>
+                  {playbackError && (
+                    <p
+                      data-testid="fullplayer-error-message"
+                      className="text-xs font-medium max-w-[240px] leading-snug text-white/90"
+                    >
+                      {playbackError}
+                    </p>
+                  )}
+                  <div className="flex items-center gap-2 mt-1">
+                    {playbackErrorRetryable && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void playbackService.retryJamPlayback();
+                        }}
+                        className="px-4 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 theme-btn-primary"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Tap to Retry
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        usePlayerStore.getState().setPlaybackError(null);
+                        usePlayerStore.getState().setPlaybackState('idle');
+                      }}
+                      className="px-3 py-1.5 rounded-full text-xs font-semibold border border-white/30 text-white/90 hover:bg-white/10"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
                 </div>
               )}
             </div>

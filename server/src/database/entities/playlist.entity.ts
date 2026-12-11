@@ -14,12 +14,19 @@ import { User } from './user.entity';
 
 @Entity('playlists')
 @Index(['userId'])
+@Index('UQ_playlists_import_job_id', ['importJobId'], {
+  unique: true,
+  where: '"import_job_id" IS NOT NULL',
+})
 export class Playlist {
   @PrimaryGeneratedColumn('uuid')
   id!: string;
 
   @Column({ type: 'uuid', name: 'user_id' })
   userId!: string;
+
+  @Column({ type: 'varchar', length: 64, nullable: true, name: 'import_job_id' })
+  importJobId!: string | null;
 
   @ManyToOne(() => User, { onDelete: 'CASCADE' })
   @JoinColumn({ name: 'user_id' })

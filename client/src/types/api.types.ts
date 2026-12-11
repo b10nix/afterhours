@@ -273,10 +273,13 @@ export interface PlaylistDto {
 export interface PlaylistItemDto {
   id: string;
   playlistId: string;
-  trackId: string;
+  trackId: string | null;
   position: number;
+  titleOverride?: string | null;
+  artistOverride?: string | null;
+  isAvailable?: boolean;
   addedAt: string;
-  track?: TrackDto;
+  track?: TrackDto | null;
 }
 
 export interface LyricsDto {

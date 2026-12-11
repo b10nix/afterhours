@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  HttpStatus,
   Injectable,
   Logger,
   Optional,
@@ -8,6 +9,7 @@ import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { createPlaybackHttpException } from '../../rooms/playback-error.util';
 import { RedisCacheService } from '../cache/redis-cache.service';
 import {
   IMusicProvider,
@@ -1202,9 +1204,12 @@ export class DeezerProvider implements IMusicProvider {
     >(`https://api.deezer.com/track/${cleanId}`);
 
     if (!track || track.error || !track.id) {
-      throw new BadRequestException(
-        track?.error?.message || `Deezer track "${cleanId}" is unavailable.`,
-      );
+      throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+        code: 'NO_PLAYABLE_SOURCE',
+        message: track?.error?.message || `Deezer track "${cleanId}" is unavailable.`,
+        retryable: false,
+        provider: 'deezer',
+      });
     }
 
     // Legitimate preview/stream resolution without DRM bypass — explicitly marked preview-only
@@ -1219,9 +1224,12 @@ export class DeezerProvider implements IMusicProvider {
       };
     }
 
-    throw new BadRequestException(
-      'Deezer full-track playback is not available for this track without licensed stream access.',
-    );
+    throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+      code: 'NO_PLAYABLE_SOURCE',
+      message: 'Deezer full-track playback is not available for this track without licensed stream access.',
+      retryable: false,
+      provider: 'deezer',
+    });
   }
 
   public async downloadPreviewToFile(

@@ -466,7 +466,7 @@ describe('Personal Direct Play & HTTP Range End-to-End Verification', () => {
       url: '/me/playback/play',
       payload: { trackId: '11111111-1111-4111-a111-111111111101' },
     });
-    expect(playRes.statusCode).toBe(400);
+    expect(playRes.statusCode).toBe(422);
     expect(playRes.json().message).toContain('not browser-compatible');
     expect(audioService.startStream).not.toHaveBeenCalled();
   });

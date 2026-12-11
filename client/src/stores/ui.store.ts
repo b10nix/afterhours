@@ -9,10 +9,16 @@ import { overlayHistory } from '../services/overlay-history';
 
 export type ToastType = 'info' | 'success' | 'error';
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 export interface ToastMessage {
   id: string;
   message: string;
   type: ToastType;
+  action?: ToastAction;
 }
 
 interface UiState {
@@ -43,12 +49,25 @@ interface UiState {
 
   // Toast notifications
   toast: ToastMessage | null;
-  showToast: (message: string, type?: ToastType, durationMs?: number) => void;
-  addToast: (toast: { message: string; type?: ToastType | 'warning'; durationMs?: number }) => void;
+  showToast: (
+    message: string,
+    type?: ToastType,
+    durationMs?: number,
+    action?: ToastAction,
+  ) => void;
+  addToast: (toast: {
+    message: string;
+    type?: ToastType | 'warning';
+    durationMs?: number;
+    action?: ToastAction;
+  }) => void;
   clearToast: () => void;
 }
 
 let toastTimer: any = null;
+let lastToastKey = '';
+let lastToastAtMs = 0;
+const TOAST_DEDUP_WINDOW_MS = 2500;
 
 export const useUiStore = create<UiState>((set, get) => ({
   isSidebarCollapsed: false,
@@ -92,21 +111,39 @@ export const useUiStore = create<UiState>((set, get) => ({
   setMobileKeyboardOpen: (isMobileKeyboardOpen: boolean) => set({ isMobileKeyboardOpen }),
 
   toast: null,
-  showToast: (message: string, type: ToastType = 'info', durationMs: number = 3500) => {
+  showToast: (
+    message: string,
+    type: ToastType = 'info',
+    durationMs: number = 3500,
+    action?: ToastAction,
+  ) => {
+    const now = Date.now();
+    const dedupKey = `${type}:${message}`;
+    if (dedupKey === lastToastKey && now - lastToastAtMs < TOAST_DEDUP_WINDOW_MS) {
+      return;
+    }
+    lastToastKey = dedupKey;
+    lastToastAtMs = now;
+
     if (toastTimer) {
       clearTimeout(toastTimer);
     }
     const id = `${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-    set({ toast: { id, message, type } });
+    set({ toast: { id, message, type, ...(action ? { action } : {}) } });
 
     toastTimer = setTimeout(() => {
       set({ toast: null });
       toastTimer = null;
     }, durationMs);
   },
-  addToast: (toast: { message: string; type?: ToastType | 'warning'; durationMs?: number }) => {
+  addToast: (toast: {
+    message: string;
+    type?: ToastType | 'warning';
+    durationMs?: number;
+    action?: ToastAction;
+  }) => {
     const mappedType: ToastType = toast.type === 'warning' ? 'info' : (toast.type || 'info');
-    get().showToast(toast.message, mappedType, toast.durationMs);
+    get().showToast(toast.message, mappedType, toast.durationMs, toast.action);
   },
   clearToast: () => {
     if (toastTimer) {

@@ -1,6 +1,8 @@
 import {
   BadRequestException,
   forwardRef,
+  HttpException,
+  HttpStatus,
   Inject,
   Injectable,
   InternalServerErrorException,
@@ -22,6 +24,10 @@ import {
 } from './rooms-playback.service';
 import { WsBroadcasterService } from '../gateway/ws-broadcaster.service';
 import { WsEvent } from '../gateway/ws-types';
+import {
+  classifyUpstreamPlaybackError,
+  createPlaybackHttpException,
+} from '../playback-error.util';
 
 export interface PersonalDirectPlaybackResponse extends PersonalPlayback {
   transportMode?: 'direct' | 'mse';
@@ -157,10 +163,18 @@ export class PersonalPlaybackService implements OnModuleDestroy {
     this.logger.log(`[PersonalPlayback] Received startPlayback for user ${userId} (${trackTarget})`);
 
     if (!userId) {
-      throw new BadRequestException('User ID is required');
+      throw createPlaybackHttpException(HttpStatus.BAD_REQUEST, {
+        code: 'PLAYBACK_REQUEST_INVALID',
+        message: 'User ID is required',
+        retryable: false,
+      });
     }
     if (!trackId && (!provider || !externalId)) {
-      throw new BadRequestException('Either trackId or provider and externalId is required');
+      throw createPlaybackHttpException(HttpStatus.BAD_REQUEST, {
+        code: 'PLAYBACK_REQUEST_INVALID',
+        message: 'Either trackId or provider and externalId is required',
+        retryable: false,
+      });
     }
 
     const requestSeq = (this.activeRequests.get(userId) || 0) + 1;
@@ -188,14 +202,23 @@ export class PersonalPlaybackService implements OnModuleDestroy {
         this.activeDirectAssets.delete(userId);
         await this.personalPlaybackRepository.update({ userId }, { isPlaying: false }).catch(() => {});
       }
-      throw err;
+      if (err instanceof HttpException) {
+        throw err;
+      }
+      throw classifyUpstreamPlaybackError(err, { trackId, provider });
     }
 
     if (this.activeRequests.get(userId) !== requestSeq) {
       this.logger.log(
         `[PersonalPlayback] Discarding stale resolution for user ${userId} (reqSeq=${requestSeq} vs active=${this.activeRequests.get(userId)})`,
       );
-      throw new BadRequestException('Playback request superseded by a newer track selection');
+      throw createPlaybackHttpException(HttpStatus.CONFLICT, {
+        code: 'PLAYBACK_REQUEST_SUPERSEDED',
+        message: 'Playback request was replaced by a newer track selection.',
+        retryable: false,
+        trackId,
+        provider,
+      });
     }
 
     const track = directAsset.track;
@@ -328,11 +351,19 @@ export class PersonalPlaybackService implements OnModuleDestroy {
     });
 
     if (!playback) {
-      throw new NotFoundException('No active personal playback session to resume');
+      throw createPlaybackHttpException(HttpStatus.NOT_FOUND, {
+        code: 'PLAYBACK_SESSION_INVALID',
+        message: 'No active personal playback session to resume',
+        retryable: false,
+      });
     }
 
     if (!playback.trackId) {
-      throw new BadRequestException('No track loaded in personal playback');
+      throw createPlaybackHttpException(HttpStatus.CONFLICT, {
+        code: 'PLAYBACK_SESSION_INVALID',
+        message: 'No track loaded in personal playback',
+        retryable: false,
+      });
     }
 
     const requestSeq = (this.activeRequests.get(userId) || 0) + 1;
@@ -344,13 +375,22 @@ export class PersonalPlaybackService implements OnModuleDestroy {
     if (cachedAsset && cachedAsset.track.id === playback.trackId) {
       directAsset = cachedAsset;
     } else {
-      directAsset = await this.roomsPlaybackService.resolveTrackForPersonalDirectPlay({
-        trackId: playback.trackId,
-      });
+      try {
+        directAsset = await this.roomsPlaybackService.resolveTrackForPersonalDirectPlay({
+          trackId: playback.trackId,
+        });
+      } catch (err: unknown) {
+        throw classifyUpstreamPlaybackError(err, { trackId: playback.trackId });
+      }
     }
 
     if (this.activeRequests.get(userId) !== requestSeq) {
-      throw new BadRequestException('Resume superseded by a newer track selection');
+      throw createPlaybackHttpException(HttpStatus.CONFLICT, {
+        code: 'PLAYBACK_REQUEST_SUPERSEDED',
+        message: 'Resume was replaced by a newer track selection.',
+        retryable: false,
+        trackId: playback.trackId,
+      });
     }
 
     this.activeDirectAssets.set(userId, directAsset);
@@ -404,7 +444,11 @@ export class PersonalPlaybackService implements OnModuleDestroy {
     });
 
     if (!playback || !playback.trackId) {
-      throw new NotFoundException('No active personal playback session to seek');
+      throw createPlaybackHttpException(HttpStatus.NOT_FOUND, {
+        code: 'PLAYBACK_SESSION_INVALID',
+        message: 'No active personal playback session to seek',
+        retryable: false,
+      });
     }
 
     const clampedPositionMs = Math.max(0, Math.round(positionMs || 0));
@@ -545,7 +589,11 @@ export class PersonalPlaybackService implements OnModuleDestroy {
 
     const targetTrackId = requestedTrackId?.trim() || playback?.trackId || undefined;
     if (!targetTrackId) {
-      throw new NotFoundException('No active personal playback track found');
+      throw createPlaybackHttpException(HttpStatus.NOT_FOUND, {
+        code: 'PLAYBACK_SESSION_INVALID',
+        message: 'No active personal playback track found',
+        retryable: false,
+      });
     }
 
     if (
@@ -554,7 +602,12 @@ export class PersonalPlaybackService implements OnModuleDestroy {
       requestedTrackId !== playback.trackId &&
       this.activeDirectAssets.get(userId)?.track.id !== requestedTrackId
     ) {
-      throw new NotFoundException('Requested track does not match active personal playback session');
+      throw createPlaybackHttpException(HttpStatus.CONFLICT, {
+        code: 'PLAYBACK_SESSION_INVALID',
+        message: 'Requested track does not match active personal playback session',
+        retryable: true,
+        trackId: requestedTrackId,
+      });
     }
 
     const cached = this.activeDirectAssets.get(userId);

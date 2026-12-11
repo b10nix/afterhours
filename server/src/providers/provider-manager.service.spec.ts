@@ -1,4 +1,8 @@
-import { BadRequestException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ServiceUnavailableException,
+  UnprocessableEntityException,
+} from '@nestjs/common';
 import { AudiusProvider } from './adapters/audius.provider';
 import { JamendoProvider } from './adapters/jamendo.provider';
 import { MusicBrainzProvider } from './adapters/musicbrainz.provider';
@@ -204,13 +208,13 @@ describe('ProviderManagerService', () => {
   it('rejects resolvePlayback for non-streaming provider', async () => {
     await expect(
       manager.resolvePlayback('musicbrainz', 'mb1'),
-    ).rejects.toThrow(BadRequestException);
+    ).rejects.toThrow(UnprocessableEntityException);
   });
 
   it('rejects resolvePlayback for disabled provider', async () => {
     await expect(
       manager.resolvePlayback('jamendo', 'jam1'),
-    ).rejects.toThrow(BadRequestException);
+    ).rejects.toThrow(ServiceUnavailableException);
   });
 
   it('caches search results for repeated queries', async () => {
