@@ -40,6 +40,7 @@ export * from './eq-preset.entity';
 export * from './user-eq-preset.entity';
 export * from './user-eq-favorite.entity';
 export * from './user-eq-preference.entity';
+export * from './listening-history.entity';
 
 import { User } from './user.entity';
 import { AuthIdentity } from './auth-identity.entity';
@@ -82,6 +83,7 @@ import { EqPreset } from './eq-preset.entity';
 import { UserEqPreset } from './user-eq-preset.entity';
 import { UserEqFavorite } from './user-eq-favorite.entity';
 import { UserEqPreference } from './user-eq-preference.entity';
+import { ListeningHistory } from './listening-history.entity';
 
 export const DOMAIN_ENTITIES = [
   User,
@@ -125,4 +127,5 @@ export const DOMAIN_ENTITIES = [
   UserEqPreset,
   UserEqFavorite,
   UserEqPreference,
+  ListeningHistory,
 ];

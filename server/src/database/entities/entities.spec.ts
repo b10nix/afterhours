@@ -28,6 +28,7 @@ import {
   AlbumTrack,
   AlbumArtist,
   CanonicalTrackArtist,
+  ListeningHistory,
 } from './index';
 import { InitialFoundationSchema1700000000000 } from '../migrations/1700000000000-InitialFoundationSchema';
 import { AddAuthSessionsAndWsTickets1700000000001 } from '../migrations/1700000000001-AddAuthSessionsAndWsTickets';
@@ -35,6 +36,7 @@ import { CreatePersonalPlayback1700000000004 } from '../migrations/1700000000004
 import { AlbumArtistCatalogSystem1700000000019 } from '../migrations/1700000000019-AlbumArtistCatalogSystem';
 import { TwinSecurityInviteLengthAndApprovals1700000000023 } from '../migrations/1700000000023-TwinSecurityInviteLengthAndApprovals';
 import { PlaylistImportIdempotency1700000000024 } from '../migrations/1700000000024-PlaylistImportIdempotency';
+import { CreateListeningHistory1700000000025 } from '../migrations/1700000000025-CreateListeningHistory';
 
 describe('TypeORM Domain Entities & Metadata', () => {
   const metadata = getMetadataArgsStorage();
@@ -176,8 +178,14 @@ describe('TypeORM Domain Entities & Metadata', () => {
     expect(typeof migration24.up).toBe('function');
     expect(typeof migration24.down).toBe('function');
 
+    const migration25 = new CreateListeningHistory1700000000025();
+    expect(migration25.name).toBe('CreateListeningHistory1700000000025');
+    expect(typeof migration25.up).toBe('function');
+    expect(typeof migration25.down).toBe('function');
+
     const tables = metadata.tables.map((t) => ({ target: t.target, name: t.name }));
     expect(tables).toContainEqual({ target: RoomJoinRequest, name: 'room_join_requests' });
+    expect(tables).toContainEqual({ target: ListeningHistory, name: 'listening_history' });
   });
 
   it('registers M8.1 AlbumTrack, AlbumArtist, and CanonicalTrackArtist with DB uniqueness constraints', () => {

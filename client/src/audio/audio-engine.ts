@@ -40,6 +40,22 @@ class AudioEngine implements IAudioFrameConsumer {
   private fallbackListeners = new Set<(reason: string) => void>();
   private directEndedListeners = new Set<(clientGeneration: number) => void>();
   private directErrorListeners = new Set<(error: Error, clientGeneration: number) => void>();
+  private playbackStartedListeners = new Set<
+    (info: { mode: 'direct' | 'mse' | 'native'; clientGeneration: number }) => void
+  >();
+
+  private notifyPlaybackStarted(
+    mode: 'direct' | 'mse' | 'native',
+    clientGeneration: number,
+  ): void {
+    for (const listener of this.playbackStartedListeners) {
+      try {
+        listener({ mode, clientGeneration });
+      } catch {
+        // Ignored
+      }
+    }
+  }
 
   private resolveActiveClientGeneration(clientGen?: number): number | null {
     const storeGen = usePlayerStore.getState().playbackGeneration;
@@ -64,6 +80,9 @@ class AudioEngine implements IAudioFrameConsumer {
         usePlayerStore.getState().setPlaybackState(state, activeGen);
         this.mediaSession.updatePlaybackState(state === 'playing' ? 'playing' : 'paused');
         playbackDiagnostics.recordSessionContext({ playbackState: state });
+        if (state === 'playing') {
+          this.notifyPlaybackStarted('mse', activeGen);
+        }
       },
       onDriftUpdate: (driftSec, bufferedEnd, currentTime) => {
         if (this.useNativeJam || this.useDirectPersonal || this.stagingTwinFromPersonal) return;
@@ -167,6 +186,9 @@ class AudioEngine implements IAudioFrameConsumer {
         usePlayerStore.getState().setPlaybackState(state, activeGen);
         this.mediaSession.updatePlaybackState(state === 'playing' ? 'playing' : 'paused');
         playbackDiagnostics.recordSessionContext({ playbackState: state });
+        if (state === 'playing') {
+          this.notifyPlaybackStarted('direct', activeGen);
+        }
       },
       onDriftUpdate: (bufferedEnd, currentTime, clientGen, bufferedRanges) => {
         if (!this.useDirectPersonal) return;
@@ -252,6 +274,9 @@ class AudioEngine implements IAudioFrameConsumer {
         usePlayerStore.getState().setPlaybackState(state, activeGen);
         this.mediaSession.updatePlaybackState(state === 'playing' ? 'playing' : 'paused');
         playbackDiagnostics.recordSessionContext({ playbackState: state });
+        if (state === 'playing') {
+          this.notifyPlaybackStarted('native', activeGen);
+        }
       },
       onDriftUpdate: (bufferedEnd, currentTime, clientGen, bufferedRanges) => {
         if (!this.useNativeJam) return;
@@ -972,6 +997,13 @@ class AudioEngine implements IAudioFrameConsumer {
   public onNativeFallback(handler: (reason: string) => void): () => void {
     this.fallbackListeners.add(handler);
     return () => this.fallbackListeners.delete(handler);
+  }
+
+  public onPlaybackStarted(
+    handler: (info: { mode: 'direct' | 'mse' | 'native'; clientGeneration: number }) => void,
+  ): () => void {
+    this.playbackStartedListeners.add(handler);
+    return () => this.playbackStartedListeners.delete(handler);
   }
 
   public setJamModeSyncActive(enabled: boolean): void {

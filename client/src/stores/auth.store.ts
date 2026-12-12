@@ -11,6 +11,7 @@ import { authApi } from '../api/auth.api';
 import { apiClient } from '../api/client';
 import { SafeUserDto } from '../types/api.types';
 import { telegramService } from '../services/telegram.service';
+import { useHistoryStore } from './history.store';
 
 const TOKEN_STORAGE_KEY = 'afterhours_access_token';
 
@@ -39,6 +40,7 @@ export const useAuthStore = create<AuthState>((set) => {
   apiClient.onUnauthorized(() => {
     localStorage.removeItem(TOKEN_STORAGE_KEY);
     apiClient.setToken(null);
+    useHistoryStore.getState().reset();
     set({
       user: null,
       accessToken: null,
@@ -220,6 +222,7 @@ export const useAuthStore = create<AuthState>((set) => {
       } finally {
         localStorage.removeItem(TOKEN_STORAGE_KEY);
         apiClient.setToken(null);
+        useHistoryStore.getState().reset();
         set({
           user: null,
           accessToken: null,

@@ -71,6 +71,7 @@ import {
   JamTransitionDiagnostics,
   JamTransitionPhase,
 } from './jam-state-coordinator.service';
+import { ListeningHistoryService } from './listening-history.service';
 
 export interface JamTrackSummary {
   id?: string;
@@ -239,6 +240,8 @@ export class RoomsPlaybackService {
     private readonly perfMetrics?: PlaybackPerformanceMetricsService,
     @Optional()
     private readonly fullTrackResolver?: CatalogFullTrackResolverService,
+    @Optional()
+    private readonly listeningHistoryService?: ListeningHistoryService,
   ) {}
 
   private getSourceResolutionTimeoutMs(): number {
@@ -2827,6 +2830,27 @@ export class RoomsPlaybackService {
     });
 
     this.wsBroadcaster.broadcastSystem(roomId, WsEvent.PlaybackState, snapshot);
+
+    const participantUserIds = Array.from(
+      new Set([...transition.readyUserIds, ...transition.requiredUserIds]),
+    );
+    if (this.listeningHistoryService && playback.trackId && participantUserIds.length > 0) {
+      void this.listeningHistoryService
+        .recordTwinTransitionParticipants({
+          roomId,
+          streamGeneration: playback.streamGeneration,
+          trackId: playback.trackId,
+          participantUserIds,
+          trackSummary: transition.trackMetadata,
+          playedAt: playback.startedAt ?? new Date(),
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.logger.warn(
+            `[JamHistory room=${roomId} gen=${playback.streamGeneration}] Failed to record Twin history: ${msg}`,
+          );
+        });
+    }
 
     const d = transition.diagnostics;
     this.logger.log(

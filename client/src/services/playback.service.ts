@@ -10,8 +10,10 @@ import { roomsApi } from '../api/rooms.api';
 import { catalogApi, type FullTrackResolutionStatus } from '../api/catalog.api';
 import { queueApi } from '../api/queue.api';
 import { personalPlaybackApi } from '../api/personal-playback.api';
+import { historyApi } from '../api/history.api';
 import { roomSocket } from '../realtime/room-socket';
 import { useAuthStore } from '../stores/auth.store';
+import { useHistoryStore } from '../stores/history.store';
 import { useRoomStore } from '../stores/room.store';
 import { useUiStore } from '../stores/ui.store';
 import { usePlayerStore } from '../stores/player.store';
@@ -94,6 +96,25 @@ let pendingTrackSelection: {
 } | null = null;
 let jamSyncBindingsInitialized = false;
 let lastPreparedTransitionKey: string | null = null;
+const confirmedHistoryKeys = new Set<string>();
+
+function rememberConfirmedHistoryKey(key: string): void {
+  if (confirmedHistoryKeys.has(key)) return;
+  if (confirmedHistoryKeys.size >= 200) {
+    const oldest = confirmedHistoryKeys.values().next().value;
+    if (oldest) {
+      confirmedHistoryKeys.delete(oldest);
+    }
+  }
+  confirmedHistoryKeys.add(key);
+}
+
+export function resetHistoryConfirmationCacheForTests(): void {
+  confirmedHistoryKeys.clear();
+  jamSyncBindingsInitialized = false;
+  lastPersonalServerGen = 0;
+  minPersonalServerGen = 0;
+}
 // Personal Playback DB streamGeneration tracker (independent of AudioService binary frame counter)
 let lastPersonalServerGen = 0;
 let minPersonalServerGen = 0;
@@ -163,6 +184,81 @@ function ensureJamSyncBindings(): void {
     if (room && useRoomStore.getState().isJoined && !roomSocket.isPersonal()) {
       roomSocket.requestResync();
     }
+  });
+
+  audioEngine.onPlaybackStarted?.(({ mode, clientGeneration }) => {
+    if (!useAuthStore.getState().isAuthenticated) return;
+    const activeClientGen = usePlayerStore.getState().playbackGeneration;
+    if (clientGeneration !== activeClientGen) return;
+
+    const currentTrack = usePlayerStore.getState().currentTrack;
+    if (!currentTrack) return;
+
+    const effectiveTrackId = currentTrack.trackId || currentTrack.id;
+    const roomCtx = getActiveRoomContext();
+
+    if (mode === 'direct' || !roomCtx || roomSocket.isPersonal()) {
+      if (!lastPersonalServerGen || lastPersonalServerGen <= 0 || !effectiveTrackId) {
+        return;
+      }
+      const streamGeneration = lastPersonalServerGen;
+      const dedupeKey = `personal:${streamGeneration}:${effectiveTrackId}`;
+      if (confirmedHistoryKeys.has(dedupeKey)) {
+        return;
+      }
+      rememberConfirmedHistoryKey(dedupeKey);
+      void historyApi
+        .confirmPlaybackStart({
+          mode: 'personal',
+          streamGeneration,
+          trackId: effectiveTrackId,
+        })
+        .then((res) => {
+          if (res?.recorded && res.item) {
+            useHistoryStore.getState().recordConfirmedItem(res.item);
+            useQueueStore
+              .getState()
+              .recordRecentlyPlayed(res.item.trackId || effectiveTrackId);
+          } else if (!res?.recorded) {
+            confirmedHistoryKeys.delete(dedupeKey);
+          }
+        })
+        .catch(() => {
+          confirmedHistoryKeys.delete(dedupeKey);
+        });
+      return;
+    }
+
+    const roomPlaybackGen = useRoomStore.getState().playbackState?.streamGeneration;
+    if (!roomPlaybackGen || roomPlaybackGen <= 0) {
+      return;
+    }
+    const dedupeKey = `twin:${roomCtx.room.id}:${roomPlaybackGen}`;
+    if (confirmedHistoryKeys.has(dedupeKey)) {
+      return;
+    }
+    rememberConfirmedHistoryKey(dedupeKey);
+    void historyApi
+      .confirmPlaybackStart({
+        mode: 'twin',
+        roomId: roomCtx.room.id,
+        streamGeneration: roomPlaybackGen,
+        ...(effectiveTrackId ? { trackId: effectiveTrackId } : {}),
+      })
+      .then((res) => {
+        if (res?.recorded && res.item) {
+          useHistoryStore.getState().recordConfirmedItem(res.item);
+          const recordedId = res.item.trackId || effectiveTrackId;
+          if (recordedId) {
+            useQueueStore.getState().recordRecentlyPlayed(recordedId);
+          }
+        } else if (!res?.recorded) {
+          confirmedHistoryKeys.delete(dedupeKey);
+        }
+      })
+      .catch(() => {
+        confirmedHistoryKeys.delete(dedupeKey);
+      });
   });
 }
 
@@ -1624,6 +1720,7 @@ export const playbackService = {
 
     // Case A: Collaborative Room Mode (across Room, Discover, Search, Library while joined)
     if (roomCtx) {
+      ensureJamSyncBindings();
       try {
         console.log(`[PlaybackService] [T2] Room startPlayback at +${Math.round(performance.now() - t0)}ms`);
         await roomsApi.startPlayback(roomCtx.room.id, playbackPayload);
@@ -1795,7 +1892,6 @@ export const playbackService = {
         message: `Playing "${track.title}" in Personal Listening`,
       });
 
-      useQueueStore.getState().recordRecentlyPlayed(track.id);
       void this.refreshPersonalSmartQueue();
 
       return true;

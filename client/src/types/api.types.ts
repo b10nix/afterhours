@@ -520,6 +520,42 @@ export interface JoinRequestStatusSnapshotDto {
   room?: RoomDto;
 }
 
+export type ListeningHistorySourceMode = 'personal' | 'twin';
+
+export interface ListeningHistoryItemDto {
+  id: string;
+  trackId: string;
+  canonicalTrackId?: string | null;
+  title: string;
+  artistName: string | null;
+  albumTitle: string | null;
+  coverUrl: string | null;
+  durationMs: number;
+  provider?: string | null;
+  externalId?: string | null;
+  sourceMode: ListeningHistorySourceMode;
+  roomId?: string | null;
+  playedAt: string;
+  isPlayable?: boolean;
+}
+
+export interface ListeningHistoryResponseDto {
+  items: ListeningHistoryItemDto[];
+  total: number;
+}
+
+export interface ConfirmPlaybackHistoryPayload {
+  mode: ListeningHistorySourceMode;
+  streamGeneration: number;
+  trackId?: string;
+  roomId?: string;
+}
+
+export interface ConfirmPlaybackHistoryResult {
+  recorded: boolean;
+  item: ListeningHistoryItemDto | null;
+}
+
 export interface ApiErrorResponse {
   statusCode: number;
   message: string | string[];

@@ -1,33 +1,35 @@
 /**
  * Library Page
  * Clean theme-aware saved-music layout with Liked Songs banner,
- * Cloud Playlists, and Recently Played tabs.
+ * compact Cloud Playlists horizontal list, and persistent Recently Played tab.
  */
 
 import { useState, useEffect, FC } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import {
   ListMusic,
   Plus,
   Heart,
   Clock,
   Loader2,
-  Lock,
-  Globe,
   Music2,
   Play,
   Pause,
   FileUp,
+  Radio,
 } from 'lucide-react';
 import { playlistsApi } from '../api/playlists.api';
 import { catalogApi } from '../api/catalog.api';
-import { PlaylistDto, TrackDto } from '../types/api.types';
+import type { ListeningHistoryItemDto, PlaylistDto, TrackDto } from '../types/api.types';
+import { useAuthStore } from '../stores/auth.store';
 import { useFavoritesStore } from '../stores/favorites.store';
+import { useHistoryStore } from '../stores/history.store';
 import { usePlayerStore } from '../stores/player.store';
-import { playbackService } from '../services/playback.service';
+import { playbackService, type PlayableTrack } from '../services/playback.service';
 import { useAudioPlayer } from '../hooks/use-audio-player';
 import { Modal } from '../components/common/Modal';
 import { M3uImportModal } from '../components/playlists/M3uImportModal';
+import { PlaylistRow } from '../components/playlists/PlaylistRow';
 import { useUiStore } from '../stores/ui.store';
 import { LyricsAvailabilityBadge } from '../components/common/LyricsAvailabilityBadge';
 
@@ -41,10 +43,57 @@ function formatDuration(ms?: number): string {
   return `${m < 10 ? '0' : ''}${m}:${s < 10 ? '0' : ''}${s}`;
 }
 
+function formatPlayedAt(isoDate: string): string {
+  const date = new Date(isoDate);
+  if (Number.isNaN(date.getTime())) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000));
+  if (diffSec < 60) return 'Just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+function extractPlayablePlaylistTracks(playlist: PlaylistDto): PlayableTrack[] {
+  const items = Array.isArray(playlist.items) ? [...playlist.items] : [];
+  items.sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+  const tracks: PlayableTrack[] = [];
+  for (const item of items) {
+    if (item.track && item.isAvailable !== false) {
+      tracks.push(item.track);
+    }
+  }
+  return tracks;
+}
+
+function toPlayableHistoryTrack(item: ListeningHistoryItemDto): PlayableTrack {
+  const effectiveId =
+    item.trackId ||
+    item.canonicalTrackId ||
+    (item.provider && item.externalId ? `${item.provider}:${item.externalId}` : item.id);
+  return {
+    id: effectiveId,
+    canonicalTrackId: item.canonicalTrackId || undefined,
+    title: item.title,
+    artistName: item.artistName,
+    albumTitle: item.albumTitle,
+    coverUrl: item.coverUrl,
+    durationMs: item.durationMs,
+    provider: item.provider || undefined,
+    externalId: item.externalId || undefined,
+    isPlayable: item.isPlayable !== false,
+  };
+}
+
 export const LibraryPage: FC = () => {
   const navigate = useNavigate();
   const { addToast } = useUiStore();
+  const currentUser = useAuthStore((s) => s.user);
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
   const favoriteIds = useFavoritesStore((s) => s.favoriteIds);
+  const recentItems = useHistoryStore((s) => s.items);
+  const isRecentLoading = useHistoryStore((s) => s.isLoading);
+  const hasLoadedRecent = useHistoryStore((s) => s.hasLoaded);
+  const fetchHistory = useHistoryStore((s) => s.fetchHistory);
   const activeTrack = usePlayerStore((s) => s.currentTrack);
   const playbackState = usePlayerStore((s) => s.playbackState);
   const { togglePlayPause } = useAudioPlayer();
@@ -59,6 +108,18 @@ export const LibraryPage: FC = () => {
   const [newDescription, setNewDescription] = useState('');
   const [isPublic, setIsPublic] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const [openMenuPlaylistId, setOpenMenuPlaylistId] = useState<string | null>(null);
+  const [quickPlayingPlaylistId, setQuickPlayingPlaylistId] = useState<string | null>(null);
+
+  const [editingPlaylist, setEditingPlaylist] = useState<PlaylistDto | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editDescription, setEditDescription] = useState('');
+  const [editIsPublic, setEditIsPublic] = useState(true);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+
+  const [deletingPlaylist, setDeletingPlaylist] = useState<PlaylistDto | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
 
   const loadPlaylists = async () => {
     setIsLoading(true);
@@ -79,6 +140,18 @@ export const LibraryPage: FC = () => {
       .then((res) => setCatalogTracks(res.data || []))
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (isAuthenticated && !hasLoadedRecent) {
+      void fetchHistory();
+    }
+  }, [isAuthenticated, hasLoadedRecent, fetchHistory]);
+
+  useEffect(() => {
+    if (activeTab === 'recent' && isAuthenticated && !hasLoadedRecent) {
+      void fetchHistory();
+    }
+  }, [activeTab, isAuthenticated, hasLoadedRecent, fetchHistory]);
 
   const likedTracks = catalogTracks.filter((t) => favoriteIds.includes(t.id));
 
@@ -112,11 +185,118 @@ export const LibraryPage: FC = () => {
     }
   };
 
+  const handleQuickPlayPlaylist = async (playlist: PlaylistDto) => {
+    setOpenMenuPlaylistId(null);
+    let tracks = extractPlayablePlaylistTracks(playlist);
+    if (tracks.length === 0) {
+      setQuickPlayingPlaylistId(playlist.id);
+      try {
+        const detailed = await playlistsApi.getPlaylist(playlist.id);
+        tracks = extractPlayablePlaylistTracks(detailed);
+      } catch {
+        tracks = [];
+      } finally {
+        setQuickPlayingPlaylistId(null);
+      }
+    }
+
+    if (tracks.length === 0) {
+      addToast({
+        type: 'info',
+        message: 'No playable tracks in this playlist yet.',
+      });
+      return;
+    }
+
+    await playbackService.playTrackCollection(tracks, navigate);
+  };
+
+  const handleOpenEditModal = (playlist: PlaylistDto) => {
+    setEditingPlaylist(playlist);
+    setEditTitle(playlist.title);
+    setEditDescription(playlist.description || '');
+    setEditIsPublic(playlist.isPublic);
+  };
+
+  const handleSaveEditPlaylist = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPlaylist || !editTitle.trim()) return;
+
+    setIsSavingEdit(true);
+    try {
+      const updated = await playlistsApi.updatePlaylist(editingPlaylist.id, {
+        title: editTitle.trim(),
+        description: editDescription.trim() || undefined,
+        isPublic: editIsPublic,
+      });
+      setCloudPlaylists((prev) =>
+        prev.map((pl) => (pl.id === updated.id ? { ...pl, ...updated } : pl)),
+      );
+      addToast({
+        type: 'success',
+        message: `Updated playlist "${updated.title}".`,
+      });
+      setEditingPlaylist(null);
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        message: err?.message || 'Failed to update playlist.',
+      });
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
+
+  const handleTogglePlaylistVisibility = async (playlist: PlaylistDto) => {
+    try {
+      const updated = await playlistsApi.updatePlaylist(playlist.id, {
+        isPublic: !playlist.isPublic,
+      });
+      setCloudPlaylists((prev) =>
+        prev.map((pl) =>
+          pl.id === updated.id ? { ...pl, ...updated, isPublic: updated.isPublic } : pl,
+        ),
+      );
+      addToast({
+        type: 'success',
+        message: `"${updated.title}" is now ${updated.isPublic ? 'Public' : 'Private'}.`,
+      });
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        message: err?.message || 'Failed to update playlist visibility.',
+      });
+    }
+  };
+
+  const handleConfirmDeletePlaylist = async () => {
+    if (!deletingPlaylist) return;
+    setIsDeleting(true);
+    try {
+      await playlistsApi.deletePlaylist(deletingPlaylist.id);
+      setCloudPlaylists((prev) => prev.filter((pl) => pl.id !== deletingPlaylist.id));
+      addToast({
+        type: 'success',
+        message: `Deleted playlist "${deletingPlaylist.title}".`,
+      });
+      setDeletingPlaylist(null);
+    } catch (err: any) {
+      addToast({
+        type: 'error',
+        message: err?.message || 'Failed to delete playlist.',
+      });
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
+  const recentAsPlayable = recentItems.map(toPlayableHistoryTrack);
+
   return (
-    <div className="space-y-6 animate-in fade-in duration-200 min-w-0 pb-12">
+    <div className="space-y-5 animate-in fade-in duration-200 min-w-0 pb-6">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0">
-        <div>
+        <div className="min-w-0">
           <h1
             className="text-2xl sm:text-3xl font-bold font-editorial-display tracking-tight"
             style={{ color: 'var(--text-primary)' }}
@@ -128,7 +308,7 @@ export const LibraryPage: FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2 self-start sm:self-auto">
+        <div className="flex items-center gap-2 self-start sm:self-auto shrink-0">
           <button
             type="button"
             data-testid="library-import-m3u-btn"
@@ -142,14 +322,6 @@ export const LibraryPage: FC = () => {
           >
             <FileUp className="w-3.5 h-3.5" />
             <span>Import Playlist</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setIsCreateModalOpen(true)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold theme-btn-primary"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>New Playlist</span>
           </button>
         </div>
       </div>
@@ -165,7 +337,7 @@ export const LibraryPage: FC = () => {
             setActiveTab('liked');
           }
         }}
-        className="rounded-[20px] p-5 sm:p-6 flex items-center justify-between gap-4 cursor-pointer transition-transform hover:-translate-y-0.5"
+        className="rounded-[20px] p-4 sm:p-5 flex items-center justify-between gap-4 cursor-pointer transition-transform hover:-translate-y-0.5"
         style={{
           background: 'var(--gradient-dusty-rose)',
           border: 'var(--border-width) solid var(--border-strong)',
@@ -173,7 +345,7 @@ export const LibraryPage: FC = () => {
         }}
       >
         <div className="flex items-center gap-3.5 min-w-0">
-          <div className="w-12 h-12 rounded-2xl bg-black/15 border border-white/30 flex items-center justify-center text-white shrink-0">
+          <div className="w-11 h-11 rounded-2xl bg-black/15 border border-white/30 flex items-center justify-center text-white shrink-0">
             <Heart className="w-5 h-5 fill-current" />
           </div>
           <div className="min-w-0">
@@ -197,15 +369,20 @@ export const LibraryPage: FC = () => {
         {[
           { id: 'playlists' as LibraryTab, label: 'Playlists', count: cloudPlaylists.length },
           { id: 'liked' as LibraryTab, label: 'Liked Songs', count: favoriteIds.length },
-          { id: 'recent' as LibraryTab, label: 'Recently Played' },
+          {
+            id: 'recent' as LibraryTab,
+            label: 'Recently Played',
+            count: recentItems.length > 0 ? recentItems.length : undefined,
+          },
         ].map((tab) => {
           const isSelected = activeTab === tab.id;
           return (
             <button
               key={tab.id}
               type="button"
+              data-testid={`library-tab-${tab.id}`}
               onClick={() => setActiveTab(tab.id)}
-              className="px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5"
+              className="px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 shrink-0"
               style={{
                 backgroundColor: isSelected ? 'var(--button-primary-bg)' : 'var(--bg-surface)',
                 color: isSelected ? 'var(--button-primary-text)' : 'var(--text-secondary)',
@@ -224,98 +401,82 @@ export const LibraryPage: FC = () => {
       {/* TAB CONTENT: Playlists */}
       {activeTab === 'playlists' && (
         <section className="space-y-3 min-w-0">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <h2
+              className="text-sm font-semibold tracking-tight truncate"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              Playlists
+            </h2>
             <button
               type="button"
+              data-testid="library-new-playlist-btn"
               onClick={() => setIsCreateModalOpen(true)}
-              className="p-4 rounded-[18px] border border-dashed flex flex-col items-center justify-center gap-2 text-center group transition-colors min-h-[118px]"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                borderColor: 'var(--border-default)',
-              }}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-semibold theme-btn-primary shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>New</span>
+            </button>
+          </div>
+
+          {isLoading ? (
+            <div
+              className="py-10 flex items-center justify-center gap-2 text-xs"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <Loader2 className="w-5 h-5 animate-spin" style={{ color: 'var(--accent)' }} />
+              <span>Loading playlists...</span>
+            </div>
+          ) : cloudPlaylists.length === 0 ? (
+            <div
+              data-testid="library-playlists-empty"
+              className="theme-card-soft p-8 text-center max-w-md mx-auto space-y-3"
             >
               <div
-                className="w-9 h-9 rounded-full flex items-center justify-center"
+                className="w-12 h-12 rounded-2xl flex items-center justify-center mx-auto"
                 style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
               >
-                <Plus className="w-4 h-4" />
+                <ListMusic className="w-6 h-6" />
               </div>
               <div>
-                <span className="text-xs font-semibold block" style={{ color: 'var(--text-primary)' }}>
-                  Create Cloud Playlist
-                </span>
-                <span className="text-[11px] mt-0.5 block" style={{ color: 'var(--text-muted)' }}>
-                  Sync across rooms and devices
-                </span>
+                <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  No playlists yet
+                </h3>
+                <p className="text-xs font-editorial-serif mt-1" style={{ color: 'var(--text-secondary)' }}>
+                  Create a cloud playlist or import one to start organizing your tracks.
+                </p>
               </div>
-            </button>
-
-            {isLoading ? (
-              <div className="col-span-full py-12 flex items-center justify-center gap-2 text-xs" style={{ color: 'var(--text-muted)' }}>
-                <Loader2 className="w-5 h-5 animate-spin" style={{ color: 'var(--accent)' }} />
-                <span>Loading playlists...</span>
-              </div>
-            ) : (
-              cloudPlaylists.map((pl) => (
-                <Link
-                  key={pl.id}
-                  to={`/playlist/${pl.id}`}
-                  className="theme-card-soft p-4 flex flex-col justify-between gap-3 group transition-transform hover:-translate-y-0.5 min-h-[118px]"
-                >
-                  <div className="flex items-start justify-between">
-                    <div
-                      className="w-11 h-11 rounded-xl overflow-hidden flex items-center justify-center border"
-                      style={{
-                        backgroundColor: 'var(--accent-soft)',
-                        borderColor: 'var(--border-default)',
-                        color: 'var(--accent)',
-                      }}
-                    >
-                      {pl.coverUrl ? (
-                        <img
-                          src={pl.coverUrl}
-                          alt={pl.title}
-                          loading="lazy"
-                          decoding="async"
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <ListMusic className="w-5 h-5" />
-                      )}
-                    </div>
-                    <span
-                      className="flex items-center gap-1 text-[10px] font-mono"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      {pl.isPublic ? (
-                        <>
-                          <Globe className="w-3 h-3" style={{ color: 'var(--jam-indicator)' }} />
-                          <span>Public</span>
-                        </>
-                      ) : (
-                        <>
-                          <Lock className="w-3 h-3" style={{ color: 'var(--accent)' }} />
-                          <span>Private</span>
-                        </>
-                      )}
-                    </span>
-                  </div>
-
-                  <div className="min-w-0">
-                    <h3
-                      className="text-sm font-semibold truncate"
-                      style={{ color: 'var(--text-primary)' }}
-                    >
-                      {pl.title}
-                    </h3>
-                    <p className="text-xs mt-0.5 truncate" style={{ color: 'var(--text-muted)' }}>
-                      {pl.items?.length || 0} tracks • {new Date(pl.createdAt).toLocaleDateString()}
-                    </p>
-                  </div>
-                </Link>
-              ))
-            )}
-          </div>
+            </div>
+          ) : (
+            <div
+              data-testid="library-playlists-list"
+              className="flex flex-col gap-2 min-w-0"
+            >
+              {cloudPlaylists.map((pl) => {
+                const canManage = Boolean(
+                  currentUser && (pl.userId === currentUser.id || currentUser.globalRole === 'admin'),
+                );
+                return (
+                  <PlaylistRow
+                    key={pl.id}
+                    playlist={pl}
+                    canManage={canManage}
+                    isPlayingLoading={quickPlayingPlaylistId === pl.id}
+                    isMenuOpen={openMenuPlaylistId === pl.id}
+                    onToggleMenu={(id) =>
+                      setOpenMenuPlaylistId((curr) => (curr === id ? null : id))
+                    }
+                    onCloseMenu={() => setOpenMenuPlaylistId(null)}
+                    onOpen={(target) => navigate(`/playlist/${target.id}`)}
+                    onQuickPlay={(target) => void handleQuickPlayPlaylist(target)}
+                    onEdit={handleOpenEditModal}
+                    onToggleVisibility={(target) => void handleTogglePlaylistVisibility(target)}
+                    onDelete={(target) => setDeletingPlaylist(target)}
+                  />
+                );
+              })}
+            </div>
+          )}
         </section>
       )}
 
@@ -430,22 +591,149 @@ export const LibraryPage: FC = () => {
 
       {/* TAB CONTENT: Recently Played */}
       {activeTab === 'recent' && (
-        <div className="theme-card-soft p-8 text-center max-w-md mx-auto space-y-3">
+        isRecentLoading && !hasLoadedRecent ? (
           <div
-            className="w-12 h-12 rounded-2xl flex items-center justify-center mx-auto"
-            style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+            className="py-10 flex items-center justify-center gap-2 text-xs"
+            style={{ color: 'var(--text-muted)' }}
           >
-            <Clock className="w-6 h-6" />
+            <Loader2 className="w-5 h-5 animate-spin" style={{ color: 'var(--accent)' }} />
+            <span>Loading listening history...</span>
           </div>
-          <div>
-            <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-              Recently played will appear here
-            </h3>
-            <p className="text-xs font-editorial-serif mt-1" style={{ color: 'var(--text-secondary)' }}>
-              Listen to songs across Twin sessions and discover tracks to populate your history.
-            </p>
+        ) : recentItems.length > 0 ? (
+          <div
+            data-testid="recently-played-list"
+            className="flex flex-col gap-2 min-w-0"
+          >
+            {recentItems.map((item) => {
+              const playable = toPlayableHistoryTrack(item);
+              const isCurrent =
+                (item.trackId && (activeTrack?.trackId === item.trackId || activeTrack?.id === item.trackId)) ||
+                (item.canonicalTrackId && activeTrack?.canonicalTrackId === item.canonicalTrackId);
+              const isPlayingThis = Boolean(isCurrent && playbackState === 'playing');
+              const playedLabel = formatPlayedAt(item.playedAt);
+
+              return (
+                <div
+                  key={item.id}
+                  role="button"
+                  tabIndex={0}
+                  data-testid={`recent-track-row-${item.trackId || item.id}`}
+                  onClick={() => {
+                    if (isCurrent) togglePlayPause();
+                    else void playbackService.playTrack(playable, navigate, recentAsPlayable);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      if (isCurrent) togglePlayPause();
+                      else void playbackService.playTrack(playable, navigate, recentAsPlayable);
+                    }
+                  }}
+                  className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-2xl cursor-pointer transition-colors hover:bg-[var(--bg-active)] min-w-0"
+                  style={{
+                    backgroundColor: isCurrent ? 'var(--bg-active)' : 'var(--bg-surface)',
+                    border: 'var(--border-width) solid var(--border-default)',
+                  }}
+                >
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <div
+                      className="relative w-11 h-11 aspect-square rounded-lg overflow-hidden shrink-0 flex items-center justify-center"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        border: '1px solid var(--border-default)',
+                      }}
+                    >
+                      {item.coverUrl ? (
+                        <img
+                          src={item.coverUrl}
+                          alt={item.title}
+                          loading="lazy"
+                          decoding="async"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <Music2 className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+                      )}
+                      {isCurrent && (
+                        <div className="absolute inset-0 flex items-center justify-center bg-black/50 text-white">
+                          {isPlayingThis ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <div
+                        className="text-sm font-semibold truncate"
+                        style={{ color: isCurrent ? 'var(--accent)' : 'var(--text-primary)' }}
+                      >
+                        {item.title}
+                      </div>
+                      <div className="flex items-center gap-1.5 text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
+                        <span className="truncate">{item.artistName || 'Unknown Artist'}</span>
+                        {playedLabel && (
+                          <span className="shrink-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            • {playedLabel}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {item.sourceMode === 'twin' && (
+                      <span
+                        className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border"
+                        style={{
+                          backgroundColor: 'var(--bg-elevated)',
+                          borderColor: 'var(--border-default)',
+                          color: 'var(--text-muted)',
+                        }}
+                      >
+                        <Radio className="w-2.5 h-2.5" style={{ color: 'var(--jam-indicator)' }} />
+                        <span>Twin</span>
+                      </span>
+                    )}
+                    <span className="text-xs font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                      {formatDuration(item.durationMs)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void playbackService.addToQueue(playable);
+                      }}
+                      className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-[var(--bg-elevated)]"
+                      style={{ color: 'var(--text-secondary)' }}
+                      aria-label={`Add ${item.title} to queue`}
+                    >
+                      <Plus className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
-        </div>
+        ) : (
+          <div
+            data-testid="recently-played-empty"
+            className="theme-card-soft p-8 text-center max-w-md mx-auto space-y-3"
+          >
+            <div
+              className="w-12 h-12 rounded-2xl flex items-center justify-center mx-auto"
+              style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+            >
+              <Clock className="w-6 h-6" />
+            </div>
+            <div>
+              <h3 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                No recently played tracks yet
+              </h3>
+              <p className="text-xs font-editorial-serif mt-1" style={{ color: 'var(--text-secondary)' }}>
+                Tracks you play in Personal Listening or Twin sessions will appear here automatically.
+              </p>
+            </div>
+          </div>
+        )
       )}
 
       {/* Create Playlist Modal */}
@@ -525,6 +813,120 @@ export const LibraryPage: FC = () => {
             </button>
           </div>
         </form>
+      </Modal>
+
+      {/* Edit Playlist Modal */}
+      <Modal
+        isOpen={Boolean(editingPlaylist)}
+        onClose={() => setEditingPlaylist(null)}
+        title="Edit Playlist"
+        size="md"
+      >
+        <form onSubmit={handleSaveEditPlaylist} className="space-y-4">
+          <div>
+            <label className="text-xs font-semibold block mb-1.5" style={{ color: 'var(--text-primary)' }}>
+              Playlist Name
+            </label>
+            <input
+              type="text"
+              value={editTitle}
+              onChange={(e) => setEditTitle(e.target.value)}
+              className="w-full h-10 px-3 rounded-xl text-sm theme-input"
+              required
+            />
+          </div>
+
+          <div>
+            <label className="text-xs font-semibold block mb-1.5" style={{ color: 'var(--text-primary)' }}>
+              Description (optional)
+            </label>
+            <textarea
+              value={editDescription}
+              onChange={(e) => setEditDescription(e.target.value)}
+              rows={3}
+              className="w-full p-3 rounded-xl text-xs theme-input resize-none"
+            />
+          </div>
+
+          <div className="flex items-center gap-2 pt-1">
+            <input
+              type="checkbox"
+              id="editIsPublic"
+              checked={editIsPublic}
+              onChange={(e) => setEditIsPublic(e.target.checked)}
+              className="rounded w-4 h-4"
+            />
+            <label
+              htmlFor="editIsPublic"
+              className="text-xs cursor-pointer select-none"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              Make playlist public
+            </label>
+          </div>
+
+          <div
+            className="flex items-center justify-end gap-2.5 pt-3 border-t"
+            style={{ borderColor: 'var(--border-default)' }}
+          >
+            <button
+              type="button"
+              onClick={() => setEditingPlaylist(null)}
+              className="px-4 py-2 rounded-full text-xs font-semibold"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                border: 'var(--border-width) solid var(--border-default)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={isSavingEdit || !editTitle.trim()}
+              className="px-4 py-2 rounded-full text-xs font-semibold theme-btn-primary disabled:opacity-50"
+            >
+              {isSavingEdit ? 'Saving...' : 'Save Changes'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Delete Playlist Confirmation Modal */}
+      <Modal
+        isOpen={Boolean(deletingPlaylist)}
+        onClose={() => setDeletingPlaylist(null)}
+        title="Delete Playlist?"
+        description={
+          deletingPlaylist
+            ? `Permanently delete "${deletingPlaylist.title}"? Tracks remain in the catalog.`
+            : undefined
+        }
+        size="sm"
+      >
+        <div className="flex justify-end gap-2 pt-2">
+          <button
+            type="button"
+            onClick={() => setDeletingPlaylist(null)}
+            className="px-4 py-2 rounded-full text-xs font-semibold"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              border: 'var(--border-width) solid var(--border-default)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={isDeleting}
+            onClick={() => void handleConfirmDeletePlaylist()}
+            className="px-4 py-2 rounded-full text-xs font-semibold disabled:opacity-50"
+            style={{ backgroundColor: 'var(--danger)', color: '#FFFFFF' }}
+          >
+            {isDeleting ? 'Deleting...' : 'Delete'}
+          </button>
+        </div>
       </Modal>
 
       <M3uImportModal
