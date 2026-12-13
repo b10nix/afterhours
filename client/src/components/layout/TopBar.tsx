@@ -44,11 +44,11 @@ export const TopBar: FC = () => {
       style={{ borderColor: 'var(--border-default)' }}
     >
       <div className="h-14 md:h-16 max-w-7xl mx-auto px-3.5 sm:px-6 flex items-center justify-between gap-3">
-        {/* Left: Brand Logo & Wordmark */}
+        {/* Left: Brand Wordmark */}
         <Link
           to="/discover"
           onClick={handleDismissOverlays}
-          className="group shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] rounded-full"
+          className="group shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] rounded-lg px-0.5 py-0.5"
         >
           <span className="md:hidden">
             <BrandMark size="sm" />

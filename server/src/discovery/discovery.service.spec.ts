@@ -238,5 +238,9 @@ describe('DiscoveryService (Custom Curated Discovery)', () => {
 
     const albSecondTracks = await service.getAlbumTracklist({ customAlbumId: 'alb-second' });
     expect(albSecondTracks.tracks.map((t) => t.id)).toEqual([t2, t1]);
+
+    const adminConfig = await service.getAdminConfig();
+    expect(adminConfig.resolvedTracks?.[t1]?.title).toBe('First Track');
+    expect(adminConfig.resolvedTracks?.[t2]?.title).toBe('Second Track');
   });
 });

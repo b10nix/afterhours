@@ -454,4 +454,61 @@ describe('AdminMusicSourcesSection — Unified Sources Page & Secret Hygiene', (
     await flush(15);
     expect(updatePolicySpy).toHaveBeenCalledTimes(2);
   });
+
+  it('does not fabricate Healthy status when provider health is unknown/unverified and hides credential controls on Vault', async () => {
+    vi.spyOn(adminMusicSourcesApi, 'getOverview').mockResolvedValue({
+      policy: { vaultEnabled: true, deezerEnabled: true, soundcloudEnabled: false, youtubeMode: 'off' },
+      version: 1,
+      updatedAt: '2026-12-13T10:00:00Z',
+      sources: [
+        {
+          id: 'vault',
+          name: 'Telegram Vault',
+          enabled: true,
+          mode: 'on',
+          supportsSearch: true,
+          supportsPlayback: true,
+          credentialRequired: false,
+          credentialConfigured: true,
+          credentialStatus: 'connected',
+        },
+        {
+          id: 'deezer',
+          name: 'Deezer',
+          enabled: true,
+          mode: 'on',
+          supportsSearch: true,
+          supportsPlayback: true,
+          credentialRequired: false,
+          credentialConfigured: false,
+          credentialStatus: 'not_configured',
+          lastVerification: null,
+        },
+      ],
+    });
+    vi.spyOn(adminOpsApi, 'getCookies').mockResolvedValue({
+      checkedAt: '2026-12-13T10:00:00Z',
+      providers: [
+        {
+          provider: 'soundcloud',
+          status: 'unknown',
+          source: 'none',
+          isConfigured: false,
+          hasBackup: false,
+        } as any,
+      ],
+    });
+
+    act(() => {
+      root.render(<AdminMusicSourcesSection hideSectionHeader />);
+    });
+    await flush(15);
+
+    expect(byTestId('source-policy-vault-strip').textContent).not.toContain('ARL');
+    expect(byTestId('source-policy-vault-strip').textContent).not.toContain('Cookies');
+    expect(byTestId('source-card-deezer').textContent).toContain('Not Checked');
+    expect(byTestId('source-card-deezer').textContent).not.toContain('Public CatalogHealthy');
+    expect(byTestId('source-card-soundcloud').textContent).toContain('Unknown');
+    expect(byTestId('source-card-soundcloud').textContent).not.toContain('Healthy');
+  });
 });

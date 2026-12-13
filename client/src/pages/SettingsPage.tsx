@@ -308,11 +308,11 @@ export const SettingsSheet: FC<SettingsSheetProps> = ({ isOpen, onClose }) => {
           aria-modal="true"
           aria-label="Settings"
           onClick={(e) => e.stopPropagation()}
-          className="w-full h-[100dvh] md:h-auto md:max-h-[88dvh] md:max-w-lg md:rounded-[24px] flex flex-col overflow-hidden min-w-0"
+          className="w-full h-[100dvh] md:h-auto md:max-h-[88dvh] md:max-w-lg md:rounded-2xl flex flex-col overflow-hidden min-w-0"
           style={{
             backgroundColor: 'var(--bg-canvas)',
             color: 'var(--text-primary)',
-            border: 'var(--border-width) solid var(--border-strong)',
+            border: '1px solid var(--border-default)',
             boxShadow: 'var(--modal-shadow)',
           }}
         >

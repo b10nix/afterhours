@@ -114,9 +114,17 @@ export const useUiStore = create<UiState>((set, get) => ({
   showToast: (
     message: string,
     type: ToastType = 'info',
-    durationMs: number = 3500,
+    durationMs?: number,
     action?: ToastAction,
   ) => {
+    const resolvedDuration =
+      typeof durationMs === 'number'
+        ? durationMs
+        : action
+          ? 3500
+          : type === 'error'
+            ? 3000
+            : 2000;
     const now = Date.now();
     const dedupKey = `${type}:${message}`;
     if (dedupKey === lastToastKey && now - lastToastAtMs < TOAST_DEDUP_WINDOW_MS) {
@@ -134,7 +142,7 @@ export const useUiStore = create<UiState>((set, get) => ({
     toastTimer = setTimeout(() => {
       set({ toast: null });
       toastTimer = null;
-    }, durationMs);
+    }, resolvedDuration);
   },
   addToast: (toast: {
     message: string;

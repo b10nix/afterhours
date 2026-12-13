@@ -525,4 +525,36 @@ describe('AdminPage — 5 Core Tabs, Legacy Routes, Single Header, Overview & Li
     await flush(15);
     expect(forceStopSpy).toHaveBeenCalledWith(4512, expect.any(String));
   });
+
+  it('keeps five main Admin tabs in a single non-wrapping horizontal strip and omits fake durations in Lyrics UI', async () => {
+    vi.spyOn(adminApi, 'listLyricsCatalog').mockResolvedValue({
+      items: [
+        {
+          trackId: 'tr-nodur',
+          title: 'Ambient Silence',
+          artistName: 'Test Artist',
+          format: 'plain',
+          isAdminOverride: false,
+          durationMs: 0,
+          coverUrl: null,
+        } as any,
+      ],
+      total: 1,
+      page: 1,
+      limit: 12,
+      totalPages: 1,
+    });
+
+    await renderAdmin('/admin?tab=catalog&sub=lyrics');
+
+    const tabStrip = byTestId('admin-core-tabs');
+    expect(tabStrip.className).toContain('flex-nowrap');
+    expect(tabStrip.className).toContain('overflow-x-auto');
+    expect(tabStrip.className).not.toContain('flex-wrap');
+    expect(byTestId('admin-page').className).toContain('overflow-x-hidden');
+
+    const lyricsSection = byTestId('admin-lyrics-section');
+    expect(lyricsSection.textContent).toContain('Ambient Silence');
+    expect(lyricsSection.textContent).not.toContain('03:00');
+  });
 });

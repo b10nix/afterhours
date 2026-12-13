@@ -8,7 +8,6 @@ import {
   Lock,
   Radio,
   RefreshCw,
-  Sparkles,
   Users,
   X,
 } from 'lucide-react';
@@ -324,10 +323,10 @@ export const TwinModal: React.FC<TwinModalProps> = ({ isOpen, onClose }) => {
         aria-labelledby="twin-modal-heading"
         data-testid="twin-session-modal"
         onClick={(e) => e.stopPropagation()}
-        className="w-full sm:max-w-md rounded-t-[24px] sm:rounded-[24px] p-5 space-y-4 max-h-[88vh] overflow-y-auto"
+        className="w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl p-5 space-y-4 max-h-[88vh] overflow-y-auto"
         style={{
           backgroundColor: 'var(--bg-surface)',
-          border: 'var(--border-width) solid var(--border-strong)',
+          border: '1px solid var(--border-default)',
           boxShadow: 'var(--modal-shadow)',
           color: 'var(--text-primary)',
         }}
@@ -596,10 +595,6 @@ export const TwinModal: React.FC<TwinModalProps> = ({ isOpen, onClose }) => {
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
                       <span>Phrase Vibe</span>
-                      <span className="inline-flex items-center gap-1 font-normal normal-case" style={{ color: 'var(--text-muted)' }}>
-                        <Sparkles className="w-3 h-3" />
-                        No random suffixes
-                      </span>
                     </div>
                     <div className="flex flex-wrap gap-1.5">
                       {TWIN_THEME_OPTIONS.map((t) => {

@@ -63,9 +63,10 @@ import { LyricsDto } from '../types/api.types';
 const MAX_UPLOAD_BYTES = 256 * 1024;
 const ALLOWED_EXT_RE = /\.(lrc|elrc|txt)$/i;
 
-function formatDurationMs(ms?: number | null): string {
-  if (!ms || ms <= 0) return '03:00';
+function formatOptionalDurationMs(ms?: number | null): string | null {
+  if (!ms || ms <= 0) return null;
   const totalSec = Math.floor(ms / 1000);
+  if (totalSec <= 0) return null;
   const min = Math.floor(totalSec / 60);
   const sec = totalSec % 60;
   return `${min.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
@@ -551,16 +552,16 @@ export const AdminPage: React.FC = () => {
   return (
     <div
       data-testid="admin-page"
-      className="max-w-6xl mx-auto space-y-4 min-w-0 animate-in fade-in duration-200"
+      className="max-w-6xl w-full mx-auto space-y-4 min-w-0 overflow-x-hidden animate-in fade-in duration-200"
       style={{ paddingBottom: 'calc(5rem + env(safe-area-inset-bottom, 0px))' }}
     >
       {/* Single Sticky Admin Header + 5 Core Tabs + Contextual Sub-Tabs */}
       <header
         data-testid="admin-header"
-        className="sticky top-0 z-20 -mx-1 px-1 pt-0.5 pb-2 space-y-2.5 backdrop-blur-md border-b min-w-0"
+        className="sticky top-0 z-20 pt-0.5 pb-2.5 space-y-2.5 backdrop-blur-md border-b min-w-0 max-w-full"
         style={{
           backgroundColor: 'color-mix(in srgb, var(--bg-primary) 92%, transparent)',
-          borderColor: 'var(--border-default)',
+          borderColor: 'var(--border-subtle)',
         }}
       >
         <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
@@ -626,12 +627,22 @@ export const AdminPage: React.FC = () => {
           </div>
         </div>
 
-        {/* Five Core Tabs */}
+        {/* Five Core Tabs — Single Horizontal Row */}
         <nav
           role="tablist"
           aria-label="Admin sections"
           data-testid="admin-core-tabs"
-          className="flex flex-wrap items-center gap-1.5 pb-0.5 min-w-0"
+          onKeyDown={(e) => {
+            if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+            const idx = ADMIN_CORE_TABS.findIndex((c) => c.id === activeTab);
+            if (idx === -1) return;
+            const nextIdx =
+              e.key === 'ArrowRight'
+                ? (idx + 1) % ADMIN_CORE_TABS.length
+                : (idx - 1 + ADMIN_CORE_TABS.length) % ADMIN_CORE_TABS.length;
+            selectCoreTab(ADMIN_CORE_TABS[nextIdx].id);
+          }}
+          className="flex flex-nowrap items-center gap-1.5 pb-0.5 max-w-full min-w-0 overflow-x-auto no-scrollbar"
         >
           {ADMIN_CORE_TABS.map((core) => {
             const isSelected = activeTab === core.id;
@@ -643,7 +654,7 @@ export const AdminPage: React.FC = () => {
                 aria-selected={isSelected}
                 data-testid={`admin-core-tab-${core.id}`}
                 onClick={() => selectCoreTab(core.id)}
-                className="min-h-[42px] sm:min-h-[44px] px-2.5 sm:px-3.5 rounded-xl text-[11px] sm:text-xs font-semibold border whitespace-nowrap shrink-0 transition-colors"
+                className="min-h-[40px] px-3 sm:px-3.5 rounded-xl text-xs font-semibold border whitespace-nowrap shrink-0 transition-colors"
                 style={
                   isSelected
                     ? {
@@ -670,7 +681,7 @@ export const AdminPage: React.FC = () => {
             role="tablist"
             aria-label={`${activeTabConfig.label} views`}
             data-testid="admin-sub-tabs"
-            className="flex flex-wrap items-center gap-1.5 pt-0.5 min-w-0"
+            className="flex flex-nowrap items-center gap-1.5 pt-0.5 max-w-full min-w-0 overflow-x-auto no-scrollbar"
           >
             {activeTabConfig.subTabs.map((subItem) => {
               const isSelected = activeSub === subItem.id;
@@ -682,7 +693,7 @@ export const AdminPage: React.FC = () => {
                   aria-selected={isSelected}
                   data-testid={`admin-sub-tab-${subItem.id}`}
                   onClick={() => selectSubTab(subItem.id)}
-                  className="min-h-[38px] sm:min-h-[40px] px-2.5 sm:px-3 rounded-lg text-[11px] font-medium border whitespace-nowrap shrink-0 transition-colors"
+                  className="min-h-[36px] px-2.5 sm:px-3 rounded-lg text-[11px] font-medium border whitespace-nowrap shrink-0 transition-colors"
                   style={
                     isSelected
                       ? {
@@ -814,9 +825,15 @@ export const AdminPage: React.FC = () => {
 
         {isLyricsView && (
             <div data-testid="admin-lyrics-section" className="space-y-4 min-w-0">
-              {/* Filter Bar */}
-              <div className="theme-card p-3.5 sm:p-4 space-y-3 min-w-0">
-                <div className="flex flex-col sm:flex-row gap-2.5 min-w-0">
+              {/* Compact Filter & Pagination Toolbar */}
+              <div
+                className="rounded-2xl p-3 sm:p-4 space-y-2.5 border min-w-0"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--border-default)',
+                }}
+              >
+                <div className="flex flex-col sm:flex-row gap-2 min-w-0">
                   <div className="relative flex-1 min-w-0">
                     <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2" style={{ color: 'var(--text-muted)' }} />
                     <input
@@ -827,61 +844,66 @@ export const AdminPage: React.FC = () => {
                         setSearch(e.target.value);
                         setPage(1);
                       }}
-                      placeholder="Search tracks by title, artist, or ID..."
-                      className="w-full min-w-0 pl-9 pr-3 py-2.5 min-h-[44px] rounded-xl text-xs sm:text-sm theme-input"
+                      placeholder="Search tracks or artists..."
+                      className="w-full min-w-0 pl-9 pr-3 py-2 min-h-[40px] rounded-xl text-xs sm:text-sm theme-input"
                     />
                   </div>
 
-                  <select
-                    aria-label="Filter by lyrics format"
-                    value={formatFilter}
-                    onChange={(e) => {
-                      setFormatFilter(e.target.value as any);
-                      setPage(1);
-                    }}
-                    className="w-full sm:w-auto px-3 py-2 min-h-[44px] rounded-xl text-xs theme-input"
-                  >
-                    <option value="all">All Formats</option>
-                    <option value="enhanced">Enhanced LRC</option>
-                    <option value="standard">Standard LRC</option>
-                    <option value="plain">Plain Lyrics</option>
-                    <option value="unavailable">Unavailable</option>
-                  </select>
+                  <div className="grid grid-cols-2 sm:flex gap-2 shrink-0">
+                    <select
+                      aria-label="Filter by lyrics format"
+                      value={formatFilter}
+                      onChange={(e) => {
+                        setFormatFilter(e.target.value as any);
+                        setPage(1);
+                      }}
+                      className="w-full sm:w-auto px-3 py-2 min-h-[40px] rounded-xl text-xs theme-input"
+                    >
+                      <option value="all">All Formats</option>
+                      <option value="enhanced">Enhanced LRC</option>
+                      <option value="standard">Standard LRC</option>
+                      <option value="plain">Plain Lyrics</option>
+                      <option value="unavailable">Unavailable</option>
+                    </select>
 
-                  <select
-                    aria-label="Filter by availability"
-                    value={availabilityFilter}
-                    onChange={(e) => {
-                      setAvailabilityFilter(e.target.value as any);
-                      setPage(1);
-                    }}
-                    className="w-full sm:w-auto px-3 py-2 min-h-[44px] rounded-xl text-xs theme-input"
-                  >
-                    <option value="all">All Sources</option>
-                    <option value="admin_override">Admin Curated</option>
-                    <option value="available">Has Lyrics</option>
-                    <option value="missing">Missing Lyrics</option>
-                  </select>
+                    <select
+                      aria-label="Filter by availability"
+                      value={availabilityFilter}
+                      onChange={(e) => {
+                        setAvailabilityFilter(e.target.value as any);
+                        setPage(1);
+                      }}
+                      className="w-full sm:w-auto px-3 py-2 min-h-[40px] rounded-xl text-xs theme-input"
+                    >
+                      <option value="all">All Sources</option>
+                      <option value="admin_override">Admin Curated</option>
+                      <option value="available">Has Lyrics</option>
+                      <option value="missing">Missing</option>
+                    </select>
+                  </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  <span className="tabular-nums">{catalogTotal} matching track{catalogTotal === 1 ? '' : 's'}</span>
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t text-[11px]"
+                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                >
+                  <span className="tabular-nums">{catalogTotal} track{catalogTotal === 1 ? '' : 's'}</span>
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
                       disabled={page <= 1 || catalogLoading}
                       onClick={() => setPage((p) => Math.max(1, p - 1))}
-                      className="min-h-[36px] px-3 py-1 rounded-full border disabled:opacity-40"
+                      className="min-h-[32px] px-2.5 py-1 rounded-lg border disabled:opacity-40"
                       style={{ borderColor: 'var(--border-default)' }}
                     >
                       Prev
                     </button>
-                    <span className="tabular-nums">Page {page} / {catalogTotalPages}</span>
+                    <span className="tabular-nums">{page} / {catalogTotalPages}</span>
                     <button
                       type="button"
                       disabled={page >= catalogTotalPages || catalogLoading}
                       onClick={() => setPage((p) => p + 1)}
-                      className="min-h-[36px] px-3 py-1 rounded-full border disabled:opacity-40"
+                      className="min-h-[32px] px-2.5 py-1 rounded-lg border disabled:opacity-40"
                       style={{ borderColor: 'var(--border-default)' }}
                     >
                       Next
@@ -891,110 +913,125 @@ export const AdminPage: React.FC = () => {
               </div>
 
               {/* Main Workspace Grid: Catalog List + Track Inspector/Editor */}
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 min-w-0">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-w-0">
                 {/* Catalog List */}
-                <div className="lg:col-span-5 theme-card p-3 space-y-1.5 min-w-0">
+                <div
+                  className="lg:col-span-5 rounded-2xl border overflow-hidden min-w-0"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-default)',
+                  }}
+                >
                   {catalogLoading ? (
-                    <div className="py-12 flex items-center justify-center gap-2 text-xs" style={{ color: 'var(--text-secondary)' }}>
+                    <div className="py-10 flex items-center justify-center gap-2 text-xs" style={{ color: 'var(--text-secondary)' }}>
                       <Loader2 className="w-4 h-4 animate-spin" style={{ color: 'var(--accent)' }} />
                       <span>Loading catalog...</span>
                     </div>
                   ) : catalogItems.length === 0 ? (
-                    <div className="py-12 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-                      No catalog tracks match your filters.
+                    <div className="py-10 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+                      No tracks match your filters.
                     </div>
                   ) : (
-                    catalogItems.map((item) => {
-                      const isSelected = selectedTrackId === item.trackId;
-                      return (
-                        <button
-                          key={item.trackId}
-                          type="button"
-                          data-testid={`admin-track-row-${item.trackId}`}
-                          onClick={() => void loadTrackDetail(item.trackId)}
-                          className="w-full text-left flex items-center justify-between gap-2.5 p-2.5 rounded-xl transition-colors border"
-                          style={{
-                            backgroundColor: isSelected ? 'var(--bg-active)' : 'transparent',
-                            borderColor: isSelected ? 'var(--accent)' : 'transparent',
-                          }}
-                        >
-                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                            <div
-                              className="w-10 h-10 rounded-lg overflow-hidden shrink-0 flex items-center justify-center border"
-                              style={{
-                                backgroundColor: 'var(--bg-elevated)',
-                                borderColor: 'var(--border-default)',
-                              }}
-                            >
-                              {item.coverUrl ? (
-                                <img src={item.coverUrl} alt={item.title} className="w-full h-full object-cover" />
-                              ) : (
-                                <Music2 className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-                              )}
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5 min-w-0">
-                                <span className="text-xs font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
-                                  {item.title}
-                                </span>
-                                {item.isAdminOverride && (
-                                  <span
-                                    className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase shrink-0"
-                                    style={{
-                                      backgroundColor: 'var(--accent-soft)',
-                                      color: 'var(--accent)',
-                                    }}
-                                  >
-                                    Admin
-                                  </span>
+                    <div>
+                      {catalogItems.map((item) => {
+                        const isSelected = selectedTrackId === item.trackId;
+                        const itemDuration = formatOptionalDurationMs(item.durationMs);
+                        return (
+                          <button
+                            key={item.trackId}
+                            type="button"
+                            data-testid={`admin-track-row-${item.trackId}`}
+                            onClick={() => void loadTrackDetail(item.trackId)}
+                            className="w-full text-left flex items-center justify-between gap-2.5 px-3.5 py-2.5 transition-colors border-b"
+                            style={{
+                              backgroundColor: isSelected ? 'var(--bg-active)' : 'transparent',
+                              borderColor: 'var(--border-subtle)',
+                            }}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                              <div
+                                className="w-10 h-10 rounded-lg overflow-hidden shrink-0 flex items-center justify-center"
+                                style={{ backgroundColor: 'var(--bg-elevated)' }}
+                              >
+                                {item.coverUrl ? (
+                                  <img src={item.coverUrl} alt={item.title} className="w-full h-full object-cover" />
+                                ) : (
+                                  <Music2 className="w-4 h-4" style={{ color: 'var(--accent)' }} />
                                 )}
                               </div>
-                              <p className="text-[11px] truncate" style={{ color: 'var(--text-secondary)' }}>
-                                {item.artistName}
-                              </p>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="text-xs font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                                    {item.title}
+                                  </span>
+                                  {item.isAdminOverride && (
+                                    <span
+                                      className="px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase shrink-0"
+                                      style={{
+                                        backgroundColor: 'var(--accent-soft)',
+                                        color: 'var(--accent)',
+                                      }}
+                                    >
+                                      Curated
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[11px] truncate" style={{ color: 'var(--text-secondary)' }}>
+                                  {item.artistName}
+                                </p>
+                              </div>
                             </div>
-                          </div>
 
-                          <div className="flex flex-col items-end gap-1 shrink-0">
-                            <LyricsAvailabilityBadge format={item.format} compact />
-                            <span className="text-[10px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                              {formatDurationMs(item.durationMs)}
-                            </span>
-                          </div>
-                        </button>
-                      );
-                    })
+                            <div className="flex flex-col items-end gap-1 shrink-0">
+                              <LyricsAvailabilityBadge format={item.format} compact />
+                              {itemDuration && (
+                                <span className="text-[10px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                                  {itemDuration}
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
 
                 {/* Selected Track Inspector & Editor */}
                 <div className="lg:col-span-7 space-y-4 min-w-0">
                   {detailLoading ? (
-                    <div className="theme-card p-10 flex items-center justify-center gap-2 text-xs" style={{ color: 'var(--text-secondary)' }}>
+                    <div
+                      className="rounded-2xl border p-8 flex items-center justify-center gap-2 text-xs"
+                      style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)', color: 'var(--text-secondary)' }}
+                    >
                       <Loader2 className="w-4 h-4 animate-spin" style={{ color: 'var(--accent)' }} />
-                      <span>Loading track lyrics detail...</span>
+                      <span>Loading track lyrics...</span>
                     </div>
                   ) : !detail ? (
-                    <div className="theme-card p-10 text-center space-y-2">
-                      <FileText className="w-8 h-8 mx-auto opacity-50" style={{ color: 'var(--text-muted)' }} />
-                      <p className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    <div
+                      className="rounded-2xl border p-6 text-center space-y-1.5"
+                      style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
+                    >
+                      <FileText className="w-6 h-6 mx-auto opacity-50" style={{ color: 'var(--text-muted)' }} />
+                      <p className="text-sm font-medium" style={{ color: 'var(--text-primary)' }}>
                         Select a track to manage lyrics
                       </p>
-                      <p className="text-xs font-editorial-serif" style={{ color: 'var(--text-secondary)' }}>
-                        Choose any catalog track to inspect cached lyrics, paste or upload Enhanced LRC, preview synchronization, or manage overrides.
+                      <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                        Inspect cached lyrics, upload LRC/ELRC, preview sync, or manage overrides.
                       </p>
                     </div>
                   ) : (
-                    <div data-testid="admin-track-detail" className="theme-card p-4 sm:p-5 space-y-4 min-w-0">
+                    <div
+                      data-testid="admin-track-detail"
+                      className="rounded-2xl border p-4 space-y-4 min-w-0"
+                      style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
+                    >
                       {/* Track Header */}
-                      <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b" style={{ borderColor: 'var(--border-default)' }}>
+                      <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b" style={{ borderColor: 'var(--border-subtle)' }}>
                         <div className="flex items-center gap-3 min-w-0">
                           <div
-                            className="w-12 h-12 rounded-xl overflow-hidden shrink-0 flex items-center justify-center border"
-                            style={{
-                              backgroundColor: 'var(--bg-elevated)',
-                              borderColor: 'var(--border-default)',
-                            }}
+                            className="w-11 h-11 rounded-lg overflow-hidden shrink-0 flex items-center justify-center"
+                            style={{ backgroundColor: 'var(--bg-elevated)' }}
                           >
                             {detail.track.coverUrl ? (
                               <img src={detail.track.coverUrl} alt={detail.track.title} className="w-full h-full object-cover" />
@@ -1003,13 +1040,15 @@ export const AdminPage: React.FC = () => {
                             )}
                           </div>
                           <div className="min-w-0">
-                            <h3 className="text-sm sm:text-base font-bold truncate" style={{ color: 'var(--text-primary)' }}>
+                            <h3 className="text-sm font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
                               {detail.track.title}
                             </h3>
                             <p className="text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
                               {detail.track.artistName}
                               {detail.track.albumTitle ? ` · ${detail.track.albumTitle}` : ''}
-                              {` · ${formatDurationMs(detail.track.durationMs)}`}
+                              {formatOptionalDurationMs(detail.track.durationMs)
+                                ? ` · ${formatOptionalDurationMs(detail.track.durationMs)}`
+                                : ''}
                             </p>
                             <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
                               <LyricsAvailabilityBadge format={detail.format} compact />
@@ -1024,11 +1063,6 @@ export const AdminPage: React.FC = () => {
                               >
                                 {detail.sourceLabel}
                               </span>
-                              {detail.updatedAt && (
-                                <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                                  Updated {new Date(detail.updatedAt).toLocaleString()}
-                                </span>
-                              )}
                             </div>
                           </div>
                         </div>
@@ -1039,7 +1073,7 @@ export const AdminPage: React.FC = () => {
                             type="button"
                             data-testid="admin-open-editor-btn"
                             onClick={() => setEditorOpen((prev) => !prev)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold theme-btn-primary"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[38px] rounded-full text-xs font-semibold theme-btn-primary"
                           >
                             <AlignLeft className="w-3.5 h-3.5" />
                             <span>
@@ -1058,7 +1092,7 @@ export const AdminPage: React.FC = () => {
                             data-testid="admin-refresh-external-btn"
                             disabled={isRefreshing}
                             onClick={() => void handleRefreshExternal()}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border disabled:opacity-50"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[38px] rounded-full text-xs font-medium border disabled:opacity-50"
                             style={{
                               backgroundColor: 'var(--bg-elevated)',
                               borderColor: 'var(--border-default)',
@@ -1066,7 +1100,7 @@ export const AdminPage: React.FC = () => {
                             }}
                           >
                             <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-                            <span>Refresh External</span>
+                            <span>Refresh</span>
                           </button>
 
                           {detail.isAdminOverride && (
@@ -1074,7 +1108,7 @@ export const AdminPage: React.FC = () => {
                               type="button"
                               data-testid="admin-delete-override-btn"
                               onClick={() => setConfirmDeleteOpen(true)}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[38px] rounded-full text-xs font-medium border"
                               style={{
                                 backgroundColor: 'var(--danger-soft)',
                                 borderColor: 'var(--danger)',
@@ -1082,7 +1116,7 @@ export const AdminPage: React.FC = () => {
                               }}
                             >
                               <Trash2 className="w-3.5 h-3.5" />
-                              <span>Delete Override</span>
+                              <span>Delete</span>
                             </button>
                           )}
                         </div>
@@ -1099,13 +1133,13 @@ export const AdminPage: React.FC = () => {
                           }}
                         >
                           <p className="text-xs font-medium" style={{ color: 'var(--text-primary)' }}>
-                            Delete only the Admin lyrics override? The catalog track stays intact and falls back to LRCLIB.
+                            Delete only the Admin lyrics override? The track stays intact and falls back to LRCLIB.
                           </p>
                           <div className="flex items-center gap-2">
                             <button
                               type="button"
                               onClick={() => setConfirmDeleteOpen(false)}
-                              className="px-3 py-1 rounded-full text-xs font-semibold border"
+                              className="px-3 py-1 rounded-full text-xs font-medium border"
                               style={{
                                 backgroundColor: 'var(--bg-surface)',
                                 borderColor: 'var(--border-default)',
@@ -1130,26 +1164,21 @@ export const AdminPage: React.FC = () => {
 
                       {/* Upload & Paste Editor */}
                       {editorOpen && (
-                        <div className="space-y-3.5 pt-1">
+                        <div className="space-y-3 pt-1">
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                              <label className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                                Target Check:
-                              </label>
-                              <select
-                                aria-label="Expected lyrics format"
-                                value={expectedMode}
-                                onChange={(e) => setExpectedMode(e.target.value as AdminLyricsExpectedMode)}
-                                className="px-2.5 py-1.5 rounded-lg text-xs theme-input"
-                              >
-                                <option value="auto">Auto Detect (Recommended)</option>
-                                <option value="enhanced">Enhanced LRC (&lt;mm:ss.xx&gt;)</option>
-                                <option value="standard">Standard LRC ([mm:ss.xx])</option>
-                                <option value="plain">Plain Lyrics (.txt)</option>
-                              </select>
-                            </div>
+                            <select
+                              aria-label="Expected lyrics format"
+                              value={expectedMode}
+                              onChange={(e) => setExpectedMode(e.target.value as AdminLyricsExpectedMode)}
+                              className="px-2.5 py-1.5 rounded-lg text-xs theme-input"
+                            >
+                              <option value="auto">Auto Detect</option>
+                              <option value="enhanced">Enhanced LRC (&lt;mm:ss.xx&gt;)</option>
+                              <option value="standard">Standard LRC ([mm:ss.xx])</option>
+                              <option value="plain">Plain Lyrics (.txt)</option>
+                            </select>
 
-                            <div className="flex items-center gap-2">
+                            <div>
                               <input
                                 ref={fileInputRef}
                                 type="file"
@@ -1161,7 +1190,7 @@ export const AdminPage: React.FC = () => {
                                 type="button"
                                 data-testid="admin-upload-file-btn"
                                 onClick={() => fileInputRef.current?.click()}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border"
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium border"
                                 style={{
                                   backgroundColor: 'var(--bg-elevated)',
                                   borderColor: 'var(--border-default)',
@@ -1176,7 +1205,7 @@ export const AdminPage: React.FC = () => {
 
                           {uploadedFilename && (
                             <p className="text-[11px]" style={{ color: 'var(--accent)' }}>
-                              Loaded file: <span className="font-mono">{uploadedFilename}</span>
+                              Loaded: <span className="font-mono">{uploadedFilename}</span>
                             </p>
                           )}
 
@@ -1184,24 +1213,24 @@ export const AdminPage: React.FC = () => {
                             data-testid="admin-lyrics-textarea"
                             value={editorText}
                             onChange={(e) => setEditorText(e.target.value)}
-                            rows={9}
+                            rows={8}
                             spellCheck={false}
                             placeholder="[00:12.00]<00:12.00>First <00:12.50>word <00:13.00>here..."
                             className="w-full p-3 rounded-xl text-xs font-mono leading-relaxed theme-input overflow-y-auto resize-y"
                           />
 
-                          {/* Validation Report Box */}
+                          {/* Validation Report */}
                           {validation && (
                             <div
                               data-testid="admin-validation-report"
-                              className="p-3 rounded-xl border space-y-2 text-xs"
+                              className="p-3 rounded-xl border space-y-1.5 text-xs"
                               style={{
                                 backgroundColor: 'var(--bg-elevated)',
                                 borderColor: validation.errors.length > 0 ? 'var(--danger)' : 'var(--border-default)',
                               }}
                             >
                               <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex items-center gap-1.5 font-semibold" style={{ color: 'var(--text-primary)' }}>
+                                <div className="flex items-center gap-1.5 font-medium" style={{ color: 'var(--text-primary)' }}>
                                   {isValidating ? (
                                     <Loader2 className="w-3.5 h-3.5 animate-spin" style={{ color: 'var(--accent)' }} />
                                   ) : validation.valid ? (
@@ -1234,7 +1263,7 @@ export const AdminPage: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => void runValidation(editorText, expectedMode, uploadedFilename)}
-                              className="px-3.5 py-2 rounded-full text-xs font-semibold border"
+                              className="px-3 py-1.5 rounded-full text-xs font-medium border"
                               style={{
                                 backgroundColor: 'var(--bg-surface)',
                                 borderColor: 'var(--border-default)',
@@ -1248,7 +1277,7 @@ export const AdminPage: React.FC = () => {
                               data-testid="admin-save-lyrics-btn"
                               disabled={isSaving || isValidating || !validation?.valid}
                               onClick={() => void handleSaveLyrics()}
-                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold theme-btn-primary disabled:opacity-45"
+                              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-semibold theme-btn-primary disabled:opacity-45"
                             >
                               <Save className="w-3.5 h-3.5" />
                               <span>{isSaving ? 'Saving...' : 'Save Curated Lyrics'}</span>
@@ -1257,18 +1286,18 @@ export const AdminPage: React.FC = () => {
                         </div>
                       )}
 
-                      {/* Controlled Lyrics Preview (uses canonical LyricsViewer) */}
-                      <div className="space-y-2.5 pt-2">
+                      {/* Controlled Lyrics Preview */}
+                      <div className="space-y-2 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-                            Live Synchronized Preview (Isolated from Playback)
+                          <span className="text-xs font-medium" style={{ color: 'var(--text-primary)' }}>
+                            Synchronized Preview
                           </span>
                           <div className="flex items-center gap-2">
                             <button
                               type="button"
                               data-testid="admin-preview-toggle-btn"
                               onClick={() => setPreviewPlaying((p) => !p)}
-                              className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-[11px] font-semibold border"
+                              className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-[11px] font-medium border"
                               style={{
                                 backgroundColor: 'var(--bg-elevated)',
                                 borderColor: 'var(--border-default)',
@@ -1311,18 +1340,22 @@ export const AdminPage: React.FC = () => {
                             setPreviewPlaying(false);
                             setPreviewPlayheadSec(sec);
                           }}
-                          heightClassName="h-56 sm:h-64"
+                          heightClassName="h-52 sm:h-60"
                         />
                       </div>
                     </div>
                   )}
 
-                  {/* Recent Audit History */}
-                  <div data-testid="admin-audit-section" className="theme-card p-4 space-y-3">
+                  {/* Recent Lyrics Audit Log */}
+                  <div
+                    data-testid="admin-audit-section"
+                    className="rounded-2xl border p-4 space-y-2.5"
+                    style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
+                  >
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
-                        <History className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-                        <h3 className="text-sm font-sans font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        <History className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                        <h3 className="text-xs font-sans font-semibold" style={{ color: 'var(--text-primary)' }}>
                           Recent Lyrics Audit Log
                         </h3>
                       </div>
@@ -1338,14 +1371,14 @@ export const AdminPage: React.FC = () => {
                         No administrative lyrics changes recorded yet.
                       </p>
                     ) : (
-                      <div className="divide-y" style={{ borderColor: 'var(--border-default)' }}>
+                      <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
                         {auditItems.slice(0, 8).map((entry) => (
                           <div
                             key={entry.id}
                             className="py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
                           >
                             <div className="min-w-0">
-                              <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                              <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
                                 {formatAuditAction(entry.action)}
                               </span>
                               <span className="ml-2 text-[11px]" style={{ color: 'var(--text-secondary)' }}>

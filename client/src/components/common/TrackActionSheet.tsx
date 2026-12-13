@@ -289,21 +289,21 @@ export const TrackActionSheet: React.FC<TrackActionSheetProps> = ({
           aria-modal="true"
           aria-label={`Actions for ${track.title}`}
           onClick={(e) => e.stopPropagation()}
-          className="w-full sm:max-w-md max-h-[85dvh] flex flex-col overflow-hidden rounded-t-[24px] sm:rounded-[24px] animate-in slide-in-from-bottom-4 duration-200"
+          className="w-full sm:max-w-md max-h-[85dvh] flex flex-col overflow-hidden rounded-t-2xl sm:rounded-2xl animate-in slide-in-from-bottom-4 duration-200"
           style={{
             backgroundColor: 'var(--bg-surface)',
-            border: 'var(--border-width) solid var(--border-strong)',
+            border: '1px solid var(--border-default)',
             boxShadow: 'var(--modal-shadow)',
             color: 'var(--text-primary)',
           }}
         >
           {/* Sticky Header */}
           <div
-            className="shrink-0 flex items-start justify-between gap-3 px-5 pt-5 pb-3 border-b border-dashed"
-            style={{ borderColor: 'var(--border-default)' }}
+            className="shrink-0 flex items-start justify-between gap-3 px-5 pt-5 pb-3 border-b"
+            style={{ borderColor: 'var(--border-subtle)' }}
           >
             <div className="min-w-0">
-              <h3 className="text-base font-bold font-editorial-display truncate" style={{ color: 'var(--text-primary)' }}>
+              <h3 className="text-base font-semibold font-sans truncate" style={{ color: 'var(--text-primary)' }}>
                 {showCreateForm
                   ? 'Create New Playlist'
                   : showPlaylists

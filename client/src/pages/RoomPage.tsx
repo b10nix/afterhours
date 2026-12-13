@@ -324,7 +324,7 @@ export const RoomPage: React.FC = () => {
     if (!member) {
       return (
         <div
-          className="flex-1 flex items-center gap-2.5 p-2.5 rounded-2xl border border-dashed min-w-0"
+          className="flex-1 flex items-center gap-2.5 p-2.5 rounded-xl border min-w-0"
           style={{
             backgroundColor: 'var(--bg-surface)',
             borderColor: 'var(--border-default)',

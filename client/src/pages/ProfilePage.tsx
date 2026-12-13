@@ -1,7 +1,7 @@
 /**
  * ProfilePage Component
  * Clean, consumer-grade listener identity, compact 3-column horizontal theme switcher,
- * deduplicated genre vibes, and grouped utility shortcuts.
+ * deduplicated genre vibes, and grouped account navigation.
  */
 
 import { useState, useMemo, FC } from 'react';
@@ -10,7 +10,6 @@ import {
   Settings,
   LogIn,
   User,
-  Sliders,
   ShieldCheck,
   ChevronRight,
   Check,
@@ -18,9 +17,7 @@ import {
 import { useAuthStore } from '../stores/auth.store';
 import { useUiStore } from '../stores/ui.store';
 import { useThemeStore, type AppTheme } from '../stores/theme.store';
-import { useEqualizer } from '../hooks/use-equalizer';
 import { Avatar } from '../components/common/Avatar';
-import { EqDrawerModal } from '../components/player/EqDrawerModal';
 import { SettingsSheet, dedupeGenres } from './SettingsPage';
 
 const COMPACT_THEMES: {
@@ -65,12 +62,7 @@ export const ProfilePage: FC = () => {
   const { user, isAuthenticated } = useAuthStore();
   const { openModal } = useUiStore();
   const { theme, setTheme } = useThemeStore();
-  const { presets, activePresetId } = useEqualizer();
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [isEqOpen, setIsEqOpen] = useState(false);
-
-  const activePresetName =
-    presets.find((p) => p.id === activePresetId)?.name || 'Flat';
 
   const favoriteGenres = useMemo(
     () => dedupeGenres(user?.profile?.favoriteGenres || []).slice(0, 5),
@@ -83,13 +75,13 @@ export const ProfilePage: FC = () => {
   const joinedLabel = formatMemberSince(user?.createdAt);
 
   return (
-    <div className="max-w-xl mx-auto space-y-6 pb-40 animate-in fade-in duration-200 min-w-0">
+    <div className="max-w-xl mx-auto space-y-6 pb-4 animate-in fade-in duration-200 min-w-0">
       {/* Compact Editorial Identity Header */}
       {isAuthenticated && user ? (
         <section
           data-testid="profile-identity-header"
-          className="pb-5 border-b border-dashed space-y-4 min-w-0"
-          style={{ borderColor: 'var(--border-default)' }}
+          className="pb-5 border-b space-y-4 min-w-0"
+          style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-center gap-3.5 min-w-0 flex-1">
@@ -128,22 +120,6 @@ export const ProfilePage: FC = () => {
                 </p>
               </div>
             </div>
-
-            <button
-              type="button"
-              data-testid="profile-settings-btn"
-              onClick={() => setIsSettingsOpen(true)}
-              aria-label="Open Settings"
-              title="Settings"
-              className="w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition-colors hover:bg-[var(--bg-active)]"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                border: '1px solid var(--border-default)',
-                color: 'var(--text-primary)',
-              }}
-            >
-              <Settings className="w-4 h-4" />
-            </button>
           </div>
 
           {user.profile?.bio && (
@@ -166,7 +142,7 @@ export const ProfilePage: FC = () => {
                   className="px-2.5 py-1 rounded-full text-[11px] font-medium"
                   style={{
                     backgroundColor: 'var(--bg-surface)',
-                    border: '1px solid var(--border-default)',
+                    border: '1px solid var(--border-subtle)',
                     color: 'var(--text-secondary)',
                   }}
                 >
@@ -178,8 +154,8 @@ export const ProfilePage: FC = () => {
         </section>
       ) : (
         <section
-          className="pb-5 border-b border-dashed flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-          style={{ borderColor: 'var(--border-default)' }}
+          className="pb-5 border-b flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+          style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center gap-3.5">
             <div
@@ -200,7 +176,7 @@ export const ProfilePage: FC = () => {
                 Guest Listener
               </h1>
               <p className="text-xs font-editorial-serif mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-                Connect Telegram to save playlists and join Jams.
+                Connect Telegram to save playlists and join Twins.
               </p>
             </div>
           </div>
@@ -213,20 +189,6 @@ export const ProfilePage: FC = () => {
             >
               <LogIn className="w-3.5 h-3.5" />
               <span>Sign In</span>
-            </button>
-            <button
-              type="button"
-              data-testid="profile-settings-btn"
-              onClick={() => setIsSettingsOpen(true)}
-              aria-label="Open Settings"
-              className="w-9 h-9 rounded-full flex items-center justify-center"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                border: '1px solid var(--border-default)',
-                color: 'var(--text-primary)',
-              }}
-            >
-              <Settings className="w-4 h-4" />
             </button>
           </div>
         </section>
@@ -253,14 +215,13 @@ export const ProfilePage: FC = () => {
                 data-testid={`profile-theme-${item.id}`}
                 onClick={() => setTheme(item.id)}
                 aria-pressed={isSelected}
-                className="flex items-center justify-between gap-1.5 px-2.5 py-2.5 rounded-2xl transition-all active:scale-[0.98]"
+                className="flex items-center justify-between gap-1.5 px-2.5 py-2.5 rounded-xl transition-all active:scale-[0.98]"
                 style={{
                   backgroundColor: item.swatchBg,
                   color: item.inkColor,
                   border: isSelected
-                    ? '2px solid var(--accent)'
+                    ? '1.5px solid var(--accent)'
                     : '1px solid var(--border-default)',
-                  boxShadow: isSelected ? 'var(--pill-shadow)' : 'none',
                 }}
               >
                 <div className="flex items-center gap-1.5 min-w-0">
@@ -278,54 +239,33 @@ export const ProfilePage: FC = () => {
         </div>
       </section>
 
-      {/* Clean Grouped Utility List */}
+      {/* Clean Grouped Account Navigation */}
       <section className="space-y-2.5">
         <h2
           className="text-[11px] font-semibold uppercase tracking-[0.12em]"
           style={{ color: 'var(--text-muted)' }}
         >
-          Audio &amp; Account
+          Account
         </h2>
         <div
-          className="rounded-2xl divide-y divide-dashed overflow-hidden"
+          className="rounded-xl divide-y overflow-hidden"
           style={{
             backgroundColor: 'var(--bg-surface)',
-            border: 'var(--border-width) solid var(--border-default)',
-            borderColor: 'var(--border-default)',
+            border: '1px solid var(--border-default)',
+            borderColor: 'var(--border-subtle)',
           }}
         >
-          <button
-            type="button"
-            data-testid="profile-eq-row"
-            onClick={() => setIsEqOpen(true)}
-            className="w-full flex items-center justify-between px-4 py-3.5 text-left hover:bg-[var(--bg-active)] transition-colors"
-            style={{ borderColor: 'var(--border-default)' }}
-          >
-            <div className="flex items-center gap-3 min-w-0">
-              <Sliders className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
-              <span className="text-sm font-medium" style={{ color: 'var(--text-primary)' }}>
-                Sound &amp; Equalizer
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                {activePresetName}
-              </span>
-              <ChevronRight className="w-4 h-4" style={{ color: 'var(--text-muted)' }} />
-            </div>
-          </button>
-
           <button
             type="button"
             data-testid="profile-privacy-row"
             onClick={() => setIsSettingsOpen(true)}
             className="w-full flex items-center justify-between px-4 py-3.5 text-left hover:bg-[var(--bg-active)] transition-colors"
-            style={{ borderColor: 'var(--border-default)' }}
+            style={{ borderColor: 'var(--border-subtle)' }}
           >
             <div className="flex items-center gap-3 min-w-0">
               <Settings className="w-4 h-4 shrink-0" style={{ color: 'var(--text-secondary)' }} />
               <span className="text-sm font-medium" style={{ color: 'var(--text-primary)' }}>
-                Profile &amp; Privacy Settings
+                Settings &amp; Privacy
               </span>
             </div>
             <ChevronRight className="w-4 h-4" style={{ color: 'var(--text-muted)' }} />
@@ -337,7 +277,7 @@ export const ProfilePage: FC = () => {
               data-testid="profile-admin-row"
               onClick={() => navigate('/admin')}
               className="w-full flex items-center justify-between px-4 py-3.5 text-left hover:bg-[var(--bg-active)] transition-colors"
-              style={{ borderColor: 'var(--border-default)' }}
+              style={{ borderColor: 'var(--border-subtle)' }}
             >
               <div className="flex items-center gap-3 min-w-0">
                 <ShieldCheck className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
@@ -353,9 +293,6 @@ export const ProfilePage: FC = () => {
 
       {/* Full-Screen Settings Sheet */}
       <SettingsSheet isOpen={isSettingsOpen} onClose={() => setIsSettingsOpen(false)} />
-
-      {/* Direct Equalizer Drawer (Portal z-[80] above MiniPlayer & BottomNav) */}
-      <EqDrawerModal isOpen={isEqOpen} onClose={() => setIsEqOpen(false)} />
     </div>
   );
 };

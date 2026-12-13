@@ -171,11 +171,57 @@ export class DiscoveryService {
     );
     const published = publishedRaw?.config ? this.normalizeConfig(publishedRaw.config) : null;
 
+    const trackIds = new Set<string>();
+    for (const cfg of [draft, published]) {
+      if (!cfg) continue;
+      for (const s of cfg.trendingSongs.customItems) {
+        if (s.trackId) trackIds.add(s.trackId);
+      }
+      for (const alb of cfg.trendingAlbums.customItems) {
+        for (const tid of alb.trackIds) {
+          if (tid) trackIds.add(tid);
+        }
+      }
+    }
+
+    const resolvedTracks: Record<
+      string,
+      {
+        id: string;
+        title: string;
+        artistName: string;
+        albumTitle: string | null;
+        coverUrl: string | null;
+        durationMs: number | null;
+      }
+    > = {};
+
+    if (trackIds.size > 0) {
+      const tracks = await this.trackRepo.find({
+        where: { id: In(Array.from(trackIds)) },
+        relations: ['artist', 'album'],
+      });
+      if (Array.isArray(tracks)) {
+        for (const t of tracks) {
+          if (!t?.id) continue;
+          resolvedTracks[t.id] = {
+            id: t.id,
+            title: t.title,
+            artistName: t.artistName || t.artist?.name || 'Unknown Artist',
+            albumTitle: t.albumTitle || t.album?.title || null,
+            coverUrl: sanitizeApprovedArtworkUrl(t.coverUrl) ?? t.coverUrl ?? null,
+            durationMs: typeof t.durationMs === 'number' ? t.durationMs : null,
+          };
+        }
+      }
+    }
+
     return {
       draft,
       published,
       isPublished: Boolean(publishedRaw?.isPublished && published),
       publishedAt: publishedRaw?.publishedAt ?? null,
+      resolvedTracks,
     };
   }
 

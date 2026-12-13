@@ -371,6 +371,10 @@ export const AdminMusicSourcesSection: React.FC<AdminMusicSourcesSectionProps> =
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    if (file.size <= 0 || file.size > 512 * 1024) {
+      setError('Cookie file must be between 1 byte and 512 KB.');
+      return;
+    }
     setCookieDraft(await file.text());
   };
 
@@ -493,7 +497,8 @@ export const AdminMusicSourcesSection: React.FC<AdminMusicSourcesSectionProps> =
       <section
         key={provId}
         data-testid={`source-card-${provId}`}
-        className="theme-card p-4 space-y-3.5 min-w-0"
+        className="rounded-2xl border p-4 space-y-3 min-w-0"
+        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
       >
         <div className="flex flex-wrap items-start justify-between gap-2.5 min-w-0">
           <div className="min-w-0 space-y-0.5">
@@ -511,7 +516,7 @@ export const AdminMusicSourcesSection: React.FC<AdminMusicSourcesSectionProps> =
         </div>
 
         {/* Flat metadata grid */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs pt-1 border-t" style={{ borderColor: 'var(--border-default)' }}>
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs pt-2.5 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
           <div className="min-w-0">
             <span className="block text-[11px]" style={{ color: 'var(--text-muted)' }}>
               Cookies
@@ -678,7 +683,7 @@ export const AdminMusicSourcesSection: React.FC<AdminMusicSourcesSectionProps> =
           <div
             data-testid={`sources-cookie-upload-panel-${provId}`}
             className="pt-3 border-t space-y-2.5 min-w-0"
-            style={{ borderColor: 'var(--border-default)' }}
+            style={{ borderColor: 'var(--border-subtle)' }}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold capitalize" style={{ color: 'var(--text-primary)' }}>
@@ -1030,20 +1035,21 @@ export const AdminMusicSourcesSection: React.FC<AdminMusicSourcesSectionProps> =
         </div>
       )}
 
-      {/* Telegram Vault Source Policy Strip */}
+      {/* Telegram Vault Source Card */}
       {draft && (
         <section
           data-testid="source-policy-vault-strip"
-          className="theme-card px-4 py-3 flex flex-wrap items-center justify-between gap-3 min-w-0"
+          className="rounded-2xl border px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 min-w-0"
+          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
         >
           <div className="flex items-center gap-2.5 min-w-0">
             <Archive className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
             <div className="min-w-0">
-              <div className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-                Telegram Vault Source Policy
+              <div className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                Telegram Vault
               </div>
-              <p className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                Resolves permanent Vault assets without deleting files when toggled off.
+              <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                Permanent Vault catalog resolution; files remain intact when disabled.
               </p>
             </div>
           </div>
@@ -1052,9 +1058,9 @@ export const AdminMusicSourcesSection: React.FC<AdminMusicSourcesSectionProps> =
               <button
                 type="button"
                 onClick={() => onNavigateSection('vault')}
-                className="min-h-[44px] px-3 rounded-xl text-xs font-medium border"
+                className="min-h-[40px] px-3 rounded-xl text-xs font-medium border"
                 style={{
-                  backgroundColor: 'var(--bg-surface)',
+                  backgroundColor: 'var(--bg-elevated)',
                   borderColor: 'var(--border-default)',
                   color: 'var(--text-secondary)',
                 }}
@@ -1068,7 +1074,7 @@ export const AdminMusicSourcesSection: React.FC<AdminMusicSourcesSectionProps> =
               onClick={() =>
                 setDraft((prev) => (prev ? { ...prev, vaultEnabled: !prev.vaultEnabled } : prev))
               }
-              className={`min-h-[44px] px-3.5 rounded-xl text-xs font-semibold border ${
+              className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold border ${
                 draft.vaultEnabled
                   ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400'
                   : 'border-red-500/40 bg-red-500/10 text-red-400'
@@ -1085,7 +1091,8 @@ export const AdminMusicSourcesSection: React.FC<AdminMusicSourcesSectionProps> =
         {/* 1. Deezer Card */}
         <section
           data-testid="source-card-deezer"
-          className="theme-card p-4 space-y-3.5 min-w-0"
+          className="rounded-2xl border p-4 space-y-3 min-w-0"
+          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
         >
           <div className="flex flex-wrap items-start justify-between gap-2.5 min-w-0">
             <div className="min-w-0 space-y-0.5">
@@ -1144,8 +1151,8 @@ export const AdminMusicSourcesSection: React.FC<AdminMusicSourcesSectionProps> =
           </div>
 
           <div
-            className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs pt-1 border-t"
-            style={{ borderColor: 'var(--border-default)' }}
+            className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs pt-2.5 border-t"
+            style={{ borderColor: 'var(--border-subtle)' }}
           >
             <div>
               <span className="block text-[11px]" style={{ color: 'var(--text-muted)' }}>
@@ -1266,7 +1273,7 @@ export const AdminMusicSourcesSection: React.FC<AdminMusicSourcesSectionProps> =
           </div>
 
           {arlEditorOpen && (
-            <div className="space-y-2.5 pt-3 border-t" style={{ borderColor: 'var(--border-default)' }}>
+            <div className="space-y-2.5 pt-3 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
               <div className="relative min-w-0">
                 <input
                   type={showArl ? 'text' : 'password'}
@@ -1418,8 +1425,8 @@ export const AdminMusicSourcesSection: React.FC<AdminMusicSourcesSectionProps> =
           ),
           <div
             data-testid="pot-health-summary"
-            className="rounded-xl border px-3 py-2.5 text-xs space-y-1.5"
-            style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
+            className="pt-2.5 border-t text-xs space-y-1.5"
+            style={{ borderColor: 'var(--border-subtle)' }}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>

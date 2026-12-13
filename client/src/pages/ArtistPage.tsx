@@ -6,7 +6,7 @@ import {
   Shuffle,
   ArrowLeft,
   Disc3,
-  Plus,
+  MoreHorizontal,
   BadgeCheck,
   Music,
   AlertTriangle,
@@ -17,19 +17,13 @@ import {
   toPlayableTrackFromCatalog,
 } from '../services/playback.service';
 import { isPreviewOnlyClientTrack } from '../utils/search-relevance';
+import { formatOptionalDuration } from '../utils/title-cleaner';
 import { AlbumDto, ArtistDto, TrackDto } from '../types/api.types';
-import { useRoomStore } from '../stores/room.store';
 import { usePlayerStore } from '../stores/player.store';
 import { useUiStore } from '../stores/ui.store';
 import { Button } from '../components/common/Button';
 import { CatalogArtwork } from '../components/common/CatalogArtwork';
-
-function formatDuration(ms: number): string {
-  const totalSec = Math.floor((ms || 0) / 1000);
-  const min = Math.floor(totalSec / 60);
-  const sec = totalSec % 60;
-  return `${min}:${sec.toString().padStart(2, '0')}`;
-}
+import { TrackActionSheet } from '../components/common/TrackActionSheet';
 
 export interface ArtistPageProps {
   initialArtist?: ArtistDto | null;
@@ -44,10 +38,10 @@ export const ArtistPage: React.FC<ArtistPageProps> = ({
 }) => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { room } = useRoomStore();
   const { addToast } = useUiStore();
   const activeTrack = usePlayerStore((s) => s.currentTrack);
   const playbackState = usePlayerStore((s) => s.playbackState);
+  const [menuTrack, setMenuTrack] = useState<TrackDto | null>(null);
 
   const [artist, setArtist] = useState<ArtistDto | null>(initialArtist);
   const [isLoading, setIsLoading] = useState(
@@ -260,22 +254,6 @@ export const ArtistPage: React.FC<ArtistPageProps> = ({
     );
   };
 
-  const handleAddToQueue = async (rawTrack: TrackDto) => {
-    const track = getEffectiveTrack(rawTrack);
-    let playable = toPlayableTrackFromCatalog(track);
-    if (playable.isPlayable === false && playable.canonicalTrackId) {
-      playable = await playbackService.resolveCatalogTrackForPlayback(playable);
-    }
-    if (playable.isPlayable === false) {
-      addToast({
-        type: 'info',
-        message: playable.resolutionReason || 'Cannot queue metadata/preview-only track without full audio.',
-      });
-      return;
-    }
-    await playbackService.addToQueue(playable, room?.id);
-  };
-
   if (isLoading) {
     return (
       <div className="space-y-6 animate-pulse p-2" data-testid="artist-loading">
@@ -342,13 +320,13 @@ export const ArtistPage: React.FC<ArtistPageProps> = ({
           )}
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5">
           {visibleList.map((album) => (
             <Link
               key={album.id}
               to={`/album/${album.id}`}
               data-testid={`artist-release-${album.id}`}
-              className="group theme-card-soft p-3 transition-transform hover:-translate-y-0.5 flex flex-col gap-2"
+              className="group flex flex-col gap-2 min-w-0"
             >
               <CatalogArtwork
                 src={album.coverUrl}
@@ -360,11 +338,11 @@ export const ArtistPage: React.FC<ArtistPageProps> = ({
                 iconClassName="w-10 h-10"
               />
 
-              <div className="min-w-0">
-                <h3 className="text-xs sm:text-sm font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+              <div className="min-w-0 space-y-0.5">
+                <h3 className="text-sm font-medium font-sans truncate leading-snug" style={{ color: 'var(--text-primary)' }}>
                   {album.title}
                 </h3>
-                <p className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
+                <p className="text-xs truncate leading-snug" style={{ color: 'var(--text-secondary)' }}>
                   {album.releaseDate || album.releaseYear || 'Release'}
                 </p>
               </div>
@@ -529,7 +507,7 @@ export const ArtistPage: React.FC<ArtistPageProps> = ({
             No top tracks cataloged for this artist yet.
           </div>
         ) : (
-          <div className="theme-card-soft p-2 divide-y" style={{ borderColor: 'var(--border-default)' }}>
+          <div className="min-w-0">
             {topTracks.map((track, idx) => {
               const effectiveId = track.preferredTrackId || track.id;
               const isCurrent =
@@ -539,19 +517,21 @@ export const ArtistPage: React.FC<ArtistPageProps> = ({
               const isLoadingThis =
                 isCurrent && (playbackState === 'loading' || playbackState === 'buffering');
               const isPlayingThis = isCurrent && playbackState === 'playing';
+              const durationText = formatOptionalDuration(track.durationMs);
 
               return (
                 <div
                   key={`${track.canonicalTrackId || track.id}-${idx}`}
                   onClick={() => handlePlayTrack(track)}
-                  className={`group flex items-center justify-between p-2.5 sm:p-3 rounded-xl transition-colors gap-3 ${
-                    track.isPlayable === false ? 'opacity-70' : 'cursor-pointer'
+                  className={`group flex items-center justify-between px-3 sm:px-4 py-2.5 border-b transition-colors gap-3 ${
+                    track.isPlayable === false ? 'opacity-70' : 'cursor-pointer hover:bg-[var(--bg-elevated)]'
                   }`}
                   style={{
-                    backgroundColor: isCurrent ? 'var(--bg-active)' : 'transparent',
+                    backgroundColor: isCurrent ? 'var(--bg-active)' : undefined,
+                    borderColor: 'var(--border-subtle)',
                   }}
                 >
-                  <div className="flex items-center gap-3.5 min-w-0 flex-1">
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
                     <span
                       className={`w-5 text-center text-xs font-mono ${
                         isCurrent ? 'font-bold' : 'group-hover:hidden'
@@ -579,24 +559,24 @@ export const ArtistPage: React.FC<ArtistPageProps> = ({
                       src={track.coverUrl || track.artworkUrl}
                       alt={track.title}
                       fallbackKind="track"
-                      className="w-10 h-10 rounded-lg shrink-0"
+                      className="w-11 h-11 rounded-lg shrink-0"
                       iconClassName="w-4 h-4"
                     />
 
                     <div className="min-w-0 flex-1">
                       <h3
-                        className="text-sm font-semibold truncate"
+                        className="text-[14px] font-medium font-sans truncate leading-snug"
                         style={{ color: isCurrent ? 'var(--accent)' : 'var(--text-primary)' }}
                       >
                         {track.title}
                       </h3>
-                      <p className="text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
+                      <p className="text-[12px] truncate leading-snug" style={{ color: 'var(--text-secondary)' }}>
                         {track.albumTitle || 'Single'}
                       </p>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2.5 shrink-0">
+                  <div className="flex items-center gap-2 shrink-0">
                     {(() => {
                       const eff = getEffectiveTrack(track);
                       const badge = formatResolutionBadge(
@@ -618,22 +598,25 @@ export const ArtistPage: React.FC<ArtistPageProps> = ({
                       );
                     })()}
 
-                    <span className="text-xs font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                      {formatDuration(track.durationMs)}
-                    </span>
+                    {durationText && (
+                      <span className="text-[11px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                        {durationText}
+                      </span>
+                    )}
 
                     <button
                       type="button"
+                      data-testid="track-menu-btn"
                       onClick={(e) => {
                         e.stopPropagation();
-                        void handleAddToQueue(track);
+                        setMenuTrack(track);
                       }}
-                      className="p-1.5 rounded-lg transition-colors hover:bg-[var(--bg-active)]"
+                      className="min-w-[44px] min-h-[44px] -mr-2 rounded-full flex items-center justify-center transition-colors hover:bg-[var(--bg-active)]"
                       style={{ color: 'var(--text-secondary)' }}
-                      title="Add to queue"
-                      aria-label={`Add ${track.title} to queue`}
+                      title="Track options"
+                      aria-label={`More actions for ${track.title}`}
                     >
-                      <Plus className="w-4 h-4" />
+                      <MoreHorizontal className="w-4 h-4" />
                     </button>
                   </div>
                 </div>
@@ -678,6 +661,19 @@ export const ArtistPage: React.FC<ArtistPageProps> = ({
           </div>
         </section>
       )}
+
+      <TrackActionSheet
+        track={menuTrack ? toPlayableTrackFromCatalog(getEffectiveTrack(menuTrack)) : null}
+        onClose={() => setMenuTrack(null)}
+        onResolveCanonicalTrack={
+          menuTrack
+            ? async () =>
+                playbackService.resolveCatalogTrackForPlayback(
+                  toPlayableTrackFromCatalog(getEffectiveTrack(menuTrack)),
+                )
+            : undefined
+        }
+      />
     </div>
   );
 };

@@ -2,12 +2,10 @@ import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   ArrowUpRight,
-  Disc3,
   Maximize2,
   Radio,
   Send,
   Sliders,
-  Sparkles,
 } from 'lucide-react';
 import { catalogApi } from '../../api/catalog.api';
 import { roomsApi } from '../../api/rooms.api';
@@ -21,7 +19,6 @@ import { LyricsViewer } from './LyricsViewer';
 
 const QUICK_TUNING_PRESETS = [
   { id: 'warm', label: 'Warm' },
-  { id: 'flat', label: 'Flat' },
   { id: 'bass', label: 'Bass Boost' },
   { id: 'night', label: 'Late Night' },
   { id: 'vocal', label: 'Vocal' },
@@ -123,38 +120,37 @@ export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
     }
   };
 
+  const handleQuickPresetClick = (presetId: string) => {
+    if (eqEnabled && activePresetId === presetId) {
+      setEQEnabled(false);
+      return;
+    }
+    setEQEnabled(true);
+    setPreset(presetId);
+  };
+
   const isSyncedFormat =
     detectedLyricsFormat === 'standard' || detectedLyricsFormat === 'enhanced';
 
-  const sourceLabel = currentTrack?.provider
-    ? currentTrack.provider.toUpperCase()
-    : 'CATALOG';
-
   return (
-    <div className="w-full flex flex-col gap-4 pt-3 pb-8">
-      {/* 5.1 Lyric Notes — Ruled-Paper Poetry Card */}
+    <div className="w-full flex flex-col gap-3.5 pt-3 pb-8">
+      {/* 5.1 Lyric Notes */}
       <section
         ref={lyricNotesRef as React.RefObject<HTMLElement>}
         data-testid="lyric-notes-card"
-        className="relative overflow-hidden rounded-[22px] p-4 sm:p-5 editorial-ruled-paper"
+        className="relative overflow-hidden rounded-2xl p-4 sm:p-5 editorial-ruled-paper"
         style={{
           backgroundColor: 'var(--bg-surface)',
-          border: 'var(--border-width) solid var(--border-strong)',
-          boxShadow: 'var(--card-shadow)',
+          border: '1px solid var(--border-default)',
         }}
       >
         <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 h-20 opacity-20"
-          style={{
-            background: 'linear-gradient(180deg, var(--accent-soft) 0%, transparent 100%)',
-          }}
-        />
-
-        <div className="relative flex items-center justify-between gap-2 pb-3 border-b border-dashed" style={{ borderColor: 'var(--border-default)' }}>
+          className="relative flex items-center justify-between gap-2 pb-2.5 border-b"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
           <div className="flex items-center gap-2 min-w-0">
-            <span className="font-editorial-display font-bold text-base truncate" style={{ color: 'var(--text-primary)' }}>
-              ✦ Lyric Notes
+            <span className="font-sans font-semibold text-sm truncate" style={{ color: 'var(--text-primary)' }}>
+              Lyric Notes
             </span>
             {detectedLyricsFormat && detectedLyricsFormat !== 'unavailable' && (
               <LyricsAvailabilityBadge format={detectedLyricsFormat} compact />
@@ -201,32 +197,29 @@ export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
           />
         </div>
 
-        <div
-          className="relative flex items-center justify-between pt-2.5 border-t border-dashed text-[11px]"
-          style={{ borderColor: 'var(--border-default)', color: 'var(--text-muted)' }}
-        >
-          <span className="font-editorial-serif italic">
-            {isSyncedFormat ? 'Expand for full lyrics & seek' : 'Lyric reading mode'}
-          </span>
-          <span className="font-mono">LRC · Afterhours</span>
-        </div>
+        {isSyncedFormat && (
+          <div
+            className="relative pt-2.5 border-t text-[11px]"
+            style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+          >
+            <span>Expand for fullscreen synchronized lyrics</span>
+          </div>
+        )}
       </section>
 
-      {/* 5.2 Private Jam — Ticket Stub Card */}
+      {/* 5.2 Private Twin */}
       <section
         data-testid="jam-ticket-card"
-        className="rounded-[20px] p-4 flex items-center justify-between gap-3"
+        className="rounded-2xl p-4 flex items-center justify-between gap-3"
         style={{
           backgroundColor: 'var(--bg-surface)',
-          border: 'var(--border-width) solid var(--border-strong)',
-          boxShadow: 'var(--card-shadow)',
+          border: '1px solid var(--border-default)',
         }}
       >
         <div className="flex items-center gap-3 min-w-0">
           <div
-            className="w-10 h-10 rounded-xl border border-dashed flex items-center justify-center shrink-0"
+            className="w-9 h-9 rounded-lg flex items-center justify-center shrink-0"
             style={{
-              borderColor: 'var(--jam-indicator)',
               backgroundColor: 'var(--jam-soft)',
               color: 'var(--jam-indicator)',
             }}
@@ -234,7 +227,7 @@ export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
             <Radio className="w-4 h-4" />
           </div>
           <div className="min-w-0">
-            <p className="text-sm font-bold font-editorial-display truncate" style={{ color: 'var(--text-primary)' }}>
+            <p className="text-sm font-semibold font-sans truncate" style={{ color: 'var(--text-primary)' }}>
               Listen together
             </p>
             <p className="text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
@@ -246,11 +239,10 @@ export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
           type="button"
           data-testid="jam-ticket-btn"
           onClick={() => void handleStartPrivateJam()}
-          className="px-3.5 py-1.5 rounded-full text-xs font-semibold inline-flex items-center gap-1 shrink-0 transition-transform active:scale-95"
+          className="px-3.5 py-1.5 rounded-full text-xs font-semibold inline-flex items-center gap-1 shrink-0 transition-colors hover:bg-[var(--bg-active)]"
           style={{
             backgroundColor: 'var(--jam-soft)',
             color: 'var(--jam-indicator)',
-            border: '1.25px solid var(--jam-indicator)',
           }}
         >
           <span>Twin</span>
@@ -261,17 +253,16 @@ export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
       {/* 5.3 Sound & Tuning Card */}
       <section
         data-testid="sound-tuning-card"
-        className="rounded-[20px] p-4 space-y-3"
+        className="rounded-2xl p-4 space-y-3"
         style={{
           backgroundColor: 'var(--bg-surface)',
-          border: 'var(--border-width) solid var(--border-strong)',
-          boxShadow: 'var(--card-shadow)',
+          border: '1px solid var(--border-default)',
         }}
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Sliders className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-            <h3 className="text-sm font-bold font-editorial-display" style={{ color: 'var(--text-primary)' }}>
+            <h3 className="text-sm font-semibold font-sans" style={{ color: 'var(--text-primary)' }}>
               Sound &amp; Tuning
             </h3>
           </div>
@@ -279,7 +270,7 @@ export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
             type="button"
             data-testid="sound-tuning-open-eq-btn"
             onClick={onOpenEqDrawer}
-            className="px-3 py-1 rounded-full text-xs font-semibold inline-flex items-center gap-1 border"
+            className="px-3 py-1 rounded-full text-xs font-medium inline-flex items-center gap-1 border hover:bg-[var(--bg-active)]"
             style={{
               borderColor: 'var(--border-default)',
               color: 'var(--text-primary)',
@@ -298,23 +289,21 @@ export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
               <button
                 key={p.id}
                 type="button"
+                aria-pressed={isActive}
                 data-testid={`eq-quick-preset-${p.id}`}
-                onClick={() => {
-                  setEQEnabled(true);
-                  setPreset(p.id);
-                }}
-                className="px-3 py-1 rounded-full text-xs font-medium transition-all"
+                onClick={() => handleQuickPresetClick(p.id)}
+                className="px-3 py-1 rounded-full text-xs font-medium transition-colors"
                 style={
                   isActive
                     ? {
                         backgroundColor: 'var(--button-primary-bg)',
                         color: 'var(--button-primary-text)',
-                        border: '1.25px solid var(--button-primary-bg)',
+                        border: '1px solid var(--button-primary-bg)',
                       }
                     : {
                         backgroundColor: 'var(--bg-elevated)',
                         color: 'var(--text-secondary)',
-                        border: '1.25px solid var(--border-default)',
+                        border: '1px solid var(--border-default)',
                       }
                 }
               >
@@ -325,48 +314,33 @@ export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
         </div>
       </section>
 
-      {/* 5.4 Liner Notes — About the Artist */}
-      <section
-        data-testid="liner-notes-card"
-        className="rounded-[20px] p-4 sm:p-5 space-y-3"
-        style={{
-          backgroundColor: 'var(--bg-surface)',
-          border: 'var(--border-width) solid var(--border-strong)',
-          boxShadow: 'var(--card-shadow)',
-        }}
-      >
-        <div className="flex items-center justify-between gap-2">
-          <span
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono uppercase tracking-wider border"
-            style={{
-              borderColor: 'var(--border-default)',
-              color: 'var(--accent)',
-              backgroundColor: 'var(--accent-soft)',
-            }}
-          >
-            <Sparkles className="w-3 h-3" />
-            <span>✦ LINER NOTES</span>
-          </span>
-          <Disc3 className="w-4 h-4" style={{ color: 'var(--text-muted)' }} />
-        </div>
+      {/* 5.4 Liner Notes — Only shown when verified artist bio exists */}
+      {artistBio && (
+        <section
+          data-testid="liner-notes-card"
+          className="rounded-2xl p-4 sm:p-5 space-y-2.5"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            border: '1px solid var(--border-default)',
+          }}
+        >
+          <div className="space-y-0.5">
+            <span
+              className="text-[11px] font-medium uppercase tracking-wider block"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              Liner Notes
+            </span>
+            <h3 className="text-base font-semibold font-sans" style={{ color: 'var(--text-primary)' }}>
+              {normalizedArtist}
+            </h3>
+          </div>
 
-        <div>
-          <h3 className="text-lg font-bold font-editorial-display" style={{ color: 'var(--text-primary)' }}>
-            {normalizedArtist}
-          </h3>
-          <p className="text-[11px] font-mono mt-0.5" style={{ color: 'var(--text-muted)' }}>
-            SOURCE: {sourceLabel} · LYRICS:{' '}
-            {detectedLyricsFormat ? detectedLyricsFormat.toUpperCase() : 'CHECKING'}
-          </p>
-        </div>
-
-        <div className="border-t border-dashed pt-2.5" style={{ borderColor: 'var(--border-default)' }}>
           <p className="text-xs sm:text-sm font-editorial-serif leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-            {artistBio ||
-              'No verified artist biography is stored in the local catalog for this recording yet.'}
+            {artistBio}
           </p>
-        </div>
-      </section>
+        </section>
+      )}
     </div>
   );
 };

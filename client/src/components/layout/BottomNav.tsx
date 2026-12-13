@@ -44,21 +44,18 @@ export const BottomNav: FC = () => {
 
   return (
     <div
-      className="md:hidden fixed inset-x-0 bottom-0 z-nav px-3 pointer-events-none"
+      data-testid="bottom-nav-container"
+      className="md:hidden fixed inset-x-0 bottom-0 z-nav"
       style={{
-        paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom, 0px))',
+        backgroundColor: 'var(--bg-surface)',
+        borderTop: '1px solid var(--border-default)',
+        paddingBottom: 'env(safe-area-inset-bottom, 0px)',
       }}
     >
       <nav
+        data-testid="bottom-nav"
         aria-label="Mobile navigation"
-        className="pointer-events-auto mx-auto max-w-md h-[60px] rounded-full flex items-center justify-around px-2 transition-all"
-        style={{
-          backgroundColor: 'var(--bg-nav-mobile)',
-          border: 'var(--border-width) solid var(--border-default)',
-          backdropFilter: 'blur(24px)',
-          WebkitBackdropFilter: 'blur(24px)',
-          boxShadow: 'var(--pill-shadow)',
-        }}
+        className="w-full max-w-md mx-auto h-[56px] flex items-center justify-around px-2"
       >
         {NAV_ITEMS.map(({ to, label, icon: Icon }) => (
           <NavLink
@@ -67,7 +64,7 @@ export const BottomNav: FC = () => {
             onClick={handleNavClick}
             className={({ isActive }) =>
               cn(
-                'flex flex-col items-center justify-center flex-1 h-full py-1 transition-colors select-none rounded-full',
+                'flex flex-col items-center justify-center flex-1 h-full min-h-[44px] py-1 transition-colors select-none rounded-lg',
                 isActive ? 'font-semibold' : 'font-medium',
               )
             }

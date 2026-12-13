@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import {
   Disc3,
   Loader2,
+  MoreHorizontal,
   Music2,
   Play,
   Plus,
@@ -19,17 +20,10 @@ import { playbackService, PlayableTrack } from '../../services/playback.service'
 import { usePlayerStore } from '../../stores/player.store';
 import { useUiStore } from '../../stores/ui.store';
 import type { TrackDto } from '../../types/api.types';
+import { formatOptionalDuration } from '../../utils/title-cleaner';
 import { OverlayPortal } from '../common/OverlayPortal';
 import { TrackActionSheet } from '../common/TrackActionSheet';
 import { TrackRow } from '../common/TrackRow';
-
-function formatDuration(ms?: number | null): string {
-  if (!ms || ms <= 0) return '';
-  const totalSec = Math.floor(ms / 1000);
-  const m = Math.floor(totalSec / 60);
-  const s = totalSec % 60;
-  return `${m}:${s < 10 ? '0' : ''}${s}`;
-}
 
 function formatListeners(count?: number | null): string | null {
   if (!count || count <= 0) return null;
@@ -58,6 +52,7 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
   const [albumTracks, setAlbumTracks] = useState<TrackDto[]>([]);
   const [isLoadingAlbum, setIsLoadingAlbum] = useState(false);
   const [menuSong, setMenuSong] = useState<DiscoverySongDto | null>(null);
+  const [menuAlbumTrack, setMenuAlbumTrack] = useState<TrackDto | null>(null);
 
   const handleSongAction = async (
     song: DiscoverySongDto,
@@ -192,7 +187,7 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
         {view.trendingSongs.length === 0 ? (
           <div
             data-testid="discovery-songs-empty"
-            className="theme-card-soft p-5 text-center space-y-1.5"
+            className="py-6 text-center space-y-1.5"
           >
             <Music2 className="w-5 h-5 mx-auto" style={{ color: 'var(--text-muted)' }} />
             <p className="text-sm font-medium" style={{ color: 'var(--text-secondary)' }}>
@@ -200,13 +195,7 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
             </p>
           </div>
         ) : (
-          <div
-            className="rounded-2xl border overflow-hidden min-w-0"
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              borderColor: 'var(--border-default)',
-            }}
-          >
+          <div className="-mx-2 sm:mx-0 min-w-0">
             {view.trendingSongs.map((song) => {
               const isUnavailable = !song.isPlayable || Boolean(unavailableIds[song.id]);
               const isResolving = resolvingId === song.id;
@@ -217,7 +206,7 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
                   activeTrack?.trackId === song.trackId);
               const isPlayingCurrent = isCurrent && playbackState === 'playing';
               const listenersText = formatListeners(song.listeners);
-              const durationText = formatDuration(song.durationMs);
+              const durationText = formatOptionalDuration(song.durationMs);
               const subtitle = [song.description, listenersText].filter(Boolean).join(' · ') || null;
 
               return (
@@ -283,7 +272,7 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
                 type="button"
                 data-testid="discovery-album-card"
                 onClick={() => void handleOpenAlbum(album)}
-                className={`group theme-card-soft p-2.5 sm:p-3 transition-transform hover:-translate-y-0.5 flex flex-col gap-2 text-left min-w-0 w-full cursor-pointer ${
+                className={`group flex flex-col gap-2 text-left min-w-0 w-full cursor-pointer ${
                   !album.isPlayable ? 'opacity-75' : ''
                 }`}
               >
@@ -291,7 +280,7 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
                   className="aspect-square w-full rounded-xl overflow-hidden flex items-center justify-center relative shrink-0"
                   style={{
                     backgroundColor: 'var(--bg-elevated)',
-                    border: '1px solid var(--border-default)',
+                    border: '1px solid var(--border-subtle)',
                   }}
                 >
                   {album.artworkUrl ? (
@@ -317,18 +306,16 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
 
                 <div className="min-w-0 w-full space-y-0.5">
                   <h4
-                    className="text-xs sm:text-sm font-semibold truncate"
+                    className="text-sm font-medium font-sans truncate leading-snug"
                     style={{ color: 'var(--text-primary)' }}
                   >
                     {album.title}
                   </h4>
-                  <p className="text-[11px] truncate" style={{ color: 'var(--text-secondary)' }}>
-                    {album.artistName}
-                  </p>
                   <p
-                    className="text-[10px] truncate tabular-nums"
-                    style={{ color: album.isPlayable ? 'var(--text-muted)' : 'var(--danger)' }}
+                    className="text-xs truncate leading-snug"
+                    style={{ color: album.isPlayable ? 'var(--text-secondary)' : 'var(--danger)' }}
                   >
+                    {album.artistName} ·{' '}
                     {album.isPlayable
                       ? `${album.playableTrackCount} ${album.playableTrackCount === 1 ? 'track' : 'tracks'}`
                       : 'No playable tracks'}
@@ -459,59 +446,67 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
                     </button>
                   </div>
 
-                  <div className="divide-y min-w-0" style={{ borderColor: 'var(--border-default)' }}>
-                    {albumTracks.map((t, idx) => (
-                      <div
-                        key={t.id}
-                        data-testid={`discovery-album-track-${idx}`}
-                        onClick={() =>
-                          !view.isPreview &&
-                          void playbackService.playTrack(t, navigate, albumTracks)
-                        }
-                        className="flex items-center justify-between gap-2 py-2 px-1.5 min-h-[52px] rounded-xl hover:bg-[var(--bg-elevated)] cursor-pointer min-w-0"
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                          <span
-                            className="w-5 text-xs font-mono text-right shrink-0 tabular-nums"
-                            style={{ color: 'var(--text-muted)' }}
-                          >
-                            {idx + 1}
-                          </span>
-                          <div className="min-w-0 flex-1">
-                            <p className="text-sm font-medium truncate" style={{ color: 'var(--text-primary)' }}>
-                              {t.title}
-                            </p>
-                            <p className="text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
-                              {t.artistName || t.artist?.name || selectedAlbum.artistName}
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-1 shrink-0">
-                          {t.durationMs > 0 && (
+                  <div className="min-w-0">
+                    {albumTracks.map((t, idx) => {
+                      const durationText = formatOptionalDuration(t.durationMs);
+                      return (
+                        <div
+                          key={t.id}
+                          data-testid={`discovery-album-track-${idx}`}
+                          onClick={() =>
+                            !view.isPreview &&
+                            void playbackService.playTrack(t, navigate, albumTracks)
+                          }
+                          className="flex items-center justify-between gap-2 py-2.5 px-2 border-b hover:bg-[var(--bg-elevated)] cursor-pointer min-w-0 transition-colors"
+                          style={{ borderColor: 'var(--border-subtle)' }}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
                             <span
-                              className="text-[11px] font-mono tabular-nums hidden sm:inline mr-1"
+                              className="w-5 text-xs font-mono text-right shrink-0 tabular-nums"
                               style={{ color: 'var(--text-muted)' }}
                             >
-                              {formatDuration(t.durationMs)}
+                              {idx + 1}
                             </span>
-                          )}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (!view.isPreview) void playbackService.addToQueue(t);
-                            }}
-                            className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center hover:bg-[var(--bg-active)]"
-                            style={{ color: 'var(--text-secondary)' }}
-                            title="Add to queue"
-                            aria-label={`Add ${t.title} to queue`}
-                          >
-                            <Plus className="w-4 h-4" />
-                          </button>
+                            <div className="min-w-0 flex-1">
+                              <p
+                                className="text-[14px] font-medium font-sans truncate leading-snug"
+                                style={{ color: 'var(--text-primary)' }}
+                              >
+                                {t.title}
+                              </p>
+                              <p className="text-[12px] truncate leading-snug" style={{ color: 'var(--text-secondary)' }}>
+                                {t.artistName || t.artist?.name || selectedAlbum.artistName}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {durationText && (
+                              <span
+                                className="text-[11px] font-mono tabular-nums shrink-0"
+                                style={{ color: 'var(--text-muted)' }}
+                              >
+                                {durationText}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              data-testid="track-menu-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setMenuAlbumTrack(t);
+                              }}
+                              className="min-w-[44px] min-h-[44px] -mr-2 rounded-full flex items-center justify-center hover:bg-[var(--bg-active)]"
+                              style={{ color: 'var(--text-secondary)' }}
+                              title="Track options"
+                              aria-label={`More actions for ${t.title}`}
+                            >
+                              <MoreHorizontal className="w-4 h-4" />
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </>
               )}
@@ -531,9 +526,14 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
                 durationMs: menuSong.durationMs || undefined,
                 isPlayable: menuSong.isPlayable,
               } as PlayableTrack)
-            : null
+            : menuAlbumTrack
+              ? (menuAlbumTrack as PlayableTrack)
+              : null
         }
-        onClose={() => setMenuSong(null)}
+        onClose={() => {
+          setMenuSong(null);
+          setMenuAlbumTrack(null);
+        }}
         onResolveCanonicalTrack={
           menuSong
             ? async () => {

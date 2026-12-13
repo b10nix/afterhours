@@ -26,6 +26,7 @@ import { useUiStore } from '../stores/ui.store';
 import { playlistsApi } from '../api/playlists.api';
 import { playbackService } from '../services/playback.service';
 import type { PlaylistDto, PlaylistItemDto } from '../types/api.types';
+import { formatOptionalDuration } from '../utils/title-cleaner';
 
 interface LocalTrack {
   id: string;
@@ -218,14 +219,6 @@ export const PlaylistPage: FC = () => {
     }
   };
 
-  const formatDuration = (ms?: number) => {
-    if (!ms || ms <= 0) return '--:--';
-    const totalSec = Math.floor(ms / 1000);
-    const min = Math.floor(totalSec / 60);
-    const sec = totalSec % 60;
-    return `${min}:${sec.toString().padStart(2, '0')}`;
-  };
-
   const currentLocal = playlists.find((p) => p.id === activePlaylistId) || playlists[0];
   const displayTitle = isCloudId ? cloudPlaylist?.title : currentLocal?.title;
   const displayDesc = isCloudId ? cloudPlaylist?.description : currentLocal?.description;
@@ -234,7 +227,7 @@ export const PlaylistPage: FC = () => {
   const cloudItems = cloudPlaylist?.items || [];
 
   return (
-    <div className="max-w-3xl mx-auto space-y-6 pb-36 animate-in fade-in duration-200 min-w-0">
+    <div className="max-w-3xl mx-auto space-y-6 pb-6 animate-in fade-in duration-200 min-w-0">
       <div className="flex items-center justify-between gap-2">
         <button
           type="button"
@@ -248,19 +241,19 @@ export const PlaylistPage: FC = () => {
       </div>
 
       {isLoading ? (
-        <div className="theme-card p-10 flex items-center justify-center gap-2 text-xs" style={{ color: 'var(--text-muted)' }}>
+        <div className="py-10 flex items-center justify-center gap-2 text-xs" style={{ color: 'var(--text-muted)' }}>
           <Loader2 className="w-4 h-4 animate-spin" style={{ color: 'var(--accent)' }} />
           <span>Loading playlist...</span>
         </div>
       ) : (
-        <div className="theme-card p-5 sm:p-6 space-y-6">
+        <div className="space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-center gap-4 min-w-0">
               <div
-                className="w-20 h-20 rounded-2xl overflow-hidden shrink-0 flex items-center justify-center border"
+                className="w-20 h-20 rounded-xl overflow-hidden shrink-0 flex items-center justify-center border"
                 style={{
                   backgroundColor: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-default)',
+                  borderColor: 'var(--border-subtle)',
                   color: 'var(--accent)',
                 }}
               >
@@ -330,7 +323,7 @@ export const PlaylistPage: FC = () => {
           </div>
 
           {/* Tracks */}
-          <div className="divide-y divide-dashed" style={{ borderColor: 'var(--border-default)' }}>
+          <div className="min-w-0">
             {isCloudId ? (
               cloudItems.length > 0 ? (
                 cloudItems.map((item, idx) => {
@@ -338,13 +331,14 @@ export const PlaylistPage: FC = () => {
                   const isPlayableRow = Boolean(t) && item.isAvailable !== false;
                   const displayTitle = t?.title || item.titleOverride || 'Unmatched Track';
                   const displayArtist = t?.artistName || item.artistOverride || 'Unknown Artist';
+                  const durationText = formatOptionalDuration(t?.durationMs);
                   return (
                     <div
                       key={item.id}
                       data-testid={`playlist-item-row-${idx}`}
-                      className="flex items-center justify-between gap-2 py-2.5 px-1"
+                      className="flex items-center justify-between gap-2 py-2.5 px-1 border-b"
                       style={{
-                        borderColor: 'var(--border-default)',
+                        borderColor: 'var(--border-subtle)',
                         opacity: isPlayableRow ? 1 : 0.72,
                       }}
                     >
@@ -359,8 +353,8 @@ export const PlaylistPage: FC = () => {
                             if (!t || !isPlayableRow) return;
                             void playbackService.playTrack(t, navigate);
                           }}
-                          className="w-9 h-9 rounded-lg overflow-hidden shrink-0 flex items-center justify-center border disabled:opacity-45 disabled:cursor-not-allowed"
-                          style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-default)' }}
+                          className="w-11 h-11 rounded-lg overflow-hidden shrink-0 flex items-center justify-center disabled:opacity-45 disabled:cursor-not-allowed"
+                          style={{ backgroundColor: 'var(--bg-elevated)' }}
                           title={isPlayableRow ? 'Play track' : 'No playable source matched during import'}
                         >
                           {t?.coverUrl ? (
@@ -377,7 +371,7 @@ export const PlaylistPage: FC = () => {
                         </button>
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2 min-w-0">
-                            <p className="text-sm font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                            <p className="text-[14px] font-medium font-sans truncate leading-snug" style={{ color: 'var(--text-primary)' }}>
                               {displayTitle}
                             </p>
                             {!isPlayableRow && (
@@ -393,16 +387,18 @@ export const PlaylistPage: FC = () => {
                               </span>
                             )}
                           </div>
-                          <p className="text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
+                          <p className="text-[12px] truncate leading-snug" style={{ color: 'var(--text-secondary)' }}>
                             {displayArtist}
                           </p>
                         </div>
                       </div>
 
                       <div className="flex items-center gap-1 shrink-0">
-                        <span className="text-[11px] font-mono mr-1 hidden sm:inline" style={{ color: 'var(--text-muted)' }}>
-                          {formatDuration(t?.durationMs)}
-                        </span>
+                        {durationText && (
+                          <span className="text-[11px] font-mono mr-1" style={{ color: 'var(--text-muted)' }}>
+                            {durationText}
+                          </span>
+                        )}
                         <button
                           type="button"
                           disabled={idx === 0}

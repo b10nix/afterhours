@@ -1,51 +1,66 @@
 /**
- * Toast Notification Component
- * Worker 1 Owned: Shell & Design System
+ * Minimal Single-Line Pill Toast Component
+ * Warm cream capsule anchored above docked player/navigation chrome.
  */
 
-import type { FC, ReactNode } from 'react';
-import { Info, CheckCircle2, AlertCircle, X } from 'lucide-react';
-import { useUiStore, ToastType } from '../../stores/ui.store';
+import type { FC } from 'react';
+import { useLocation } from 'react-router-dom';
+import { usePlayerStore } from '../../stores/player.store';
+import { useRoomStore } from '../../stores/room.store';
+import { useUiStore } from '../../stores/ui.store';
 import { cn } from './Button';
-
-const iconMap: Record<ToastType, ReactNode> = {
-  info: <Info className="w-5 h-5 text-sky-400 shrink-0" />,
-  success: <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />,
-  error: <AlertCircle className="w-5 h-5 text-rose-400 shrink-0" />,
-};
-
-const borderMap: Record<ToastType, string> = {
-  info: 'border-sky-500/30',
-  success: 'border-emerald-500/30',
-  error: 'border-rose-500/30',
-};
 
 export const Toaster: FC = () => {
   const toast = useUiStore((state) => state.toast);
   const clearToast = useUiStore((state) => state.clearToast);
+  const isMobileKeyboardOpen = useUiStore((state) => state.isMobileKeyboardOpen);
+  const hasCurrentTrack = usePlayerStore((state) => Boolean(state.currentTrack));
+  const isFullPlayerOpen = usePlayerStore((state) => state.isFullPlayerOpen);
+  const isJoinedRoom = useRoomStore((state) => Boolean(state.room && state.isJoined));
+  const location = useLocation();
+  const isAdminRoute =
+    location.pathname === '/admin' || location.pathname.startsWith('/admin/');
 
   if (!toast) return null;
 
+  const isError = toast.type === 'error';
+  const hasBottomNav = !isAdminRoute && !isMobileKeyboardOpen && !isFullPlayerOpen;
+  const hasMiniPlayer = hasBottomNav && (hasCurrentTrack || isJoinedRoom);
+
+  const positionClass = hasMiniPlayer
+    ? 'bottom-[calc(126px+env(safe-area-inset-bottom,0px))] md:bottom-24'
+    : hasBottomNav
+      ? 'bottom-[calc(68px+env(safe-area-inset-bottom,0px))] md:bottom-6'
+      : 'bottom-[calc(16px+env(safe-area-inset-bottom,0px))] md:bottom-6';
+
   return (
     <div
-      aria-live="polite"
-      className="fixed top-5 left-1/2 -translate-x-1/2 z-toast max-w-sm w-[calc(100%-2rem)] pointer-events-none"
+      role={isError ? 'alert' : 'status'}
+      aria-live={isError ? 'assertive' : 'polite'}
+      data-testid="global-toast-container"
+      className={cn(
+        'fixed left-1/2 -translate-x-1/2 z-toast max-w-[min(calc(100vw-2rem),26rem)] pointer-events-none flex justify-center',
+        positionClass,
+      )}
     >
       <div
+        data-testid="global-toast-pill"
+        onClick={!toast.action ? clearToast : undefined}
         className={cn(
-          'pointer-events-auto flex items-center gap-3 px-4 py-3 rounded-2xl text-sm transition-all duration-200',
-          'animate-in slide-in-from-top-4 fade-in duration-200',
-          borderMap[toast.type],
+          'pointer-events-auto inline-flex items-center gap-2.5 max-w-full px-4 py-2 rounded-full text-xs font-medium leading-none transition-all duration-150',
+          !toast.action && 'cursor-pointer',
         )}
         style={{
-          backgroundColor: 'var(--bg-elevated)',
-          color: 'var(--text-primary)',
-          borderWidth: 'var(--border-width)',
-          boxShadow: 'var(--modal-shadow)',
+          backgroundColor: '#F5F0E6',
+          color: '#171613',
+          border: isError
+            ? '1px solid rgba(200, 75, 49, 0.42)'
+            : '1px solid rgba(23, 22, 19, 0.14)',
+          boxShadow: '0 4px 16px rgba(23, 22, 19, 0.12)',
         }}
+        title={toast.message}
       >
-        {iconMap[toast.type]}
-        <div className="flex-1 font-medium leading-5">{toast.message}</div>
+        <span className="truncate">{toast.message}</span>
         {toast.action && (
           <button
             type="button"
@@ -54,19 +69,12 @@ export const Toaster: FC = () => {
               clearToast();
               handler?.();
             }}
-            className="px-2.5 py-1 rounded-full text-xs font-semibold shrink-0 transition-opacity hover:opacity-90 theme-btn-primary"
+            className="shrink-0 font-semibold underline underline-offset-2 text-[11px]"
+            style={{ color: '#C84B31' }}
           >
             {toast.action.label}
           </button>
         )}
-        <button
-          onClick={clearToast}
-          aria-label="Dismiss toast"
-          className="p-1 rounded-md transition-colors hover:bg-[var(--bg-active)]"
-          style={{ color: 'var(--text-secondary)' }}
-        >
-          <X className="w-4 h-4" />
-        </button>
       </div>
     </div>
   );

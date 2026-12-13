@@ -112,19 +112,17 @@ export const PlaylistRow: FC<PlaylistRowProps> = ({
           onOpen(playlist);
         }
       }}
-      className="relative flex items-center gap-3 w-full min-w-0 rounded-2xl px-3 sm:px-4 py-3 min-h-[84px] cursor-pointer transition-colors hover:bg-[var(--bg-active)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+      className="relative flex items-center gap-3 w-full min-w-0 px-2 sm:px-3 py-2.5 min-h-[76px] border-b cursor-pointer transition-colors hover:bg-[var(--bg-elevated)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
       style={{
-        backgroundColor: 'var(--bg-surface)',
-        border: 'var(--border-width) solid var(--border-default)',
+        borderColor: 'var(--border-subtle)',
       }}
     >
       {/* Square 56x56 rounded-xl cover or 2x2 collage */}
       <div
         data-testid={`playlist-cover-${playlist.id}`}
-        className="w-14 h-14 aspect-square rounded-xl overflow-hidden shrink-0 border flex items-center justify-center"
+        className="w-14 h-14 aspect-square rounded-xl overflow-hidden shrink-0 flex items-center justify-center"
         style={{
           backgroundColor: 'var(--accent-soft)',
-          borderColor: 'var(--border-default)',
           color: 'var(--accent)',
         }}
       >
@@ -168,27 +166,19 @@ export const PlaylistRow: FC<PlaylistRowProps> = ({
       {/* Playlist metadata */}
       <div className="flex-1 min-w-0">
         <h3
-          className="text-sm font-semibold truncate"
+          className="text-sm font-medium font-sans truncate"
           style={{ color: 'var(--text-primary)' }}
         >
           {playlist.title}
         </h3>
         <p
-          className="text-xs truncate mt-0.5"
-          style={{ color: 'var(--text-muted)' }}
+          className="text-xs truncate mt-0.5 flex items-center gap-1.5"
+          style={{ color: 'var(--text-secondary)' }}
         >
-          {trackCount} {trackCount === 1 ? 'track' : 'tracks'}
-          {updatedLabel ? ` • Updated ${updatedLabel}` : ''}
-        </p>
-        <div className="mt-1 flex items-center gap-1.5 min-w-0">
           <span
             data-testid={`playlist-visibility-${playlist.id}`}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border shrink-0"
-            style={{
-              backgroundColor: 'var(--bg-elevated)',
-              borderColor: 'var(--border-default)',
-              color: 'var(--text-muted)',
-            }}
+            className="inline-flex items-center gap-1 shrink-0"
+            style={{ color: 'var(--text-muted)' }}
           >
             {playlist.isPublic ? (
               <>
@@ -202,7 +192,12 @@ export const PlaylistRow: FC<PlaylistRowProps> = ({
               </>
             )}
           </span>
-        </div>
+          <span style={{ color: 'var(--text-muted)' }}>·</span>
+          <span className="truncate">
+            {trackCount} {trackCount === 1 ? 'track' : 'tracks'}
+            {updatedLabel ? ` · ${updatedLabel}` : ''}
+          </span>
+        </p>
       </div>
 
       {/* Quick Actions */}

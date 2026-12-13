@@ -16,7 +16,7 @@ import {
   Play,
   Pause,
   FileUp,
-  Radio,
+  MoreHorizontal,
 } from 'lucide-react';
 import { playlistsApi } from '../api/playlists.api';
 import { catalogApi } from '../api/catalog.api';
@@ -30,18 +30,12 @@ import { useAudioPlayer } from '../hooks/use-audio-player';
 import { Modal } from '../components/common/Modal';
 import { M3uImportModal } from '../components/playlists/M3uImportModal';
 import { PlaylistRow } from '../components/playlists/PlaylistRow';
+import { TrackActionSheet } from '../components/common/TrackActionSheet';
 import { useUiStore } from '../stores/ui.store';
 import { LyricsAvailabilityBadge } from '../components/common/LyricsAvailabilityBadge';
+import { formatOptionalDuration } from '../utils/title-cleaner';
 
 type LibraryTab = 'playlists' | 'liked' | 'recent';
-
-function formatDuration(ms?: number): string {
-  if (!ms || ms <= 0) return '03:30';
-  const totalSec = Math.floor(ms / 1000);
-  const m = Math.floor(totalSec / 60);
-  const s = totalSec % 60;
-  return `${m < 10 ? '0' : ''}${m}:${s < 10 ? '0' : ''}${s}`;
-}
 
 function formatPlayedAt(isoDate: string): string {
   const date = new Date(isoDate);
@@ -120,6 +114,7 @@ export const LibraryPage: FC = () => {
 
   const [deletingPlaylist, setDeletingPlaylist] = useState<PlaylistDto | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [menuTrack, setMenuTrack] = useState<PlayableTrack | null>(null);
 
   const loadPlaylists = async () => {
     setIsLoading(true);
@@ -337,29 +332,38 @@ export const LibraryPage: FC = () => {
             setActiveTab('liked');
           }
         }}
-        className="rounded-[20px] p-4 sm:p-5 flex items-center justify-between gap-4 cursor-pointer transition-transform hover:-translate-y-0.5"
+        className="rounded-2xl p-4 flex items-center justify-between gap-4 cursor-pointer transition-colors hover:bg-[var(--bg-elevated)]"
         style={{
-          background: 'var(--gradient-dusty-rose)',
-          border: 'var(--border-width) solid var(--border-strong)',
-          boxShadow: 'var(--card-shadow)',
+          backgroundColor: 'var(--bg-surface)',
+          border: '1px solid var(--border-default)',
         }}
       >
         <div className="flex items-center gap-3.5 min-w-0">
-          <div className="w-11 h-11 rounded-2xl bg-black/15 border border-white/30 flex items-center justify-center text-white shrink-0">
+          <div
+            className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0"
+            style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent)' }}
+          >
             <Heart className="w-5 h-5 fill-current" />
           </div>
           <div className="min-w-0">
-            <h2 className="text-base sm:text-lg font-bold font-editorial-display text-white truncate">
+            <h2 className="text-base font-semibold font-sans truncate" style={{ color: 'var(--text-primary)' }}>
               Liked Songs
             </h2>
-            <p className="text-xs text-white/85 font-editorial-serif truncate">
+            <p className="text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
               {favoriteIds.length > 0
                 ? `${favoriteIds.length} saved track${favoriteIds.length === 1 ? '' : 's'} in your collection`
                 : 'Tap the heart on any playing track to keep it here'}
             </p>
           </div>
         </div>
-        <span className="px-3 py-1 rounded-full text-[11px] font-semibold bg-white/20 text-white border border-white/30 shrink-0">
+        <span
+          className="px-2.5 py-0.5 rounded-full text-[11px] font-mono tabular-nums shrink-0"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            color: 'var(--text-secondary)',
+            border: '1px solid var(--border-subtle)',
+          }}
+        >
           {favoriteIds.length}
         </span>
       </div>
@@ -450,7 +454,7 @@ export const LibraryPage: FC = () => {
           ) : (
             <div
               data-testid="library-playlists-list"
-              className="flex flex-col gap-2 min-w-0"
+              className="flex flex-col min-w-0"
             >
               {cloudPlaylists.map((pl) => {
                 const canManage = Boolean(
@@ -483,10 +487,11 @@ export const LibraryPage: FC = () => {
       {/* TAB CONTENT: Liked Songs */}
       {activeTab === 'liked' && (
         likedTracks.length > 0 ? (
-          <div className="divide-y" style={{ borderColor: 'var(--border-default)' }}>
+          <div className="-mx-2 sm:mx-0 min-w-0">
             {likedTracks.map((track) => {
               const isCurrent = activeTrack?.id === track.id || activeTrack?.trackId === track.id;
               const isPlayingThis = isCurrent && playbackState === 'playing';
+              const durationText = formatOptionalDuration(track.durationMs);
               return (
                 <div
                   key={track.id}
@@ -503,10 +508,10 @@ export const LibraryPage: FC = () => {
                       else void playbackService.playTrack(track, navigate, likedTracks);
                     }
                   }}
-                  className="flex items-center justify-between py-2.5 px-2 rounded-xl gap-3 cursor-pointer"
+                  className="flex items-center justify-between px-4 py-2.5 border-b gap-3 cursor-pointer hover:bg-[var(--bg-elevated)] transition-colors"
                   style={{
-                    backgroundColor: isCurrent ? 'var(--bg-active)' : 'transparent',
-                    borderColor: 'var(--border-default)',
+                    backgroundColor: isCurrent ? 'var(--bg-active)' : undefined,
+                    borderColor: 'var(--border-subtle)',
                   }}
                 >
                   <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -514,7 +519,6 @@ export const LibraryPage: FC = () => {
                       className="relative w-11 h-11 aspect-square rounded-lg overflow-hidden shrink-0 flex items-center justify-center"
                       style={{
                         backgroundColor: 'var(--bg-elevated)',
-                        border: '1px solid var(--border-default)',
                       }}
                     >
                       {track.coverUrl ? (
@@ -536,33 +540,36 @@ export const LibraryPage: FC = () => {
                     </div>
                     <div className="min-w-0 flex-1">
                       <div
-                        className="text-sm font-semibold truncate"
+                        className="text-[14px] font-medium font-sans truncate leading-snug"
                         style={{ color: isCurrent ? 'var(--accent)' : 'var(--text-primary)' }}
                       >
                         {track.title}
                       </div>
-                      <div className="text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
+                      <div className="text-[12px] truncate leading-snug" style={{ color: 'var(--text-secondary)' }}>
                         {track.artistName || 'Unknown Artist'}
                       </div>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <LyricsAvailabilityBadge format={track.lyricsFormat} compact />
-                    <span className="text-xs font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                      {formatDuration(track.durationMs)}
-                    </span>
+                    {durationText && (
+                      <span className="text-[11px] font-mono tabular-nums shrink-0" style={{ color: 'var(--text-muted)' }}>
+                        {durationText}
+                      </span>
+                    )}
                     <button
                       type="button"
+                      data-testid="track-menu-btn"
                       onClick={(e) => {
                         e.stopPropagation();
-                        void playbackService.addToQueue(track);
+                        setMenuTrack(track as PlayableTrack);
                       }}
-                      className="p-2 rounded-full"
+                      className="min-w-[44px] min-h-[44px] -mr-2 rounded-full flex items-center justify-center hover:bg-[var(--bg-active)]"
                       style={{ color: 'var(--text-secondary)' }}
-                      aria-label={`Add ${track.title} to queue`}
+                      aria-label={`More actions for ${track.title}`}
                     >
-                      <Plus className="w-4 h-4" />
+                      <MoreHorizontal className="w-4 h-4" />
                     </button>
                   </div>
                 </div>
@@ -602,7 +609,7 @@ export const LibraryPage: FC = () => {
         ) : recentItems.length > 0 ? (
           <div
             data-testid="recently-played-list"
-            className="flex flex-col gap-2 min-w-0"
+            className="-mx-2 sm:mx-0 flex flex-col min-w-0"
           >
             {recentItems.map((item) => {
               const playable = toPlayableHistoryTrack(item);
@@ -611,6 +618,7 @@ export const LibraryPage: FC = () => {
                 (item.canonicalTrackId && activeTrack?.canonicalTrackId === item.canonicalTrackId);
               const isPlayingThis = Boolean(isCurrent && playbackState === 'playing');
               const playedLabel = formatPlayedAt(item.playedAt);
+              const durationText = formatOptionalDuration(item.durationMs);
 
               return (
                 <div
@@ -629,10 +637,10 @@ export const LibraryPage: FC = () => {
                       else void playbackService.playTrack(playable, navigate, recentAsPlayable);
                     }
                   }}
-                  className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-2xl cursor-pointer transition-colors hover:bg-[var(--bg-active)] min-w-0"
+                  className="flex items-center justify-between gap-3 px-4 py-2.5 border-b cursor-pointer transition-colors hover:bg-[var(--bg-elevated)] min-w-0"
                   style={{
-                    backgroundColor: isCurrent ? 'var(--bg-active)' : 'var(--bg-surface)',
-                    border: 'var(--border-width) solid var(--border-default)',
+                    backgroundColor: isCurrent ? 'var(--bg-active)' : undefined,
+                    borderColor: 'var(--border-subtle)',
                   }}
                 >
                   <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -640,7 +648,6 @@ export const LibraryPage: FC = () => {
                       className="relative w-11 h-11 aspect-square rounded-lg overflow-hidden shrink-0 flex items-center justify-center"
                       style={{
                         backgroundColor: 'var(--bg-elevated)',
-                        border: '1px solid var(--border-default)',
                       }}
                     >
                       {item.coverUrl ? (
@@ -663,16 +670,21 @@ export const LibraryPage: FC = () => {
 
                     <div className="min-w-0 flex-1">
                       <div
-                        className="text-sm font-semibold truncate"
+                        className="text-[14px] font-medium font-sans truncate leading-snug"
                         style={{ color: isCurrent ? 'var(--accent)' : 'var(--text-primary)' }}
                       >
                         {item.title}
                       </div>
-                      <div className="flex items-center gap-1.5 text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
+                      <div className="flex items-center gap-1.5 text-[12px] truncate leading-snug" style={{ color: 'var(--text-secondary)' }}>
                         <span className="truncate">{item.artistName || 'Unknown Artist'}</span>
                         {playedLabel && (
                           <span className="shrink-0 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                            • {playedLabel}
+                            · {playedLabel}
+                          </span>
+                        )}
+                        {item.sourceMode === 'twin' && (
+                          <span className="shrink-0 text-[11px]" style={{ color: 'var(--jam-indicator)' }}>
+                            · Twin
                           </span>
                         )}
                       </div>
@@ -680,33 +692,23 @@ export const LibraryPage: FC = () => {
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0">
-                    {item.sourceMode === 'twin' && (
-                      <span
-                        className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border"
-                        style={{
-                          backgroundColor: 'var(--bg-elevated)',
-                          borderColor: 'var(--border-default)',
-                          color: 'var(--text-muted)',
-                        }}
-                      >
-                        <Radio className="w-2.5 h-2.5" style={{ color: 'var(--jam-indicator)' }} />
-                        <span>Twin</span>
+                    {durationText && (
+                      <span className="text-[11px] font-mono tabular-nums shrink-0" style={{ color: 'var(--text-muted)' }}>
+                        {durationText}
                       </span>
                     )}
-                    <span className="text-xs font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                      {formatDuration(item.durationMs)}
-                    </span>
                     <button
                       type="button"
+                      data-testid="track-menu-btn"
                       onClick={(e) => {
                         e.stopPropagation();
-                        void playbackService.addToQueue(playable);
+                        setMenuTrack(playable);
                       }}
-                      className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-[var(--bg-elevated)]"
+                      className="min-w-[44px] min-h-[44px] -mr-2 rounded-full flex items-center justify-center hover:bg-[var(--bg-active)]"
                       style={{ color: 'var(--text-secondary)' }}
-                      aria-label={`Add ${item.title} to queue`}
+                      aria-label={`More actions for ${item.title}`}
                     >
-                      <Plus className="w-4 h-4" />
+                      <MoreHorizontal className="w-4 h-4" />
                     </button>
                   </div>
                 </div>
@@ -933,6 +935,11 @@ export const LibraryPage: FC = () => {
         isOpen={isM3uModalOpen}
         onClose={() => setIsM3uModalOpen(false)}
         onImported={() => void loadPlaylists()}
+      />
+
+      <TrackActionSheet
+        track={menuTrack}
+        onClose={() => setMenuTrack(null)}
       />
     </div>
   );

@@ -86,6 +86,7 @@ export interface AdminDiscoveryConfigResponse {
   published: DiscoveryConfig | null;
   isPublished: boolean;
   publishedAt: string | null;
+  resolvedTracks?: Record<string, TrackDto>;
 }
 
 export const discoveryApi = {

@@ -7,15 +7,14 @@
   .glass-regular,
   .theme-card {
     background-color: var(--bg-surface);
-    border: var(--border-width) solid var(--border-strong);
-    box-shadow: var(--card-shadow);
+    border: 1px solid var(--border-default);
+    box-shadow: var(--shadow-sm);
     border-radius: var(--radius-card);
   }
 
   .theme-card-soft {
     background-color: var(--bg-surface);
-    border: var(--border-width) solid var(--border-default);
-    box-shadow: var(--shadow-sm);
+    border: 1px solid var(--border-subtle);
     border-radius: var(--radius-card);
   }
 

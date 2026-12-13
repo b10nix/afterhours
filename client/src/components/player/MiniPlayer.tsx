@@ -89,7 +89,7 @@ export const MiniPlayer: React.FC = () => {
 
   playbackDiagnostics.recordUiUpdate('MiniPlayer');
 
-  if (isMobileKeyboardOpen || isFullPlayerOpen) {
+  if (isMobileKeyboardOpen || isFullPlayerOpen || (!currentTrack && !isRoomPlayback)) {
     return null;
   }
 
@@ -139,8 +139,9 @@ export const MiniPlayer: React.FC = () => {
   };
 
   return (
-    <div className="fixed inset-x-0 z-mini-player px-3 sm:px-5 max-w-5xl mx-auto pointer-events-none bottom-[calc(78px+env(safe-area-inset-bottom,0px))] md:bottom-4">
+    <div className="fixed inset-x-0 z-mini-player px-2.5 sm:px-5 max-w-5xl mx-auto pointer-events-none bottom-[calc(64px+env(safe-area-inset-bottom,0px))] md:bottom-4">
       <div
+        data-testid="mini-player-bar"
         onClick={() => setFullPlayerOpen(true)}
         role="button"
         tabIndex={0}
@@ -150,23 +151,22 @@ export const MiniPlayer: React.FC = () => {
           }
         }}
         aria-label="Expand player"
-        className="pointer-events-auto relative w-full h-[54px] md:h-[70px] rounded-full md:rounded-[20px] transition-all duration-200 flex items-center justify-between px-2.5 md:px-4 gap-2.5 md:gap-3 overflow-hidden cursor-pointer select-none group active:scale-[0.995]"
+        className="pointer-events-auto relative w-full h-[52px] md:h-[64px] rounded-xl transition-all duration-200 flex items-center justify-between px-2.5 md:px-4 gap-2.5 md:gap-3 overflow-hidden cursor-pointer select-none group active:scale-[0.995]"
         style={{
-          backgroundColor: 'var(--bg-nav-mobile)',
-          border: 'var(--border-width) solid var(--border-default)',
-          backdropFilter: 'blur(24px)',
-          WebkitBackdropFilter: 'blur(24px)',
-          boxShadow: 'var(--pill-shadow)',
+          backgroundColor: 'var(--bg-surface)',
+          border: '1px solid var(--border-default)',
+          boxShadow: '0 2px 10px rgba(0, 0, 0, 0.06)',
           color: 'var(--text-primary)',
         }}
       >
-        {/* Left: Circular Framed Artwork + Shantell Sans Track Metadata */}
+        {/* Left: Square Framed Artwork + Clean Sans Track Metadata */}
         <div className="flex items-center gap-2.5 md:gap-3 min-w-0 flex-1 md:flex-initial md:w-[32%]">
           <div
-            className="relative w-10 h-10 md:w-11 md:h-11 aspect-square rounded-full md:rounded-lg flex-shrink-0 flex items-center justify-center overflow-hidden"
+            data-testid="mini-player-artwork"
+            className="relative w-[38px] h-[38px] md:w-11 md:h-11 aspect-square rounded-lg flex-shrink-0 flex items-center justify-center overflow-hidden"
             style={{
               backgroundColor: 'var(--bg-elevated)',
-              border: '1.25px solid var(--border-default)',
+              border: '1px solid var(--border-default)',
             }}
           >
             {artworkUrl ? (
@@ -178,14 +178,14 @@ export const MiniPlayer: React.FC = () => {
                 className={getArtworkImageClass(artworkUrl)}
               />
             ) : (
-              <Music className="w-5 h-5 opacity-80" style={{ color: 'var(--accent)' }} />
+              <Music className="w-4 h-4 opacity-80" style={{ color: 'var(--accent)' }} />
             )}
           </div>
 
           <div className="flex flex-col min-w-0 flex-1 text-left justify-center">
             <div className="flex items-center gap-1.5 min-w-0">
               <span
-                className="text-sm font-semibold font-editorial-display truncate leading-tight"
+                className="text-[13px] md:text-sm font-medium font-sans truncate leading-tight"
                 style={{ color: 'var(--text-primary)' }}
               >
                 {title}
@@ -341,9 +341,11 @@ export const MiniPlayer: React.FC = () => {
             <div className="flex-1">
               <ProgressBar compact />
             </div>
-            <span className="text-[10px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
-              {durationSec > 0 ? formatTime(durationSec) : '--:--'}
-            </span>
+            {durationSec > 0 && (
+              <span className="text-[10px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                {formatTime(durationSec)}
+              </span>
+            )}
           </div>
         </div>
 
@@ -381,12 +383,13 @@ export const MiniPlayer: React.FC = () => {
             />
           </div>
 
-          {/* Mobile Play/Pause + Next (Desktop uses center transport) */}
+          {/* Mobile Play/Pause (34px) + Next only on wider viewports */}
           <div className="flex md:hidden items-center gap-1">
             <button
               type="button"
+              data-testid="mini-player-mobile-play-btn"
               onClick={handlePlayPause}
-              className="w-9 h-9 rounded-full flex items-center justify-center transition-transform active:scale-95"
+              className="w-[34px] h-[34px] rounded-full flex items-center justify-center transition-transform active:scale-95"
               style={
                 playbackState === 'error'
                   ? {
@@ -437,7 +440,7 @@ export const MiniPlayer: React.FC = () => {
                 e.stopPropagation();
                 playbackService.playNext();
               }}
-              className="p-2 rounded-full transition-colors hover:bg-[var(--bg-active)]"
+              className="hidden sm:inline-flex p-2 rounded-full transition-colors hover:bg-[var(--bg-active)]"
               style={{ color: 'var(--text-secondary)' }}
               title="Next track"
               aria-label="Next track"

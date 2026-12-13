@@ -39,9 +39,17 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
   const { initializeAuth, isAuthenticated, initCompleted, user } = useAuthStore();
   const evaluateThemeOnboarding = useThemeStore((s) => s.evaluateOnboarding);
   const { activeModal, closeModal, isMobileKeyboardOpen } = useUiStore();
+  const hasCurrentTrack = usePlayerStore((s) => Boolean(s.currentTrack));
+  const isFullPlayerOpen = usePlayerStore((s) => s.isFullPlayerOpen);
+  const isJoinedRoom = useRoomStore((s) => Boolean(s.room && s.isJoined));
   const navigate = useNavigate();
   const location = useLocation();
   const isAdminRoute = location.pathname === '/admin' || location.pathname.startsWith('/admin/');
+  const hasMiniPlayer =
+    !isAdminRoute &&
+    !isMobileKeyboardOpen &&
+    !isFullPlayerOpen &&
+    (hasCurrentTrack || isJoinedRoom);
   const consumedStartParamRef = useRef<string | null>(null);
 
   useMobileKeyboard();
@@ -520,9 +528,16 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
             isAdminRoute
               ? 'pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))]'
               : isMobileKeyboardOpen
-                ? 'pb-6 md:pb-28'
-                : 'pb-36 md:pb-28'
+                ? 'pb-6 md:pb-24'
+                : hasMiniPlayer
+                  ? 'pb-36 md:pb-28'
+                  : 'pb-20 md:pb-24'
           }`}
+          style={
+            !isAdminRoute && !isMobileKeyboardOpen
+              ? { marginBottom: 'env(safe-area-inset-bottom, 0px)' }
+              : undefined
+          }
         >
           {children || <Outlet />}
         </main>

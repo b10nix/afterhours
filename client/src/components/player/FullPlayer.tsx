@@ -458,17 +458,16 @@ export const FullPlayer: React.FC = () => {
           </button>
         </header>
 
-        {/* 4.3 Framed Square Artwork */}
+        {/* 4.3 Clean Square Artwork */}
         <div className="w-full flex justify-center pt-1">
           <div
-            className="relative w-60 h-60 sm:w-72 sm:h-72 aspect-square shrink-0 rounded-[24px] p-2 flex items-center justify-center overflow-hidden"
+            className="relative w-60 h-60 sm:w-72 sm:h-72 aspect-square shrink-0 rounded-2xl flex items-center justify-center overflow-hidden"
             style={{
-              backgroundColor: 'var(--bg-surface)',
-              border: 'var(--border-width) solid var(--border-strong)',
-              boxShadow: 'var(--card-shadow)',
+              backgroundColor: 'var(--bg-elevated)',
+              border: '1px solid var(--border-subtle)',
             }}
           >
-            <div className="w-full h-full rounded-[16px] overflow-hidden flex items-center justify-center relative" style={{ backgroundColor: 'var(--bg-elevated)' }}>
+            <div className="w-full h-full overflow-hidden flex items-center justify-center relative" style={{ backgroundColor: 'var(--bg-elevated)' }}>
               {artworkUrl ? (
                 <img
                   src={artworkUrl}
@@ -576,7 +575,7 @@ export const FullPlayer: React.FC = () => {
         <div className="flex items-center justify-between gap-3 px-1 min-w-0">
           <div className="min-w-0 flex-1">
             <h2
-              className="text-xl sm:text-2xl font-bold italic font-editorial-display tracking-tight truncate"
+              className="text-xl sm:text-2xl font-semibold font-sans tracking-tight truncate"
               style={{ color: 'var(--text-primary)' }}
             >
               {title}
@@ -610,7 +609,7 @@ export const FullPlayer: React.FC = () => {
                 : {
                     backgroundColor: 'var(--bg-surface)',
                     color: 'var(--text-primary)',
-                    border: '1.25px solid var(--border-strong)',
+                    border: '1px solid var(--border-default)',
                   }
             }
           >
@@ -772,10 +771,10 @@ export const FullPlayer: React.FC = () => {
           <div
             data-testid="aura-settings-sheet"
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-sm rounded-t-[24px] sm:rounded-[24px] p-5 space-y-5"
+            className="w-full sm:max-w-sm rounded-t-2xl sm:rounded-2xl p-5 space-y-5"
             style={{
               backgroundColor: 'var(--bg-surface)',
-              border: 'var(--border-width) solid var(--border-strong)',
+              border: '1px solid var(--border-default)',
               boxShadow: 'var(--modal-shadow)',
             }}
           >
@@ -898,10 +897,10 @@ export const FullPlayer: React.FC = () => {
           <div
             data-testid="queue-bottom-sheet"
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-md rounded-t-[24px] sm:rounded-[24px] p-4 sm:p-5 flex flex-col gap-3 max-h-[75vh] overflow-y-auto"
+            className="w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl p-4 sm:p-5 flex flex-col gap-3 max-h-[75vh] overflow-y-auto"
             style={{
               backgroundColor: 'var(--bg-surface)',
-              border: 'var(--border-width) solid var(--border-strong)',
+              border: '1px solid var(--border-default)',
               boxShadow: 'var(--modal-shadow)',
             }}
           >
@@ -1228,7 +1227,6 @@ export const FullPlayer: React.FC = () => {
             style={{
               backgroundColor: 'var(--bg-surface)',
               borderColor: 'var(--border-default)',
-              boxShadow: 'var(--card-shadow)',
             }}
           >
             <ProgressBar />
