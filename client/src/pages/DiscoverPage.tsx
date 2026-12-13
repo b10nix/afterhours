@@ -1,5 +1,6 @@
 import { useEffect, useState, FC } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Compass, RefreshCw, Search } from 'lucide-react';
 import { discoveryApi, DiscoveryViewDto } from '../api/discovery.api';
 import { DiscoveryView } from '../components/discovery/DiscoveryView';
 
@@ -14,8 +15,8 @@ export const DiscoverPage: FC = () => {
     try {
       const data = await discoveryApi.getPublicDiscovery();
       setView(data);
-    } catch (err: any) {
-      setError(err?.message || 'Failed to load Discovery.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to load Discovery.');
     } finally {
       setIsLoading(false);
     }
@@ -25,25 +26,36 @@ export const DiscoverPage: FC = () => {
     void loadDiscovery();
   }, []);
 
+  const isCompletelyUnpublished =
+    Boolean(view) &&
+    !view?.isPublished &&
+    !view?.isPreview &&
+    (view?.trendingSongs.length ?? 0) === 0 &&
+    (view?.trendingAlbums.length ?? 0) === 0;
+
   return (
-    <div className="space-y-6 pb-8 animate-in fade-in duration-300 min-w-0">
-      <div className="flex items-center justify-between gap-3">
-        <div>
+    <div className="space-y-5 pb-8 animate-in fade-in duration-300 min-w-0">
+      <div className="flex items-center justify-between gap-3 min-w-0">
+        <div className="min-w-0">
           <h1
-            className="text-2xl sm:text-3xl font-bold font-editorial-display tracking-tight"
+            className="text-2xl sm:text-3xl font-sans font-bold tracking-tight"
             style={{ color: 'var(--text-primary)' }}
           >
             Discover
           </h1>
-          <p className="text-xs sm:text-sm mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-            Trending songs and albums curated for Afterhours
+          <p className="text-xs sm:text-sm mt-0.5 truncate" style={{ color: 'var(--text-secondary)' }}>
+            Curated tracks and albums for late-night listening
           </p>
         </div>
         <button
           type="button"
           onClick={() => void loadDiscovery()}
-          className="p-2 rounded-full transition-colors hover:bg-[var(--bg-elevated)]"
-          style={{ color: 'var(--text-secondary)' }}
+          className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center transition-colors hover:bg-[var(--bg-elevated)] border shrink-0"
+          style={{
+            color: 'var(--text-secondary)',
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-default)',
+          }}
           title="Refresh Discovery"
           aria-label="Refresh Discovery"
         >
@@ -57,17 +69,52 @@ export const DiscoverPage: FC = () => {
           <div className="h-44 rounded-2xl" style={{ backgroundColor: 'var(--bg-surface)' }} />
         </div>
       ) : error ? (
-        <div className="theme-card-soft p-6 text-center space-y-2">
+        <div className="theme-card-soft p-6 text-center space-y-3">
           <p className="text-sm font-medium" style={{ color: 'var(--danger)' }}>
             {error}
           </p>
           <button
             type="button"
             onClick={() => void loadDiscovery()}
-            className="theme-btn-primary px-4 py-1.5 rounded-full text-xs font-semibold"
+            className="theme-btn-primary min-h-[44px] px-5 rounded-full text-xs font-semibold"
           >
             Retry
           </button>
+        </div>
+      ) : isCompletelyUnpublished ? (
+        <div
+          data-testid="discovery-unpublished-empty"
+          className="theme-card-soft p-6 sm:p-8 text-center space-y-3"
+        >
+          <Compass className="w-7 h-7 mx-auto" style={{ color: 'var(--accent)' }} />
+          <div className="space-y-1 max-w-sm mx-auto">
+            <p className="text-base font-sans font-semibold" style={{ color: 'var(--text-primary)' }}>
+              Nothing curated on the front page yet
+            </p>
+            <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+              Search the catalog directly or browse your playlists and recently played tracks.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            <Link
+              to="/search"
+              className="theme-btn-primary min-h-[44px] px-5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5"
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span>Search Catalog</span>
+            </Link>
+            <Link
+              to="/library"
+              className="min-h-[44px] px-5 rounded-full text-xs font-semibold inline-flex items-center border"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'var(--border-default)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              Open Library
+            </Link>
+          </div>
         </div>
       ) : view ? (
         <DiscoveryView view={view} />

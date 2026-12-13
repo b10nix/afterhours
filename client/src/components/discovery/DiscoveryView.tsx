@@ -100,7 +100,7 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
           position: mode === 'next' ? 'next' : 'end',
         });
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       if (selectionIntent !== null && !playbackService.isSelectionIntentCurrent(selectionIntent)) {
         return;
       }
@@ -108,7 +108,7 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
       addToast({
         type: 'error',
         message:
-          err?.message ||
+          (err instanceof Error && err.message) ||
           `No reliable playable recording found for "${song.title}".`,
       });
     } finally {
@@ -153,13 +153,11 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
     for (const track of albumTracks) {
       await playbackService.addToQueue(track);
     }
+    addToast({ type: 'success', message: `Queued ${albumTracks.length} tracks.` });
   };
 
   return (
-    <div
-      data-testid="discovery-view"
-      className="space-y-8 pb-8 min-w-0"
-    >
+    <div data-testid="discovery-view" className="space-y-7 pb-8 min-w-0">
       {view.warnings.length > 0 && (
         <div
           className="rounded-xl p-3 text-xs"
@@ -175,37 +173,40 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
         </div>
       )}
 
-      {/* A. Trending Songs */}
-      <section data-testid="discovery-trending-songs" className="space-y-3 min-w-0">
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            <h2
-              className="text-lg sm:text-xl font-bold font-editorial-display tracking-tight"
-              style={{ color: 'var(--text-primary)' }}
-            >
-              Featured Songs
-            </h2>
-            <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              Selected by Afterhours
-            </p>
-          </div>
+      {/* A. Featured Songs (Compact Horizontal Editorial List) */}
+      <section data-testid="discovery-trending-songs" className="space-y-2.5 min-w-0">
+        <div className="flex items-baseline justify-between gap-2 px-0.5">
+          <h2
+            className="text-base sm:text-lg font-sans font-semibold tracking-tight"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            Featured Songs
+          </h2>
+          {view.trendingSongs.length > 0 && (
+            <span className="text-[11px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
+              {view.trendingSongs.length}
+            </span>
+          )}
         </div>
 
         {view.trendingSongs.length === 0 ? (
           <div
             data-testid="discovery-songs-empty"
-            className="theme-card-soft p-6 text-center space-y-1.5"
+            className="theme-card-soft p-5 text-center space-y-1.5"
           >
-            <Music2 className="w-6 h-6 mx-auto" style={{ color: 'var(--text-muted)' }} />
+            <Music2 className="w-5 h-5 mx-auto" style={{ color: 'var(--text-muted)' }} />
             <p className="text-sm font-medium" style={{ color: 'var(--text-secondary)' }}>
-              No trending songs configured yet
-            </p>
-            <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              An administrator can publish Trending Songs from Admin Discovery.
+              No featured songs published
             </p>
           </div>
         ) : (
-          <div>
+          <div
+            className="rounded-2xl border overflow-hidden min-w-0"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-default)',
+            }}
+          >
             {view.trendingSongs.map((song) => {
               const isUnavailable = !song.isPlayable || Boolean(unavailableIds[song.id]);
               const isResolving = resolvingId === song.id;
@@ -242,50 +243,52 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
         )}
       </section>
 
-      {/* B. Trending Albums */}
-      <section data-testid="discovery-trending-albums" className="space-y-3 min-w-0">
-        <div>
+      {/* B. Featured Albums */}
+      <section data-testid="discovery-trending-albums" className="space-y-2.5 min-w-0">
+        <div className="flex items-baseline justify-between gap-2 px-0.5">
           <h2
-            className="text-lg sm:text-xl font-bold font-editorial-display tracking-tight"
+            className="text-base sm:text-lg font-sans font-semibold tracking-tight"
             style={{ color: 'var(--text-primary)' }}
           >
             Featured Albums
           </h2>
-          <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            Selected by Afterhours
-          </p>
+          {view.trendingAlbums.length > 0 && (
+            <span className="text-[11px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
+              {view.trendingAlbums.length}
+            </span>
+          )}
         </div>
 
         {view.trendingAlbums.length === 0 ? (
           <div
             data-testid="discovery-albums-empty"
-            className="theme-card-soft p-6 text-center space-y-1.5"
+            className="theme-card-soft p-5 text-center space-y-1.5"
           >
-            <Disc3 className="w-6 h-6 mx-auto" style={{ color: 'var(--text-muted)' }} />
+            <Disc3 className="w-5 h-5 mx-auto" style={{ color: 'var(--text-muted)' }} />
             <p className="text-sm font-medium" style={{ color: 'var(--text-secondary)' }}>
-              No trending albums configured yet
-            </p>
-            <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              An administrator can configure Trending Albums from Admin Discovery.
+              No featured albums published
             </p>
           </div>
         ) : (
           <div
             className={
               isPreviewMobile
-                ? 'grid grid-cols-2 gap-3'
-                : 'grid grid-cols-2 sm:grid-cols-4 gap-3'
+                ? 'grid grid-cols-2 gap-3 min-w-0'
+                : 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 min-w-0'
             }
           >
             {view.trendingAlbums.map((album) => (
-              <div
+              <button
                 key={album.id}
+                type="button"
                 data-testid="discovery-album-card"
                 onClick={() => void handleOpenAlbum(album)}
-                className="group theme-card-soft p-3 transition-transform hover:-translate-y-0.5 flex flex-col gap-2.5 cursor-pointer"
+                className={`group theme-card-soft p-2.5 sm:p-3 transition-transform hover:-translate-y-0.5 flex flex-col gap-2 text-left min-w-0 w-full cursor-pointer ${
+                  !album.isPlayable ? 'opacity-75' : ''
+                }`}
               >
                 <div
-                  className="aspect-square w-full rounded-xl overflow-hidden flex items-center justify-center relative"
+                  className="aspect-square w-full rounded-xl overflow-hidden flex items-center justify-center relative shrink-0"
                   style={{
                     backgroundColor: 'var(--bg-elevated)',
                     border: '1px solid var(--border-default)',
@@ -295,23 +298,24 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
                     <img
                       src={album.artworkUrl}
                       alt={album.title}
+                      loading="lazy"
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                     />
                   ) : (
-                    <Disc3 className="w-9 h-9" style={{ color: 'var(--accent)' }} />
+                    <Disc3 className="w-8 h-8" style={{ color: 'var(--accent)' }} />
                   )}
                   <span
-                    className="absolute top-2 left-2 px-1.5 py-0.5 rounded text-[10px] font-mono"
+                    className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded text-[10px] font-mono"
                     style={{
                       backgroundColor: 'var(--bg-overlay)',
-                      color: 'var(--text-primary)',
+                      color: '#FFFFFF',
                     }}
                   >
                     #{album.rank}
                   </span>
                 </div>
 
-                <div className="min-w-0 space-y-0.5">
+                <div className="min-w-0 w-full space-y-0.5">
                   <h4
                     className="text-xs sm:text-sm font-semibold truncate"
                     style={{ color: 'var(--text-primary)' }}
@@ -321,141 +325,197 @@ export const DiscoveryView: React.FC<DiscoveryViewProps> = ({
                   <p className="text-[11px] truncate" style={{ color: 'var(--text-secondary)' }}>
                     {album.artistName}
                   </p>
-                  <div className="flex items-center justify-between gap-1 pt-0.5">
-                    <span
-                      className="text-[10px] truncate"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      {album.tagLabel
-                        ? album.tagLabel
-                        : album.isPlayable
-                          ? `${album.playableTrackCount} playable`
-                          : 'Tracklist view'}
-                    </span>
-                  </div>
+                  <p
+                    className="text-[10px] truncate tabular-nums"
+                    style={{ color: album.isPlayable ? 'var(--text-muted)' : 'var(--danger)' }}
+                  >
+                    {album.isPlayable
+                      ? `${album.playableTrackCount} ${album.playableTrackCount === 1 ? 'track' : 'tracks'}`
+                      : 'No playable tracks'}
+                  </p>
                 </div>
-              </div>
+              </button>
             ))}
           </div>
         )}
       </section>
 
-      {/* Album Tracklist Modal */}
+      {/* Album Detail Sheet / Modal */}
       {selectedAlbum && (
         <OverlayPortal isOpen={Boolean(selectedAlbum)} onClose={() => setSelectedAlbum(null)}>
           <div
-            className="w-full h-full flex items-center justify-center p-4"
+            className="w-full h-full flex items-end sm:items-center justify-center p-0 sm:p-4"
             style={{ backgroundColor: 'var(--bg-overlay)' }}
             onClick={() => setSelectedAlbum(null)}
           >
             <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="discovery-album-sheet-title"
               data-testid="discovery-album-modal"
               onClick={(e) => e.stopPropagation()}
-              className="theme-card w-full max-w-lg max-h-[85dvh] flex flex-col gap-4 p-5 overflow-y-auto"
+              className="theme-card w-full sm:max-w-lg max-h-[88dvh] rounded-t-[24px] sm:rounded-[24px] flex flex-col gap-4 p-4 sm:p-5 overflow-y-auto overflow-x-hidden min-w-0"
               style={{ paddingBottom: 'max(1.25rem, env(safe-area-inset-bottom, 0px))' }}
             >
-            <div className="flex items-start justify-between gap-3">
-              <div className="min-w-0">
-                <h3
-                  className="text-lg font-bold font-editorial-display truncate"
-                  style={{ color: 'var(--text-primary)' }}
-                >
-                  {selectedAlbum.title}
-                </h3>
-                <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-                  {selectedAlbum.artistName}
-                  {selectedAlbum.tagLabel ? ` · ${selectedAlbum.tagLabel}` : ''}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedAlbum(null)}
-                className="p-1.5 rounded-full hover:bg-[var(--bg-active)]"
-                style={{ color: 'var(--text-muted)' }}
-                aria-label="Close album tracklist"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {isLoadingAlbum ? (
-              <div className="py-8 flex items-center justify-center gap-2 text-xs" style={{ color: 'var(--text-muted)' }}>
-                <Loader2 className="w-4 h-4 animate-spin" />
-                <span>Loading tracklist...</span>
-              </div>
-            ) : albumTracks.length === 0 ? (
-              <div className="py-6 text-center space-y-2">
-                <p className="text-sm font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  No playable catalog tracks linked to this album yet
-                </p>
-              </div>
-            ) : (
-              <>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void handlePlayAlbum()}
-                    className="theme-btn-primary px-4 py-1.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5"
-                  >
-                    <Play className="w-3.5 h-3.5 fill-current" />
-                    <span>Play Album</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleQueueAlbum()}
-                    className="px-3.5 py-1.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5"
+              <div className="flex items-start justify-between gap-3 min-w-0">
+                <div className="flex items-start gap-3 min-w-0 flex-1">
+                  <div
+                    className="w-16 h-16 sm:w-20 sm:h-20 rounded-xl overflow-hidden shrink-0 border flex items-center justify-center"
                     style={{
                       backgroundColor: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-default)',
-                      color: 'var(--text-primary)',
+                      borderColor: 'var(--border-default)',
                     }}
                   >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add All to Queue</span>
-                  </button>
+                    {selectedAlbum.artworkUrl ? (
+                      <img
+                        src={selectedAlbum.artworkUrl}
+                        alt={selectedAlbum.title}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <Disc3 className="w-7 h-7" style={{ color: 'var(--accent)' }} />
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <h3
+                      id="discovery-album-sheet-title"
+                      className="text-base sm:text-lg font-sans font-bold leading-snug break-words"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      {selectedAlbum.title}
+                    </h3>
+                    <p
+                      className="text-xs sm:text-sm break-words"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      {selectedAlbum.artistName}
+                    </p>
+                    <p
+                      className="text-[11px] tabular-nums"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      {selectedAlbum.playableTrackCount} playable of {selectedAlbum.trackCount}{' '}
+                      {selectedAlbum.trackCount === 1 ? 'track' : 'tracks'}
+                    </p>
+                  </div>
                 </div>
 
-                <div className="divide-y" style={{ borderColor: 'var(--border-default)' }}>
-                  {albumTracks.map((t, idx) => (
-                    <div
-                      key={t.id}
-                      onClick={() =>
-                        !view.isPreview &&
-                        void playbackService.playTrack(t, navigate, albumTracks)
-                      }
-                      className="flex items-center justify-between gap-2 py-2 px-1.5 rounded-lg hover:bg-[var(--bg-elevated)] cursor-pointer"
+                <button
+                  type="button"
+                  onClick={() => setSelectedAlbum(null)}
+                  className="min-w-[44px] min-h-[44px] -mr-1.5 -mt-1.5 rounded-full flex items-center justify-center hover:bg-[var(--bg-active)] shrink-0"
+                  style={{ color: 'var(--text-secondary)' }}
+                  aria-label="Close album tracklist"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {selectedAlbum.description && (
+                <p
+                  className="text-xs leading-relaxed break-words"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {selectedAlbum.description}
+                </p>
+              )}
+
+              {isLoadingAlbum ? (
+                <div className="py-8 flex items-center justify-center gap-2 text-xs" style={{ color: 'var(--text-muted)' }}>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Loading tracklist...</span>
+                </div>
+              ) : albumTracks.length === 0 ? (
+                <div className="py-6 text-center space-y-1.5">
+                  <p className="text-sm font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    No playable catalog tracks linked to this album yet
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="discovery-album-play-btn"
+                      onClick={() => void handlePlayAlbum()}
+                      className="theme-btn-primary min-h-[44px] px-5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <span className="w-4 text-xs font-mono" style={{ color: 'var(--text-muted)' }}>
-                          {idx + 1}
-                        </span>
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium truncate" style={{ color: 'var(--text-primary)' }}>
-                            {t.title}
-                          </p>
-                          <p className="text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
-                            {t.artistName || t.artist?.name || selectedAlbum.artistName}
-                          </p>
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                      <span>Play Album</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="discovery-album-queue-btn"
+                      onClick={() => void handleQueueAlbum()}
+                      className="min-h-[44px] px-4 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        border: '1px solid var(--border-default)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Add All to Queue</span>
+                    </button>
+                  </div>
+
+                  <div className="divide-y min-w-0" style={{ borderColor: 'var(--border-default)' }}>
+                    {albumTracks.map((t, idx) => (
+                      <div
+                        key={t.id}
+                        data-testid={`discovery-album-track-${idx}`}
+                        onClick={() =>
+                          !view.isPreview &&
+                          void playbackService.playTrack(t, navigate, albumTracks)
+                        }
+                        className="flex items-center justify-between gap-2 py-2 px-1.5 min-h-[52px] rounded-xl hover:bg-[var(--bg-elevated)] cursor-pointer min-w-0"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                          <span
+                            className="w-5 text-xs font-mono text-right shrink-0 tabular-nums"
+                            style={{ color: 'var(--text-muted)' }}
+                          >
+                            {idx + 1}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                              {t.title}
+                            </p>
+                            <p className="text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
+                              {t.artistName || t.artist?.name || selectedAlbum.artistName}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          {t.durationMs > 0 && (
+                            <span
+                              className="text-[11px] font-mono tabular-nums hidden sm:inline mr-1"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              {formatDuration(t.durationMs)}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (!view.isPreview) void playbackService.addToQueue(t);
+                            }}
+                            className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center hover:bg-[var(--bg-active)]"
+                            style={{ color: 'var(--text-secondary)' }}
+                            title="Add to queue"
+                            aria-label={`Add ${t.title} to queue`}
+                          >
+                            <Plus className="w-4 h-4" />
+                          </button>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (!view.isPreview) void playbackService.addToQueue(t);
-                        }}
-                        className="p-1.5 rounded-full hover:bg-[var(--bg-active)]"
-                        style={{ color: 'var(--text-secondary)' }}
-                        title="Add to queue"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </>
-            )}
-          </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         </OverlayPortal>
       )}

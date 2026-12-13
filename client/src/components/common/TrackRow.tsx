@@ -60,7 +60,7 @@ export const TrackRow: React.FC<TrackRowProps> = ({
     <div
       data-testid="editorial-track-row"
       onClick={() => !isUnavailable && onPlay()}
-      className={`group flex items-center justify-between gap-2.5 py-2.5 px-2 border-b border-dashed transition-colors ${
+      className={`group flex items-center justify-between gap-2 py-2 px-2.5 min-h-[60px] min-w-0 border-b border-dashed transition-colors ${
         isUnavailable
           ? 'opacity-55 cursor-not-allowed'
           : 'hover:bg-[var(--bg-elevated)] cursor-pointer'
@@ -137,7 +137,7 @@ export const TrackRow: React.FC<TrackRowProps> = ({
         </div>
       </div>
 
-      <div className="flex items-center gap-1.5 shrink-0">
+      <div className="flex items-center gap-0.5 shrink-0">
         {lyricsFormat && <LyricsAvailabilityBadge format={lyricsFormat} compact />}
         {durationText && (
           <span
@@ -153,22 +153,26 @@ export const TrackRow: React.FC<TrackRowProps> = ({
           onClick={handleQuickSave}
           aria-label={isSaved ? `Remove ${title} from favorites` : `Save ${title} to favorites`}
           title={isSaved ? 'Saved' : 'Quick Save'}
-          className="w-7 h-7 rounded-full flex items-center justify-center transition-all shrink-0"
-          style={
-            isSaved
-              ? {
-                  backgroundColor: 'var(--jam-indicator)',
-                  color: '#FFFFFF',
-                  border: '1.25px solid var(--jam-indicator)',
-                }
-              : {
-                  backgroundColor: 'transparent',
-                  color: 'var(--text-secondary)',
-                  border: '1.25px solid var(--border-default)',
-                }
-          }
+          className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center transition-all shrink-0"
         >
-          {isSaved ? <Check className="w-3.5 h-3.5 stroke-[2.5px]" /> : <Plus className="w-3.5 h-3.5" />}
+          <span
+            className="w-7 h-7 rounded-full flex items-center justify-center"
+            style={
+              isSaved
+                ? {
+                    backgroundColor: 'var(--jam-indicator)',
+                    color: '#FFFFFF',
+                    border: '1.25px solid var(--jam-indicator)',
+                  }
+                : {
+                    backgroundColor: 'transparent',
+                    color: 'var(--text-secondary)',
+                    border: '1.25px solid var(--border-default)',
+                  }
+            }
+          >
+            {isSaved ? <Check className="w-3.5 h-3.5 stroke-[2.5px]" /> : <Plus className="w-3.5 h-3.5" />}
+          </span>
         </button>
 
         {!isUnavailable && (
@@ -181,7 +185,7 @@ export const TrackRow: React.FC<TrackRowProps> = ({
             }}
             aria-label={`More actions for ${title}`}
             title="Track options"
-            className="w-7 h-7 rounded-full flex items-center justify-center hover:bg-[var(--bg-active)] transition-colors shrink-0"
+            className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center hover:bg-[var(--bg-active)] transition-colors shrink-0"
             style={{ color: 'var(--text-secondary)' }}
           >
             <MoreHorizontal className="w-4 h-4" />

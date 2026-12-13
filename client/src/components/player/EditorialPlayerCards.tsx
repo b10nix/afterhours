@@ -160,26 +160,26 @@ export const EditorialPlayerCards: React.FC<EditorialPlayerCardsProps> = ({
               <LyricsAvailabilityBadge format={detectedLyricsFormat} compact />
             )}
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={() => void handleShareLyricsTrack()}
               aria-label="Share lyric note"
               title="Share"
-              className="p-1.5 rounded-full hover:bg-[var(--bg-active)]"
+              className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center hover:bg-[var(--bg-active)]"
               style={{ color: 'var(--text-secondary)' }}
             >
-              <Send className="w-3.5 h-3.5" />
+              <Send className="w-4 h-4" />
             </button>
             <button
               type="button"
               onClick={onOpenFullscreenLyrics}
               aria-label="Expand lyrics fullscreen"
               title="Fullscreen Lyrics"
-              className="p-1.5 rounded-full hover:bg-[var(--bg-active)]"
+              className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center hover:bg-[var(--bg-active)]"
               style={{ color: 'var(--text-secondary)' }}
             >
-              <Maximize2 className="w-3.5 h-3.5" />
+              <Maximize2 className="w-4 h-4" />
             </button>
           </div>
         </div>

@@ -1,13 +1,13 @@
 /**
  * LyricsViewer Component
- * M6.7 — Enhanced LRC (Word-by-Word), Standard LRC (Line-by-Line), and Plain Lyrics
+ * Enhanced LRC (Word-by-Word), Standard LRC (Line-by-Line), and Plain Lyrics.
  *
  * Consumes authoritative AudioEngine playhead telemetry for both Solo and Private Jam playback.
- * Never fabricates timestamps, cleanly handles track transitions without stale flashes,
- * supports tap-to-seek, manual scroll pause + "Follow playback" resume, and retry recovery.
+ * Memoizes individual lyric rows to prevent unnecessary full-tree re-renders on playback updates,
+ * keeps collapsed mode strictly non-scrollable, and cleans up rAF/DOM listeners on unmount.
  */
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlignLeft,
   ArrowDownCircle,
@@ -20,7 +20,7 @@ import { lyricsApi } from '../../api/lyrics.api';
 import { playbackDiagnostics } from '../../audio/playback-diagnostics';
 import { playbackService } from '../../services/playback.service';
 import { usePlayerStore } from '../../stores/player.store';
-import { LyricsDto, LyricsFormat } from '../../types/api.types';
+import { LyricsDto, LyricsFormat, LyricsLineSegmentDto } from '../../types/api.types';
 import {
   findActiveLineIndex,
   findActiveWordIndex,
@@ -47,7 +47,159 @@ export interface LyricsViewerProps {
   heightClassName?: string;
   collapsed?: boolean;
   suspended?: boolean;
+  /** Optional render counter callback used in automated performance verification tests */
+  onLineRender?: (lineIndex: number) => void;
 }
+
+interface LyricsSyncedLineRowProps {
+  segment: LyricsLineSegmentDto;
+  lineIndex: number;
+  isActiveLine: boolean;
+  isPastLine: boolean;
+  isEnhancedFormat: boolean;
+  activeWordIdx: number;
+  isInteractiveLine: boolean;
+  collapsed: boolean;
+  onSelectTime: (timeSec?: number) => void;
+  setActiveElement: (el: HTMLElement | null) => void;
+  onLineRender?: (lineIndex: number) => void;
+}
+
+const LyricsSyncedLineRow = React.memo<LyricsSyncedLineRowProps>(
+  ({
+    segment,
+    lineIndex,
+    isActiveLine,
+    isPastLine,
+    isEnhancedFormat,
+    activeWordIdx,
+    isInteractiveLine,
+    collapsed,
+    onSelectTime,
+    setActiveElement,
+    onLineRender,
+  }) => {
+    onLineRender?.(lineIndex);
+
+    const hasWords =
+      isEnhancedFormat && Array.isArray(segment.words) && segment.words.length > 0;
+    const textSizeClass = collapsed
+      ? 'text-base sm:text-lg leading-relaxed'
+      : isActiveLine
+        ? 'text-lg sm:text-2xl leading-relaxed'
+        : 'text-base sm:text-xl leading-relaxed';
+
+    const lineInner = hasWords ? (
+      <p
+        className={`font-editorial-display ${textSizeClass} font-semibold tracking-tight break-words`}
+      >
+        {segment.words!.map((word, wordIndex) => {
+          const isWordActive = isActiveLine && wordIndex === activeWordIdx;
+          const isWordSpoken =
+            isPastLine ||
+            (isActiveLine && activeWordIdx >= 0 && wordIndex < activeWordIdx);
+
+          const wordColor = isWordActive
+            ? 'var(--accent)'
+            : isWordSpoken
+              ? 'var(--text-primary)'
+              : isActiveLine
+                ? 'var(--text-secondary)'
+                : 'var(--text-muted)';
+
+          return (
+            <React.Fragment key={`${lineIndex}-w-${wordIndex}`}>
+              {word.leadingSpace && wordIndex > 0 ? ' ' : ''}
+              <span
+                data-testid={isWordActive ? `lyrics-active-word-${wordIndex}` : undefined}
+                data-word-active={isWordActive ? 'true' : 'false'}
+                className="inline rounded px-0.5 transition-colors duration-150"
+                style={{
+                  color: wordColor,
+                  backgroundColor: isWordActive ? 'var(--accent-soft)' : 'transparent',
+                }}
+              >
+                {word.text}
+              </span>
+              {word.trailingSpace ? ' ' : ''}
+            </React.Fragment>
+          );
+        })}
+      </p>
+    ) : (
+      <p
+        className={`font-editorial-display ${textSizeClass} font-semibold tracking-tight transition-colors duration-200 break-words`}
+        style={{
+          color: isActiveLine
+            ? 'var(--accent)'
+            : isPastLine
+              ? 'var(--text-secondary)'
+              : 'var(--text-muted)',
+        }}
+      >
+        {segment.text}
+      </p>
+    );
+
+    if (!isInteractiveLine) {
+      return (
+        <div
+          ref={isActiveLine ? setActiveElement : undefined}
+          data-testid={`lyrics-line-${lineIndex}`}
+          data-active={isActiveLine ? 'true' : 'false'}
+          className="w-full block text-center px-3 py-2 rounded-xl transition-colors duration-200 select-none min-w-0"
+          style={{
+            backgroundColor: isActiveLine ? 'var(--bg-active)' : 'transparent',
+          }}
+        >
+          {lineInner}
+        </div>
+      );
+    }
+
+    return (
+      <button
+        ref={isActiveLine ? setActiveElement : undefined}
+        type="button"
+        data-testid={`lyrics-line-${lineIndex}`}
+        data-active={isActiveLine ? 'true' : 'false'}
+        onClick={() => onSelectTime(segment.timeSec)}
+        className="w-full min-h-[44px] block text-center px-3 sm:px-4 py-2.5 rounded-xl transition-colors duration-200 cursor-pointer hover:bg-[var(--bg-elevated)] min-w-0"
+        style={{
+          backgroundColor: isActiveLine ? 'var(--bg-active)' : 'transparent',
+        }}
+      >
+        {lineInner}
+      </button>
+    );
+  },
+);
+LyricsSyncedLineRow.displayName = 'LyricsSyncedLineRow';
+
+interface LyricsPlainLinesListProps {
+  lines: string[];
+  collapsed: boolean;
+}
+
+const LyricsPlainLinesList = React.memo<LyricsPlainLinesListProps>(
+  ({ lines, collapsed }) => (
+    <div className={collapsed ? 'space-y-2.5 py-1' : 'space-y-3.5 py-2'}>
+      {lines.map((line, index) => (
+        <p
+          key={`plain-${index}`}
+          data-testid={`lyrics-plain-line-${index}`}
+          className={`font-editorial-serif ${
+            collapsed ? 'text-sm sm:text-base' : 'text-base sm:text-lg'
+          } leading-relaxed break-words`}
+          style={{ color: 'var(--text-primary)' }}
+        >
+          {line}
+        </p>
+      ))}
+    </div>
+  ),
+);
+LyricsPlainLinesList.displayName = 'LyricsPlainLinesList';
 
 export const LyricsViewer: React.FC<LyricsViewerProps> = ({
   trackId,
@@ -66,6 +218,7 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
   heightClassName = 'h-64 sm:h-72',
   collapsed = false,
   suspended = false,
+  onLineRender,
 }) => {
   const storePlaybackState = usePlayerStore((s) => s.playbackState);
   const storePlayheadSec = usePlayerStore((s) =>
@@ -93,6 +246,24 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const activeLineRef = useRef<HTMLElement | null>(null);
   const lookupSeqRef = useRef(0);
+  const lastPreviewDtoRef = useRef<LyricsDto | null | undefined>(previewDto);
+  const seekConfigRef = useRef({
+    collapsed,
+    disableSeek,
+    isPreviewMode,
+    onLineSelect,
+  });
+  seekConfigRef.current = {
+    collapsed,
+    disableSeek,
+    isPreviewMode,
+    onLineSelect,
+  };
+
+  const setActiveElement = useCallback((el: HTMLElement | null) => {
+    activeLineRef.current = el;
+  }, []);
+
   const syncAnchorRef = useRef<{
     baseSec: number;
     updatedAtMs: number;
@@ -220,10 +391,18 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
       setIsLoading(false);
       setIsUserScrolled(false);
       if (!previewDto) {
+        lastPreviewDtoRef.current = previewDto;
         setResolved(null);
         onLyricsFormatDetected?.(null);
         return;
       }
+      if (lastPreviewDtoRef.current === previewDto && resolved) {
+        onLyricsFormatDetected?.(
+          resolved.format === 'unavailable' ? null : resolved.format,
+        );
+        return;
+      }
+      lastPreviewDtoRef.current = previewDto;
       const normalized = resolveNormalizedLyrics(previewDto);
       setResolved(normalized);
       onLyricsFormatDetected?.(
@@ -235,7 +414,6 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
     let cancelled = false;
     const seq = ++lookupSeqRef.current;
 
-    // Immediately clear previous track lyrics to avoid stale display while fetching
     setResolved(null);
     setErrorMessage(null);
     setIsUserScrolled(false);
@@ -399,55 +577,48 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
     }
   }, [collapsed, activeLineIdx, isSynced, isUserScrolled]);
 
-  const visibleSyncedEntries = useMemo(() => {
+  const allSyncedEntries = useMemo(() => {
     if (!resolved || !isSynced) return [];
-    const entries = resolved.segments.map((segment, lineIndex) => ({ segment, lineIndex }));
-    if (!collapsed) return entries;
+    return resolved.segments.map((segment, lineIndex) => ({ segment, lineIndex }));
+  }, [resolved, isSynced]);
+
+  const visibleSyncedEntries = useMemo(() => {
+    if (!collapsed) return allSyncedEntries;
     const center = activeLineIdx >= 0 ? activeLineIdx : 0;
     const start = Math.max(0, center - 2);
-    const end = Math.min(entries.length, start + 5);
-    return entries.slice(start, end);
-  }, [resolved, isSynced, collapsed, activeLineIdx]);
+    const end = Math.min(allSyncedEntries.length, start + 5);
+    return allSyncedEntries.slice(start, end);
+  }, [allSyncedEntries, collapsed, activeLineIdx]);
 
   const visiblePlainLines = useMemo(() => {
     if (!resolved) return [];
     return collapsed ? resolved.plainLines.slice(0, 5) : resolved.plainLines;
   }, [resolved, collapsed]);
 
-  const handleFollowPlayback = () => {
+  const handleFollowPlayback = useCallback(() => {
     setIsUserScrolled(false);
-    const container = containerRef.current;
-    const lineEl = activeLineRef.current;
-    if (container && lineEl) {
-      const targetTop =
-        lineEl.offsetTop - container.clientHeight / 2 + lineEl.clientHeight / 2;
-      if (typeof container.scrollTo === 'function') {
-        container.scrollTo({
-          top: Math.max(0, targetTop),
-          behavior: 'smooth',
-        });
-      } else {
-        container.scrollTop = Math.max(0, targetTop);
-      }
-    }
-  };
+  }, []);
 
-  const handleSeekLine = (timeSec?: number) => {
-    if (collapsed) return;
+  const handleSeekLine = useCallback((timeSec?: number) => {
+    const cfg = seekConfigRef.current;
+    if (cfg.collapsed) return;
     if (typeof timeSec !== 'number' || !Number.isFinite(timeSec)) return;
     const targetSec = Math.max(0, timeSec);
     setIsUserScrolled(false);
-    if (onLineSelect) {
-      onLineSelect(targetSec);
+    if (cfg.onLineSelect) {
+      cfg.onLineSelect(targetSec);
       return;
     }
-    if (disableSeek || isPreviewMode) return;
+    if (cfg.disableSeek || cfg.isPreviewMode) return;
     void playbackService.seekTo(targetSec);
-  };
+  }, []);
 
-  const handleRetry = () => {
+  const handleRetry = useCallback(() => {
     setRetryNonce((n) => n + 1);
-  };
+  }, []);
+
+  const isInteractiveLine = !collapsed && (!disableSeek || Boolean(onLineSelect));
+  const isEnhancedFormat = resolved?.format === 'enhanced';
 
   if (isLoading) {
     return (
@@ -488,7 +659,7 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
           type="button"
           data-testid="lyrics-retry-btn"
           onClick={handleRetry}
-          className="px-4 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 transition-all active:scale-95 theme-btn-primary"
+          className="min-h-[44px] px-4 rounded-full text-xs font-semibold flex items-center gap-1.5 transition-all active:scale-95 theme-btn-primary"
         >
           <RefreshCw className="w-3.5 h-3.5" />
           Retry Lyrics
@@ -530,14 +701,14 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
             type="button"
             data-testid="lyrics-retry-btn"
             onClick={handleRetry}
-            className="px-3.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1.5 border transition-colors"
+            className="min-h-[44px] px-4 rounded-full text-xs font-medium flex items-center gap-1.5 border transition-colors"
             style={{
               backgroundColor: 'var(--bg-elevated)',
               color: 'var(--text-secondary)',
               borderColor: 'var(--border-default)',
             }}
           >
-            <RotateCcw className="w-3 h-3" />
+            <RotateCcw className="w-3.5 h-3.5" />
             Check Again
           </button>
         )}
@@ -550,16 +721,16 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
       data-testid="lyrics-viewer"
       data-lyrics-format={resolved.format}
       data-lyrics-collapsed={collapsed ? 'true' : 'false'}
-      className={`relative w-full ${collapsed ? 'h-auto' : heightClassName} rounded-2xl border flex flex-col overflow-hidden`}
+      className={`relative w-full ${collapsed ? 'h-auto' : heightClassName} rounded-2xl border flex flex-col overflow-hidden min-w-0`}
       style={{
         backgroundColor: 'var(--bg-surface)',
         borderColor: 'var(--border-default)',
         boxShadow: 'var(--card-shadow)',
       }}
     >
-      {/* Subtle Lyrics Format Header */}
+      {/* Lyrics Format Header */}
       <div
-        className="flex items-center justify-between px-4 py-2 border-b shrink-0"
+        className="flex items-center justify-between gap-2 px-4 py-2 border-b shrink-0 min-w-0"
         style={{
           backgroundColor: 'var(--bg-elevated)',
           borderColor: 'var(--border-default)',
@@ -569,7 +740,7 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
           <LyricsAvailabilityBadge format={resolved.format} compact />
           {resolved.instrumental && (
             <span
-              className="text-[10px] font-medium px-2 py-0.5 rounded-full"
+              className="text-[10px] font-medium px-2 py-0.5 rounded-full shrink-0"
               style={{
                 backgroundColor: 'var(--bg-active)',
                 color: 'var(--text-secondary)',
@@ -587,13 +758,13 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
             ? isSynced
               ? 'Synchronized'
               : 'Static lyrics'
-            : isSynced
+            : isInteractiveLine && isSynced
               ? 'Tap any line to seek'
               : 'Static lyrics'}
         </span>
       </div>
 
-      {/* Lyrics Canvas: non-scrollable overflow-hidden in collapsed mode, vertically scrollable in maximized mode */}
+      {/* Lyrics Canvas: strictly non-scrollable overflow-hidden in collapsed mode, vertically scrollable in maximized mode */}
       <div
         ref={containerRef}
         data-testid="lyrics-scroll-container"
@@ -602,6 +773,15 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
         }}
         onTouchMove={() => {
           if (!collapsed && isSynced) setIsUserScrolled(true);
+        }}
+        onKeyDown={(e) => {
+          if (
+            !collapsed &&
+            isSynced &&
+            ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown'].includes(e.key)
+          ) {
+            setIsUserScrolled(true);
+          }
         }}
         onScroll={(e) => {
           if (collapsed && e.currentTarget.scrollTop !== 0) {
@@ -612,7 +792,7 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
           collapsed
             ? 'overflow-hidden touch-pan-y overscroll-none py-4 pointer-events-none select-none space-y-2'
             : 'min-h-0 overflow-y-auto overscroll-contain py-6 space-y-2.5'
-        } px-4 sm:px-5 text-center`}
+        } px-3.5 sm:px-6 text-center min-w-0`}
         style={collapsed ? { overflow: 'hidden', overflowY: 'hidden', touchAction: 'pan-y' } : undefined}
       >
         {isSynced ? (
@@ -620,128 +800,28 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
             const isActiveLine = lineIndex === activeLineIdx;
             const isPastLine = activeLineIdx >= 0 && lineIndex < activeLineIdx;
             const hasWords =
-              resolved.format === 'enhanced' &&
-              Array.isArray(segment.words) &&
-              segment.words.length > 0;
-            const activeWordIdx =
-              isActiveLine && hasWords
-                ? activeWordIdxGlobal
-                : -1;
-            const isInteractiveLine = !collapsed && (!disableSeek || Boolean(onLineSelect));
-
-            const lineInner = hasWords ? (
-              <p className="font-editorial-display text-base sm:text-lg font-semibold leading-relaxed tracking-tight break-words">
-                {segment.words!.map((word, wordIndex) => {
-                  const isWordActive = isActiveLine && wordIndex === activeWordIdx;
-                  const isWordSpoken =
-                    isPastLine ||
-                    (isActiveLine && activeWordIdx >= 0 && wordIndex < activeWordIdx);
-
-                  const wordColor = isWordActive
-                    ? 'var(--accent)'
-                    : isWordSpoken
-                      ? 'var(--text-primary)'
-                      : isActiveLine
-                        ? 'var(--text-secondary)'
-                        : 'var(--text-muted)';
-
-                  return (
-                    <React.Fragment key={`${lineIndex}-w-${wordIndex}`}>
-                      {word.leadingSpace && wordIndex > 0 ? ' ' : ''}
-                      <span
-                        data-testid={
-                          isWordActive ? `lyrics-active-word-${wordIndex}` : undefined
-                        }
-                        data-word-active={isWordActive ? 'true' : 'false'}
-                        className="inline rounded px-0.5 transition-colors duration-150"
-                        style={{
-                          color: wordColor,
-                          backgroundColor: isWordActive
-                            ? 'var(--accent-soft)'
-                            : 'transparent',
-                        }}
-                      >
-                        {word.text}
-                      </span>
-                      {word.trailingSpace ? ' ' : ''}
-                    </React.Fragment>
-                  );
-                })}
-              </p>
-            ) : (
-              <p
-                className="font-editorial-display text-base sm:text-lg font-semibold leading-relaxed tracking-tight transition-colors duration-200 break-words"
-                style={{
-                  color: isActiveLine
-                    ? 'var(--accent)'
-                    : isPastLine
-                      ? 'var(--text-secondary)'
-                      : 'var(--text-muted)',
-                }}
-              >
-                {segment.text}
-              </p>
-            );
-
-            if (!isInteractiveLine) {
-              return (
-                <div
-                  key={`${segment.timeMs ?? lineIndex}-${lineIndex}`}
-                  ref={
-                    isActiveLine
-                      ? (el) => {
-                          activeLineRef.current = el;
-                        }
-                      : undefined
-                  }
-                  data-testid={`lyrics-line-${lineIndex}`}
-                  data-active={isActiveLine ? 'true' : 'false'}
-                  className="w-full block text-center px-3 py-2 rounded-xl transition-colors duration-200 select-none"
-                  style={{
-                    backgroundColor: isActiveLine ? 'var(--bg-active)' : 'transparent',
-                  }}
-                >
-                  {lineInner}
-                </div>
-              );
-            }
+              isEnhancedFormat && Array.isArray(segment.words) && segment.words.length > 0;
+            const activeWordIdx = isActiveLine && hasWords ? activeWordIdxGlobal : -1;
 
             return (
-              <button
+              <LyricsSyncedLineRow
                 key={`${segment.timeMs ?? lineIndex}-${lineIndex}`}
-                ref={
-                  isActiveLine
-                    ? (el) => {
-                        activeLineRef.current = el;
-                      }
-                    : undefined
-                }
-                type="button"
-                data-testid={`lyrics-line-${lineIndex}`}
-                data-active={isActiveLine ? 'true' : 'false'}
-                onClick={() => handleSeekLine(segment.timeSec)}
-                className="w-full block text-center px-3 py-2 rounded-xl transition-colors duration-200 cursor-pointer"
-                style={{
-                  backgroundColor: isActiveLine ? 'var(--bg-active)' : 'transparent',
-                }}
-              >
-                {lineInner}
-              </button>
+                segment={segment}
+                lineIndex={lineIndex}
+                isActiveLine={isActiveLine}
+                isPastLine={isPastLine}
+                isEnhancedFormat={Boolean(isEnhancedFormat)}
+                activeWordIdx={activeWordIdx}
+                isInteractiveLine={isInteractiveLine}
+                collapsed={collapsed}
+                onSelectTime={handleSeekLine}
+                setActiveElement={setActiveElement}
+                onLineRender={onLineRender}
+              />
             );
           })
         ) : (
-          <div className="space-y-3 py-1">
-            {visiblePlainLines.map((line, index) => (
-              <p
-                key={`plain-${index}`}
-                data-testid={`lyrics-plain-line-${index}`}
-                className="font-editorial-serif text-sm sm:text-base leading-relaxed break-words"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                {line}
-              </p>
-            ))}
-          </div>
+          <LyricsPlainLinesList lines={visiblePlainLines} collapsed={collapsed} />
         )}
       </div>
 
@@ -751,9 +831,9 @@ export const LyricsViewer: React.FC<LyricsViewerProps> = ({
           type="button"
           data-testid="lyrics-follow-btn"
           onClick={handleFollowPlayback}
-          className="absolute bottom-3 right-3 px-3 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 shadow-md transition-transform active:scale-95 theme-btn-primary"
+          className="absolute bottom-3 right-3 z-10 min-h-[44px] px-4 rounded-full text-xs font-semibold flex items-center gap-1.5 shadow-md transition-transform active:scale-95 theme-btn-primary"
         >
-          <ArrowDownCircle className="w-3.5 h-3.5" />
+          <ArrowDownCircle className="w-4 h-4" />
           Follow playback
         </button>
       )}

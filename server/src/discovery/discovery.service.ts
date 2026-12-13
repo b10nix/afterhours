@@ -88,14 +88,23 @@ export class DiscoveryService {
         limit: Math.min(Math.max(Number(albums.limit) || def.trendingAlbums.limit, 1), 40),
         customItems: Array.isArray(albums.customItems)
           ? albums.customItems
-              .filter((x: any) => x && typeof x.title === 'string' && typeof x.artistName === 'string')
+              .filter(
+                (x: any) =>
+                  x &&
+                  typeof x.title === 'string' &&
+                  x.title.trim().length > 0 &&
+                  typeof x.artistName === 'string' &&
+                  x.artistName.trim().length > 0,
+              )
               .map((x: any, idx: number) => ({
                 id: String(x.id || randomUUID()),
                 title: String(x.title).trim(),
                 artistName: String(x.artistName).trim(),
                 artworkUrl: sanitizeApprovedArtworkUrl(x.artworkUrl),
                 trackIds: Array.isArray(x.trackIds)
-                  ? x.trackIds.map((id: any) => String(id)).filter(Boolean)
+                  ? Array.from(
+                      new Set(x.trackIds.map((id: any) => String(id).trim()).filter(Boolean)),
+                    )
                   : [],
                 order: Number.isFinite(Number(x.order)) ? Number(x.order) : idx,
                 enabled: x.enabled !== false,
@@ -575,12 +584,13 @@ export class DiscoveryService {
         'track.sources',
         'source',
         `source.status = :activeStatus AND (
-          (source.source_type = :externalType AND source.external_id IS NOT NULL)
+          (source.source_type = :externalType AND source.external_id IS NOT NULL AND LOWER(COALESCE(source.provider, '')) != :excludedProvider)
           OR (source.source_type = :localFlacType AND source.media_asset_id IS NOT NULL)
         )`,
         {
           activeStatus: TrackSourceStatus.Active,
           externalType: TrackSourceType.External,
+          excludedProvider: 'deezer',
           localFlacType: TrackSourceType.LocalFlac,
         },
       )

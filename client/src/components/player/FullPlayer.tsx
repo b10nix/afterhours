@@ -23,7 +23,10 @@ import {
   RefreshCw,
   Plus,
   Play,
+  SkipBack,
+  SkipForward,
   Sparkles,
+  Pause,
   ChevronUp,
   ChevronDown as ChevronDownIcon,
   GripVertical,
@@ -167,9 +170,11 @@ export const FullPlayer: React.FC = () => {
     playbackErrorRetryable,
     isAutoplayBlocked,
     isPlaying,
+    isBuffering,
     currentRoom,
     isRoomPlayback,
     resumeBlockedAudio,
+    togglePlayPause,
   } = useAudioPlayer();
 
   playbackDiagnostics.recordUiUpdate('FullPlayer');
@@ -179,6 +184,7 @@ export const FullPlayer: React.FC = () => {
   const addToast = useUiStore((s) => s.addToast);
   const lyricNotesRef = useRef<HTMLDivElement | null>(null);
   const fullscreenLyricsDialogRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const [activeSheet, setActiveSheet] = useState<
     'none' | 'queue' | 'eq' | 'lyrics_fullscreen' | 'aura' | 'track_menu' | 'twin'
@@ -303,6 +309,8 @@ export const FullPlayer: React.FC = () => {
 
   useEffect(() => {
     if (activeSheet !== 'lyrics_fullscreen') return;
+    previousFocusRef.current =
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
     fullscreenLyricsDialogRef.current?.focus();
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -313,7 +321,12 @@ export const FullPlayer: React.FC = () => {
       }
     };
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      if (previousFocusRef.current?.isConnected) {
+        previousFocusRef.current.focus();
+      }
+    };
   }, [activeSheet]);
 
   if (!isFullPlayerOpen) return null;
@@ -1114,7 +1127,7 @@ export const FullPlayer: React.FC = () => {
       {/* Equalizer Drawer (Portal z-[80]) */}
       <EqDrawerModal isOpen={activeSheet === 'eq'} onClose={closeSheet} />
 
-      {/* Fullscreen Lyrics Modal (single scroll container inside LyricsViewer) */}
+      {/* Fullscreen Lyrics Modal (Editorial reader + integrated compact playback dock) */}
       {activeSheet === 'lyrics_fullscreen' && (
         <div
           ref={fullscreenLyricsDialogRef}
@@ -1129,21 +1142,72 @@ export const FullPlayer: React.FC = () => {
               closeSheet();
             }
           }}
-          className="fixed inset-0 z-[70] flex flex-col p-4 sm:p-6 overflow-hidden outline-none"
-          style={{ backgroundColor: 'var(--bg-canvas)' }}
+          className="fixed inset-0 z-[70] flex flex-col px-3.5 sm:px-6 overflow-hidden outline-none min-w-0"
+          style={{
+            backgroundColor: 'var(--bg-canvas)',
+            paddingTop: 'max(0.75rem, env(safe-area-inset-top, 0px))',
+            paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom, 0px))',
+          }}
         >
-          <div className="max-w-lg w-full mx-auto flex items-center justify-between pb-3 border-b shrink-0" style={{ borderColor: 'var(--border-default)' }}>
-            <span className="font-editorial-display font-bold text-base">✦ Lyric Notes</span>
+          {/* Editorial Reader Header */}
+          <div
+            className="max-w-2xl w-full mx-auto flex items-center justify-between gap-3 pb-3 border-b shrink-0 min-w-0"
+            style={{ borderColor: 'var(--border-default)' }}
+          >
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+              <div
+                className="w-10 h-10 rounded-xl overflow-hidden shrink-0 border flex items-center justify-center"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--border-default)',
+                }}
+              >
+                {artworkUrl ? (
+                  <img
+                    src={artworkUrl}
+                    alt={title}
+                    className={getArtworkImageClass(artworkUrl)}
+                  />
+                ) : (
+                  <Music className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <p
+                  data-testid="fullscreen-lyrics-title"
+                  className="font-sans font-semibold text-sm sm:text-base truncate"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  {title}
+                </p>
+                <p
+                  data-testid="fullscreen-lyrics-artist"
+                  className="text-xs truncate"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {artist}
+                </p>
+              </div>
+            </div>
+
             <button
               type="button"
+              data-testid="fullscreen-lyrics-close-btn"
               onClick={closeSheet}
               aria-label="Close fullscreen lyrics"
-              className="p-2 rounded-full hover:bg-[var(--bg-active)]"
+              className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center hover:bg-[var(--bg-active)] border shrink-0"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-default)',
+                color: 'var(--text-primary)',
+              }}
             >
               <X className="w-5 h-5" />
             </button>
           </div>
-          <div className="max-w-lg w-full mx-auto flex-1 min-h-0 py-4 flex flex-col">
+
+          {/* Single-Container Scrollable Lyrics Canvas */}
+          <div className="max-w-2xl w-full mx-auto flex-1 min-h-0 py-2.5 sm:py-3.5 flex flex-col min-w-0">
             <LyricsViewer
               trackId={trackId}
               trackTitle={currentTrack?.title}
@@ -1155,6 +1219,93 @@ export const FullPlayer: React.FC = () => {
               onLyricsFormatDetected={setDetectedLyricsFormat}
               heightClassName="flex-1 min-h-0"
             />
+          </div>
+
+          {/* Integrated Compact Playback Dock (Reuses canonical ProgressBar & playbackService) */}
+          <div
+            data-testid="fullscreen-lyrics-playback-dock"
+            className="max-w-2xl w-full mx-auto shrink-0 rounded-2xl border px-3.5 sm:px-5 pt-2 pb-2.5 space-y-1.5 min-w-0"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-default)',
+              boxShadow: 'var(--card-shadow)',
+            }}
+          >
+            <ProgressBar />
+            <div className="flex items-center justify-center gap-4 pt-0.5">
+              <button
+                type="button"
+                data-testid="fullscreen-lyrics-prev-btn"
+                onClick={() => playbackService.playPrevious()}
+                aria-label="Previous track"
+                title="Previous track"
+                className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center hover:bg-[var(--bg-active)] transition-colors shrink-0"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                <SkipBack className="w-5 h-5 fill-current" />
+              </button>
+
+              <button
+                type="button"
+                data-testid="fullscreen-lyrics-play-pause-btn"
+                onClick={() => {
+                  if (playbackState === 'error') {
+                    void playbackService.retryJamPlayback();
+                    return;
+                  }
+                  togglePlayPause();
+                }}
+                aria-label={
+                  playbackState === 'error'
+                    ? 'Retry Playback'
+                    : isPlaying || isBuffering
+                      ? 'Pause'
+                      : 'Play'
+                }
+                title={
+                  playbackState === 'error'
+                    ? 'Retry Playback'
+                    : isPlaying || isBuffering
+                      ? 'Pause'
+                      : 'Play'
+                }
+                className="w-12 h-12 rounded-full flex items-center justify-center transition-transform active:scale-95 shrink-0"
+                style={
+                  playbackState === 'error'
+                    ? {
+                        backgroundColor: 'var(--danger-soft)',
+                        color: 'var(--danger)',
+                        border: '1.25px solid var(--danger)',
+                      }
+                    : {
+                        backgroundColor: 'var(--button-primary-bg)',
+                        color: 'var(--button-primary-text)',
+                        border: '1.25px solid var(--border-strong)',
+                        boxShadow: 'var(--pill-shadow)',
+                      }
+                }
+              >
+                {playbackState === 'error' ? (
+                  <RefreshCw className="w-5 h-5" />
+                ) : isPlaying || isBuffering ? (
+                  <Pause className="w-5 h-5 fill-current" />
+                ) : (
+                  <Play className="w-5 h-5 fill-current ml-0.5" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                data-testid="fullscreen-lyrics-next-btn"
+                onClick={() => playbackService.playNext()}
+                aria-label="Next track"
+                title="Next track"
+                className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center hover:bg-[var(--bg-active)] transition-colors shrink-0"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                <SkipForward className="w-5 h-5 fill-current" />
+              </button>
+            </div>
           </div>
         </div>
       )}
