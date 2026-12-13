@@ -7,9 +7,9 @@ export interface UpdateProfileInput {
   avatarUrl?: string;
   favoriteGenres?: string[];
   isPublic?: boolean;
-  currentlyListeningVisibility?: 'public' | 'friends' | 'private';
-  favoritesVisibility?: 'public' | 'friends' | 'private';
-  playlistsVisibility?: 'public' | 'friends' | 'private';
+  currentlyListeningVisibility?: 'public' | 'followers' | 'private';
+  favoritesVisibility?: 'public' | 'followers' | 'private';
+  playlistsVisibility?: 'public' | 'followers' | 'private';
 }
 
 export const profileApi = {

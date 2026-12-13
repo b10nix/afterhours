@@ -191,4 +191,33 @@ describe('AuthStore Telegram & Browser Authentication', () => {
     expect(state.user).toBeNull();
     expect(state.accessToken).toBeNull();
   });
+
+  it('deduplicates concurrent logout calls so authApi.logout is invoked once', async () => {
+    localStorage.setItem('afterhours_access_token', 'active-token');
+    apiClient.setToken('active-token');
+    useAuthStore.setState({
+      user: mockUser,
+      accessToken: 'active-token',
+      isAuthenticated: true,
+      initCompleted: true,
+    });
+
+    let resolveLogout!: (v: any) => void;
+    const logoutSpy = vi.spyOn(authApi, 'logout').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveLogout = resolve;
+        }),
+    );
+
+    const p1 = useAuthStore.getState().logout();
+    const p2 = useAuthStore.getState().logout();
+    await Promise.resolve();
+    resolveLogout({ success: true });
+    await Promise.all([p1, p2]);
+
+    expect(logoutSpy).toHaveBeenCalledTimes(1);
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
+    expect(localStorage.getItem('afterhours_access_token')).toBeNull();
+  });
 });

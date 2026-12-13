@@ -9,13 +9,14 @@
 import { create } from 'zustand';
 import { authApi } from '../api/auth.api';
 import { apiClient } from '../api/client';
-import { SafeUserDto } from '../types/api.types';
+import { SafeProfileDto, SafeUserDto } from '../types/api.types';
 import { telegramService } from '../services/telegram.service';
 import { useHistoryStore } from './history.store';
 
 const TOKEN_STORAGE_KEY = 'afterhours_access_token';
 
 let inFlightInitPromise: Promise<void> | null = null;
+let inFlightLogoutPromise: Promise<void> | null = null;
 
 interface AuthState {
   user: SafeUserDto | null;
@@ -31,6 +32,7 @@ interface AuthState {
   loginWithDev: (username?: string, role?: 'user' | 'admin') => Promise<void>;
   logout: () => Promise<void>;
   refreshProfile: () => Promise<void>;
+  patchProfile: (partial: Partial<SafeProfileDto>) => void;
   clearError: () => void;
   setAccessToken: (token: string | null) => void;
 }
@@ -214,22 +216,32 @@ export const useAuthStore = create<AuthState>((set) => {
     },
 
     logout: async () => {
-      set({ isLoading: true });
-      try {
-        await authApi.logout();
-      } catch (err) {
-        console.warn('[AuthStore] Logout error:', err);
-      } finally {
-        localStorage.removeItem(TOKEN_STORAGE_KEY);
-        apiClient.setToken(null);
-        useHistoryStore.getState().reset();
-        set({
-          user: null,
-          accessToken: null,
-          isAuthenticated: false,
-          isLoading: false,
-        });
+      if (inFlightLogoutPromise) {
+        return inFlightLogoutPromise;
       }
+
+      inFlightLogoutPromise = (async () => {
+        set({ isLoading: true });
+        try {
+          await authApi.logout();
+        } catch (err) {
+          console.warn('[AuthStore] Logout error:', err);
+        } finally {
+          localStorage.removeItem(TOKEN_STORAGE_KEY);
+          apiClient.setToken(null);
+          useHistoryStore.getState().reset();
+          set({
+            user: null,
+            accessToken: null,
+            isAuthenticated: false,
+            isLoading: false,
+          });
+        }
+      })().finally(() => {
+        inFlightLogoutPromise = null;
+      });
+
+      return inFlightLogoutPromise;
     },
 
     refreshProfile: async () => {
@@ -239,6 +251,21 @@ export const useAuthStore = create<AuthState>((set) => {
       } catch (err: any) {
         console.warn('[AuthStore] Failed to refresh user profile:', err);
       }
+    },
+
+    patchProfile: (partial: Partial<SafeProfileDto>) => {
+      set((state) => {
+        if (!state.user) return state;
+        return {
+          user: {
+            ...state.user,
+            profile: {
+              ...state.user.profile,
+              ...partial,
+            },
+          },
+        };
+      });
     },
 
     clearError: () => set({ error: null }),

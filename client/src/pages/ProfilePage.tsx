@@ -78,11 +78,7 @@ export const ProfilePage: FC = () => {
   );
 
   const visibilityLabel =
-    user?.profile?.currentlyListeningVisibility === 'private'
-      ? 'Private'
-      : user?.profile?.currentlyListeningVisibility === 'friends'
-        ? 'Friends'
-        : 'Public';
+    user?.profile?.currentlyListeningVisibility === 'public' ? 'Public' : 'Private';
 
   const joinedLabel = formatMemberSince(user?.createdAt);
 

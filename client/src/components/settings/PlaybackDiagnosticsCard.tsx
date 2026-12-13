@@ -19,10 +19,18 @@ const CATEGORY_LABELS: Record<
 
 export interface PlaybackDiagnosticsCardProps {
   onNotify?: (message: string, type?: 'success' | 'info' | 'error') => void;
+  defaultExpanded?: boolean;
+  hideHeader?: boolean;
 }
 
-export const PlaybackDiagnosticsCard: React.FC<PlaybackDiagnosticsCardProps> = ({ onNotify }) => {
-  const [expanded, setExpanded] = useState(() => playbackDiagnostics.isEnabled());
+export const PlaybackDiagnosticsCard: React.FC<PlaybackDiagnosticsCardProps> = ({
+  onNotify,
+  defaultExpanded = false,
+  hideHeader = false,
+}) => {
+  const [expanded, setExpanded] = useState(
+    () => defaultExpanded || hideHeader || playbackDiagnostics.isEnabled(),
+  );
   const [snapshot, setSnapshot] = useState<PlaybackDiagnosticsSnapshot>(() =>
     playbackDiagnostics.getSnapshot(),
   );
@@ -80,6 +88,151 @@ export const PlaybackDiagnosticsCard: React.FC<PlaybackDiagnosticsCardProps> = (
   const primaryLabel = CATEGORY_LABELS[snapshot.attributionSummary.primaryCategory];
   const isHealthy = snapshot.attributionSummary.primaryCategory === 'healthy';
 
+  const statusPill = (
+    <span
+      data-testid="playback-diagnostics-status-pill"
+      className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold"
+      style={{
+        backgroundColor: snapshot.enabled ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+        color: snapshot.enabled ? 'var(--accent)' : 'var(--text-muted)',
+      }}
+    >
+      {snapshot.enabled ? 'Active' : 'Off'}
+    </span>
+  );
+
+  const bodyPanel = (
+    <div
+      className="rounded-xl p-3 space-y-2.5 border text-xs"
+      style={{
+        backgroundColor: 'var(--bg-surface)',
+        borderColor: 'var(--border-default)',
+      }}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <p className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+              High-Frequency Telemetry Monitor
+            </p>
+            {hideHeader && statusPill}
+          </div>
+          <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+            Zero overhead when off. Separates network, MSE, AudioContext, and UI jank.
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={snapshot.enabled}
+          data-testid="playback-diagnostics-toggle-btn"
+          onClick={handleToggleEnabled}
+          className="px-3 py-1 rounded-full text-[11px] font-semibold shrink-0 transition-colors"
+          style={
+            snapshot.enabled
+              ? {
+                  backgroundColor: 'var(--button-primary-bg)',
+                  color: 'var(--button-primary-text)',
+                }
+              : {
+                  backgroundColor: 'var(--bg-elevated)',
+                  color: 'var(--text-secondary)',
+                  border: '1px solid var(--border-default)',
+                }
+          }
+        >
+          {snapshot.enabled ? 'Enabled' : 'Enable'}
+        </button>
+      </div>
+
+      <div
+        className="rounded-lg px-2.5 py-2 border flex items-center justify-between gap-2"
+        style={{
+          backgroundColor: 'var(--bg-elevated)',
+          borderColor: 'var(--border-default)',
+        }}
+      >
+        <span style={{ color: 'var(--text-muted)' }}>Bottleneck Attribution</span>
+        <span
+          data-testid="playback-diagnostics-attribution"
+          className="font-semibold"
+          style={{ color: isHealthy ? 'var(--accent)' : 'var(--danger)' }}
+        >
+          {primaryLabel}
+        </span>
+      </div>
+
+      <div
+        className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums"
+        style={{ color: 'var(--text-secondary)' }}
+      >
+        <span>Audio Graph: {snapshot.audio.audioGraphMode}</span>
+        <span>Ctx: {snapshot.audio.audioContextState}</span>
+        <span>Runway: {snapshot.mse.bufferRunwaySec.toFixed(2)}s</span>
+        <span>Appends: {snapshot.mse.appendCount}</span>
+        <span>Frag p95: {snapshot.mse.fragmentIntervalMs.p95}ms</span>
+        <span>Frag Max: {snapshot.mse.fragmentIntervalMs.max}ms</span>
+        <span>Long Tasks: {snapshot.performance.longTaskCount}</span>
+        <span>LRC Div: {snapshot.performance.maxLrcAudioDivergenceSec.toFixed(2)}s</span>
+        <span>UI Full: {snapshot.performance.uiRenderCounts.FullPlayer}</span>
+        <span>UI LRC: {snapshot.performance.uiRenderCounts.LyricsViewer}</span>
+      </div>
+
+      <div className="flex flex-wrap gap-2 pt-1">
+        <button
+          type="button"
+          data-testid="playback-diagnostics-mark-stutter-btn"
+          onClick={handleMarkStutter}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-medium"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-default)',
+            color: 'var(--text-primary)',
+          }}
+        >
+          <Flag className="w-3 h-3" />
+          Mark Stutter
+        </button>
+        <button
+          type="button"
+          data-testid="playback-diagnostics-copy-btn"
+          onClick={() => void handleCopyJson()}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-medium"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-default)',
+            color: 'var(--text-primary)',
+          }}
+        >
+          <Copy className="w-3 h-3" />
+          {copied ? 'Copied' : 'Copy JSON'}
+        </button>
+        <button
+          type="button"
+          data-testid="playback-diagnostics-reset-btn"
+          onClick={handleReset}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-medium"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-default)',
+            color: 'var(--text-secondary)',
+          }}
+        >
+          <RotateCcw className="w-3 h-3" />
+          Reset
+        </button>
+      </div>
+    </div>
+  );
+
+  if (hideHeader) {
+    return (
+      <section data-testid="playback-diagnostics-card" className="space-y-3">
+        {bodyPanel}
+      </section>
+    );
+  }
+
   return (
     <section
       data-testid="playback-diagnostics-card"
@@ -96,140 +249,12 @@ export const PlaybackDiagnosticsCard: React.FC<PlaybackDiagnosticsCardProps> = (
         <div className="flex items-center gap-2">
           <Activity className="w-4 h-4" style={{ color: 'var(--accent)' }} />
           <span>Playback Diagnostics</span>
-          <span
-            data-testid="playback-diagnostics-status-pill"
-            className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold"
-            style={{
-              backgroundColor: snapshot.enabled ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-              color: snapshot.enabled ? 'var(--accent)' : 'var(--text-muted)',
-            }}
-          >
-            {snapshot.enabled ? 'Active' : 'Off'}
-          </span>
+          {statusPill}
         </div>
         {expanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
       </button>
 
-      {expanded && (
-        <div
-          className="rounded-xl p-3 space-y-2.5 border text-xs"
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-default)',
-          }}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <p className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-                High-Frequency Telemetry Monitor
-              </p>
-              <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                Zero overhead when off. Separates network, MSE, AudioContext, and UI jank.
-              </p>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={snapshot.enabled}
-              data-testid="playback-diagnostics-toggle-btn"
-              onClick={handleToggleEnabled}
-              className="px-3 py-1 rounded-full text-[11px] font-semibold shrink-0 transition-colors"
-              style={
-                snapshot.enabled
-                  ? {
-                      backgroundColor: 'var(--button-primary-bg)',
-                      color: 'var(--button-primary-text)',
-                    }
-                  : {
-                      backgroundColor: 'var(--bg-elevated)',
-                      color: 'var(--text-secondary)',
-                      border: '1px solid var(--border-default)',
-                    }
-              }
-            >
-              {snapshot.enabled ? 'Enabled' : 'Enable'}
-            </button>
-          </div>
-
-          <div
-            className="rounded-lg px-2.5 py-2 border flex items-center justify-between gap-2"
-            style={{
-              backgroundColor: 'var(--bg-elevated)',
-              borderColor: 'var(--border-default)',
-            }}
-          >
-            <span style={{ color: 'var(--text-muted)' }}>Bottleneck Attribution</span>
-            <span
-              data-testid="playback-diagnostics-attribution"
-              className="font-semibold"
-              style={{ color: isHealthy ? 'var(--accent)' : 'var(--danger)' }}
-            >
-              {primaryLabel}
-            </span>
-          </div>
-
-          <div
-            className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            <span>Audio Graph: {snapshot.audio.audioGraphMode}</span>
-            <span>Ctx: {snapshot.audio.audioContextState}</span>
-            <span>Runway: {snapshot.mse.bufferRunwaySec.toFixed(2)}s</span>
-            <span>Appends: {snapshot.mse.appendCount}</span>
-            <span>Frag p95: {snapshot.mse.fragmentIntervalMs.p95}ms</span>
-            <span>Frag Max: {snapshot.mse.fragmentIntervalMs.max}ms</span>
-            <span>Long Tasks: {snapshot.performance.longTaskCount}</span>
-            <span>LRC Div: {snapshot.performance.maxLrcAudioDivergenceSec.toFixed(2)}s</span>
-            <span>UI Full: {snapshot.performance.uiRenderCounts.FullPlayer}</span>
-            <span>UI LRC: {snapshot.performance.uiRenderCounts.LyricsViewer}</span>
-          </div>
-
-          <div className="flex flex-wrap gap-2 pt-1">
-            <button
-              type="button"
-              data-testid="playback-diagnostics-mark-stutter-btn"
-              onClick={handleMarkStutter}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-medium"
-              style={{
-                backgroundColor: 'var(--bg-elevated)',
-                borderColor: 'var(--border-default)',
-                color: 'var(--text-primary)',
-              }}
-            >
-              <Flag className="w-3 h-3" />
-              Mark Stutter
-            </button>
-            <button
-              type="button"
-              data-testid="playback-diagnostics-copy-btn"
-              onClick={() => void handleCopyJson()}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-medium"
-              style={{
-                backgroundColor: 'var(--bg-elevated)',
-                borderColor: 'var(--border-default)',
-                color: 'var(--text-primary)',
-              }}
-            >
-              <Copy className="w-3 h-3" />
-              {copied ? 'Copied' : 'Copy JSON'}
-            </button>
-            <button
-              type="button"
-              data-testid="playback-diagnostics-reset-btn"
-              onClick={handleReset}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-medium"
-              style={{
-                backgroundColor: 'var(--bg-elevated)',
-                borderColor: 'var(--border-default)',
-                color: 'var(--text-secondary)',
-              }}
-            >
-              <RotateCcw className="w-3 h-3" />
-              Reset
-            </button>
-          </div>
-        </div>
-      )}
+      {expanded && bodyPanel}
     </section>
   );
 };

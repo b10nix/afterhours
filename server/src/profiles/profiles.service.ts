@@ -54,19 +54,31 @@ export class ProfilesService {
       return profile;
     }
 
-    // Enforce visibility
+    const isProfilePublic =
+      profile.isPublic && profile.currentlyListeningVisibility === VisibilityLevel.Public;
+
+    // Enforce visibility: hide private bio, genres, and listening status from non-self callers
     const safe: Partial<Profile> = {
       id: profile.id,
       userId: profile.userId,
       username: profile.username,
       displayName: profile.displayName,
       avatarUrl: profile.avatarUrl,
-      bio: profile.bio,
-      isPublic: profile.isPublic,
-      favoriteGenres: profile.favoritesVisibility === VisibilityLevel.Public ? profile.favoriteGenres : [],
-      currentlyListeningVisibility: profile.currentlyListeningVisibility,
-      favoritesVisibility: profile.favoritesVisibility,
-      playlistsVisibility: profile.playlistsVisibility,
+      bio: isProfilePublic ? profile.bio : null,
+      isPublic: isProfilePublic,
+      favoriteGenres:
+        isProfilePublic && profile.favoritesVisibility === VisibilityLevel.Public
+          ? profile.favoriteGenres
+          : [],
+      currentlyListeningVisibility: isProfilePublic
+        ? profile.currentlyListeningVisibility
+        : VisibilityLevel.Private,
+      favoritesVisibility: isProfilePublic
+        ? profile.favoritesVisibility
+        : VisibilityLevel.Private,
+      playlistsVisibility: isProfilePublic
+        ? profile.playlistsVisibility
+        : VisibilityLevel.Private,
       createdAt: profile.createdAt,
     };
 
@@ -80,13 +92,27 @@ export class ProfilesService {
       if (!Array.isArray(dto.favoriteGenres)) {
         throw new BadRequestException('favoriteGenres must be an array of strings');
       }
-      if (dto.favoriteGenres.length > 5) {
+      const normalizedGenres = dto.favoriteGenres
+        .map((g) => (typeof g === 'string' ? g.trim() : ''))
+        .filter(Boolean);
+      const uniqueGenres: string[] = [];
+      const seenGenres = new Set<string>();
+      for (const genre of normalizedGenres) {
+        const key = genre.toLowerCase();
+        if (!seenGenres.has(key)) {
+          seenGenres.add(key);
+          uniqueGenres.push(genre);
+        }
+      }
+      if (uniqueGenres.length > 5) {
         throw new BadRequestException('Favorite genres cannot exceed 5');
       }
-      profile.favoriteGenres = dto.favoriteGenres;
+      profile.favoriteGenres = uniqueGenres;
     }
 
-    if (dto.displayName !== undefined) profile.displayName = dto.displayName;
+    if (dto.displayName !== undefined) {
+      profile.displayName = typeof dto.displayName === 'string' ? dto.displayName.trim() : dto.displayName;
+    }
     if (dto.bio !== undefined) {
       const normalizedBio = typeof dto.bio === 'string' ? dto.bio.trim() : '';
       profile.bio = normalizedBio.length === 0 ? null : normalizedBio;
@@ -96,6 +122,9 @@ export class ProfilesService {
 
     if (dto.currentlyListeningVisibility !== undefined) {
       profile.currentlyListeningVisibility = dto.currentlyListeningVisibility;
+      if (dto.isPublic === undefined) {
+        profile.isPublic = dto.currentlyListeningVisibility === VisibilityLevel.Public;
+      }
     }
     if (dto.favoritesVisibility !== undefined) {
       profile.favoritesVisibility = dto.favoritesVisibility;

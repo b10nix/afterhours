@@ -10,7 +10,7 @@ export interface SafeProfileDto {
   bio: string | null;
   favoriteGenres: string[];
   isPublic: boolean;
-  currentlyListeningVisibility: 'public' | 'friends' | 'private';
+  currentlyListeningVisibility: 'public' | 'followers' | 'private';
 }
 
 export interface SafeUserDto {
