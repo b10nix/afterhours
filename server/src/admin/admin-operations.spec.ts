@@ -492,6 +492,7 @@ describe('M6.9B-6 Admin API & Daily Operations Backend', () => {
       expect(snap.host.cpuCount).toBeGreaterThan(0);
       expect(snap.scopeNote.length).toBeGreaterThan(10);
       expect(['v2', 'v1', 'unavailable']).toContain(snap.containerCgroup.version);
+      telemetry.onModuleDestroy();
     });
   });
 });

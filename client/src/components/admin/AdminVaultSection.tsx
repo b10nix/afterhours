@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -26,6 +26,7 @@ import {
   VaultInventorySummaryDto,
 } from '../../api/vault.api';
 import { useUiStore } from '../../stores/ui.store';
+import type { AdminSectionProps } from './admin-navigation';
 
 function formatBytesString(raw?: string | null): string {
   const num = Number(raw || '0');
@@ -171,8 +172,13 @@ function formatImportStatusLabel(impStatus?: string | null): string {
   }
 }
 
-export const AdminVaultSection: React.FC = () => {
+export const AdminVaultSection: React.FC<AdminSectionProps> = ({
+  refreshToken,
+  hideSectionHeader = false,
+  onRefreshStateChange,
+}) => {
   const { addToast } = useUiStore();
+  const lastRefreshTokenRef = useRef<number | undefined>(refreshToken);
 
   const [status, setStatus] = useState<TelegramVaultStatusDto | null>(null);
   const [summary, setSummary] = useState<VaultInventorySummaryDto | null>(null);
@@ -255,18 +261,27 @@ export const AdminVaultSection: React.FC = () => {
 
   const refreshAll = useCallback(async () => {
     setLoadError(null);
+    onRefreshStateChange?.({ loading: true, status: 'loading' });
     try {
       await Promise.all([loadSummaryAndStatus(), loadInventoryPage(page)]);
     } catch (err: any) {
       setLoadError(err?.message || 'Failed to load Telegram Vault status.');
+      onRefreshStateChange?.({ loading: false, status: 'error', statusLabel: 'Error' });
     } finally {
       setInitialLoading(false);
     }
-  }, [loadSummaryAndStatus, loadInventoryPage, page]);
+  }, [loadSummaryAndStatus, loadInventoryPage, page, onRefreshStateChange]);
 
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
+
+  useEffect(() => {
+    if (refreshToken !== undefined && refreshToken !== lastRefreshTokenRef.current) {
+      lastRefreshTokenRef.current = refreshToken;
+      void refreshAll();
+    }
+  }, [refreshToken, refreshAll]);
 
   // Poll scan progress and inventory summary while a scan is active
   const isScanning = Boolean(summary?.checkpoint.isScanning);
@@ -327,6 +342,19 @@ export const AdminVaultSection: React.FC = () => {
   const tg = status?.telegramVault;
   const connectionState = tg?.connectionState || 'unconfigured';
   const isConnected = connectionState === 'connected' && Boolean(tg?.channelInfo?.accessConfirmed);
+
+  useEffect(() => {
+    if (initialLoading || listLoading) return;
+    if (loadError) {
+      onRefreshStateChange?.({ loading: false, status: 'error', statusLabel: 'Error' });
+      return;
+    }
+    onRefreshStateChange?.({
+      loading: false,
+      status: isConnected ? 'healthy' : 'degraded',
+      statusLabel: isConnected ? 'Healthy' : 'Disconnected',
+    });
+  }, [initialLoading, listLoading, loadError, isConnected, onRefreshStateChange]);
   const canResume =
     checkpoint?.status === 'paused' ||
     checkpoint?.status === 'failed';
@@ -375,34 +403,36 @@ export const AdminVaultSection: React.FC = () => {
   return (
     <div data-testid="admin-vault-section" className="space-y-5 min-w-0">
       {/* Header & Refresh */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0">
-          <h2
-            className="text-base font-bold font-editorial-display"
-            style={{ color: 'var(--text-primary)' }}
+      {!hideSectionHeader && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
+            <h2
+              className="text-base font-bold font-editorial-display"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              Telegram Vault Historical Inventory
+            </h2>
+            <p className="text-xs font-editorial-serif" style={{ color: 'var(--text-secondary)' }}>
+              Historical channel index &amp; manual audio import. Only Ready tracks are visible in the user catalog.
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="vault-refresh-btn"
+            onClick={() => void refreshAll()}
+            disabled={listLoading || actionLoading !== null}
+            className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-default)',
+              color: 'var(--text-secondary)',
+            }}
           >
-            Telegram Vault Historical Inventory
-          </h2>
-          <p className="text-xs font-editorial-serif" style={{ color: 'var(--text-secondary)' }}>
-            Historical channel index &amp; manual audio import. Only Ready tracks are visible in the user catalog.
-          </p>
+            <RefreshCw className={`w-3.5 h-3.5 ${listLoading ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
         </div>
-        <button
-          type="button"
-          data-testid="vault-refresh-btn"
-          onClick={() => void refreshAll()}
-          disabled={listLoading || actionLoading !== null}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors"
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-default)',
-            color: 'var(--text-secondary)',
-          }}
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${listLoading ? 'animate-spin' : ''}`} />
-          <span>Refresh</span>
-        </button>
-      </div>
+      )}
 
       {/* Disconnected / Unauthorized Warning */}
       {!isConnected && (

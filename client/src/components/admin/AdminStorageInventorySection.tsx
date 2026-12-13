@@ -17,6 +17,7 @@ import {
   StorageTarget,
 } from '../../api/admin-storage.api';
 import { formatStorageBytes, formatTargetLabel } from './AdminStorageDashboardSection';
+import type { AdminSectionProps } from './admin-navigation';
 
 function StateBadge({ state }: { state: InventoryReconciliationState }) {
   switch (state) {
@@ -54,7 +55,11 @@ function StateBadge({ state }: { state: InventoryReconciliationState }) {
   }
 }
 
-export const AdminStorageInventorySection: React.FC = () => {
+export const AdminStorageInventorySection: React.FC<AdminSectionProps> = ({
+  refreshToken,
+  hideSectionHeader = false,
+  onRefreshStateChange,
+}) => {
   const [data, setData] = useState<StorageInventoryResponseDto | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -65,12 +70,14 @@ export const AdminStorageInventorySection: React.FC = () => {
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
   const reqRef = useRef(0);
+  const lastRefreshTokenRef = useRef<number | undefined>(refreshToken);
 
   const loadInventory = useCallback(
     async (forceRefresh = false) => {
       const reqId = ++reqRef.current;
       setLoading(true);
       setError(null);
+      onRefreshStateChange?.({ loading: true, status: 'loading' });
       try {
         const res = await adminStorageApi.getInventory({
           location,
@@ -84,16 +91,22 @@ export const AdminStorageInventorySection: React.FC = () => {
         });
         if (reqId !== reqRef.current) return;
         setData(res);
+        onRefreshStateChange?.({
+          loading: false,
+          status: (res.summary?.missingCount ?? 0) > 0 || res.r2Error ? 'degraded' : 'healthy',
+          statusLabel: (res.summary?.missingCount ?? 0) > 0 || res.r2Error ? 'Attention' : 'Healthy',
+        });
       } catch (err: unknown) {
         if (reqId !== reqRef.current) return;
         setError(err instanceof Error ? err.message : 'Failed to load storage inventory');
+        onRefreshStateChange?.({ loading: false, status: 'error', statusLabel: 'Error' });
       } finally {
         if (reqId === reqRef.current) {
           setLoading(false);
         }
       }
     },
-    [location, category, provider, stateFilter, search, page],
+    [location, category, provider, stateFilter, search, page, onRefreshStateChange],
   );
 
   useEffect(() => {
@@ -103,43 +116,46 @@ export const AdminStorageInventorySection: React.FC = () => {
     };
   }, [loadInventory]);
 
+  useEffect(() => {
+    if (refreshToken !== undefined && refreshToken !== lastRefreshTokenRef.current) {
+      lastRefreshTokenRef.current = refreshToken;
+      void loadInventory(true);
+    }
+  }, [refreshToken, loadInventory]);
+
   const items = data?.items ?? [];
 
   return (
-    <div className="space-y-5" data-testid="admin-storage-inventory-section">
+    <div className="space-y-4 min-w-0" data-testid="admin-storage-inventory-section">
       {/* Header */}
-      <div className="theme-card p-4 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-sm font-bold flex items-center gap-2" style={{ color: 'var(--text-primary)' }}>
-            <Database className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-            Storage Inventory Explorer (Read-Only)
-          </h2>
-          <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-            Inspect physical files on Local SSD and Cloudflare R2 reconciled against active DB
-            references.
-            {data?.collectedAt && (
-              <span className="ml-2 opacity-80">
-                Snapshot: {new Date(data.collectedAt).toLocaleTimeString()}
-              </span>
-            )}
-          </p>
+      {!hideSectionHeader && (
+        <div className="theme-card p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="text-sm font-sans font-semibold flex items-center gap-2" style={{ color: 'var(--text-primary)' }}>
+              <Database className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+              Storage Inventory Explorer (Read-Only)
+            </h2>
+            <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+              Physical files on Local SSD and Cloudflare R2 reconciled against DB references.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadInventory(true)}
+            disabled={loading}
+            data-testid="inventory-refresh-btn"
+            className="min-h-[44px] px-3.5 rounded-xl text-xs font-semibold border inline-flex items-center gap-1.5"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-default)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh Scan
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={() => void loadInventory(true)}
-          disabled={loading}
-          data-testid="inventory-refresh-btn"
-          className="px-3.5 py-2 rounded-xl text-xs font-semibold border flex items-center gap-1.5"
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-default)',
-            color: 'var(--text-primary)',
-          }}
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Refresh Scan
-        </button>
-      </div>
+      )}
 
       {/* Reconciliation Explanation */}
       <div
@@ -312,8 +328,8 @@ export const AdminStorageInventorySection: React.FC = () => {
         </select>
       </div>
 
-      {/* Table */}
-      <div className="theme-card overflow-hidden">
+      {/* Inventory Items */}
+      <div className="theme-card overflow-hidden min-w-0">
         {loading && items.length === 0 ? (
           <div className="p-6 text-xs flex items-center gap-2" style={{ color: 'var(--text-secondary)' }}>
             <Loader2 className="w-4 h-4 animate-spin" /> Scanning storage inventory...
@@ -323,22 +339,13 @@ export const AdminStorageInventorySection: React.FC = () => {
             No storage inventory objects match the current filters.
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)' }}>
-                <tr>
-                  <th className="px-4 py-2.5 font-semibold">Asset / Object</th>
-                  <th className="px-3 py-2.5 font-semibold">Location</th>
-                  <th className="px-3 py-2.5 font-semibold">DB Active Ref</th>
-                  <th className="px-3 py-2.5 font-semibold">State</th>
-                  <th className="px-3 py-2.5 font-semibold">Size</th>
-                  <th className="px-4 py-2.5 font-semibold">Key / Path</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y" style={{ borderColor: 'var(--border-default)' }}>
-                {items.map((item) => (
-                  <tr key={item.id} data-testid={`inventory-row-${item.id}`}>
-                    <td className="px-4 py-3 max-w-[220px]">
+          <>
+            {/* Mobile Stacked Cards */}
+            <div className="divide-y md:hidden" style={{ borderColor: 'var(--border-default)' }}>
+              {items.map((item) => (
+                <div key={`card-${item.id}`} data-testid={`inventory-card-${item.id}`} className="p-3.5 space-y-1.5 text-xs min-w-0">
+                  <div className="flex items-start justify-between gap-2 min-w-0">
+                    <div className="min-w-0">
                       <div className="font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
                         {item.title || item.filename}
                       </div>
@@ -346,34 +353,74 @@ export const AdminStorageInventorySection: React.FC = () => {
                         {item.artistName ? `${item.artistName} · ` : ''}
                         <span className="capitalize">{item.provider}</span> ({item.category === 'vault' ? 'Vault' : 'Hot Cache'})
                       </div>
-                    </td>
-                    <td className="px-3 py-3" style={{ color: 'var(--text-primary)' }}>
-                      <span className="inline-flex items-center gap-1">
-                        {item.storageLocation === 'cloudflare_r2' ? (
-                          <Cloud className="w-3.5 h-3.5 text-sky-400" />
-                        ) : (
-                          <HardDrive className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
-                        )}
-                        {formatTargetLabel(item.storageLocation)}
-                      </span>
-                    </td>
-                    <td className="px-3 py-3" style={{ color: 'var(--text-secondary)' }}>
-                      {item.activeDbBackend ? formatTargetLabel(item.activeDbBackend) : 'None'}
-                    </td>
-                    <td className="px-3 py-3">
-                      <StateBadge state={item.reconciliationState} />
-                    </td>
-                    <td className="px-3 py-3 font-mono tabular-nums" style={{ color: 'var(--text-primary)' }}>
-                      {formatStorageBytes(item.fileSizeBytes)}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-[11px] max-w-[240px] truncate" style={{ color: 'var(--text-secondary)' }}>
-                      {item.storageKey}
-                    </td>
+                    </div>
+                    <StateBadge state={item.reconciliationState} />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                    <span>{formatTargetLabel(item.storageLocation)}</span>
+                    <span>DB: {item.activeDbBackend ? formatTargetLabel(item.activeDbBackend) : 'None'}</span>
+                    <span className="font-mono">{formatStorageBytes(item.fileSizeBytes)}</span>
+                  </div>
+                  <div className="font-mono text-[10px] break-all" style={{ color: 'var(--text-muted)' }}>
+                    {item.storageKey}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Desktop Table */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)' }}>
+                  <tr>
+                    <th className="px-4 py-2.5 font-semibold">Asset / Object</th>
+                    <th className="px-3 py-2.5 font-semibold">Location</th>
+                    <th className="px-3 py-2.5 font-semibold">DB Active Ref</th>
+                    <th className="px-3 py-2.5 font-semibold">State</th>
+                    <th className="px-3 py-2.5 font-semibold">Size</th>
+                    <th className="px-4 py-2.5 font-semibold">Key / Path</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y" style={{ borderColor: 'var(--border-default)' }}>
+                  {items.map((item) => (
+                    <tr key={item.id} data-testid={`inventory-row-${item.id}`}>
+                      <td className="px-4 py-3 max-w-[220px]">
+                        <div className="font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                          {item.title || item.filename}
+                        </div>
+                        <div className="text-[11px] truncate" style={{ color: 'var(--text-secondary)' }}>
+                          {item.artistName ? `${item.artistName} · ` : ''}
+                          <span className="capitalize">{item.provider}</span> ({item.category === 'vault' ? 'Vault' : 'Hot Cache'})
+                        </div>
+                      </td>
+                      <td className="px-3 py-3" style={{ color: 'var(--text-primary)' }}>
+                        <span className="inline-flex items-center gap-1">
+                          {item.storageLocation === 'cloudflare_r2' ? (
+                            <Cloud className="w-3.5 h-3.5 text-sky-400" />
+                          ) : (
+                            <HardDrive className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                          )}
+                          {formatTargetLabel(item.storageLocation)}
+                        </span>
+                      </td>
+                      <td className="px-3 py-3" style={{ color: 'var(--text-secondary)' }}>
+                        {item.activeDbBackend ? formatTargetLabel(item.activeDbBackend) : 'None'}
+                      </td>
+                      <td className="px-3 py-3">
+                        <StateBadge state={item.reconciliationState} />
+                      </td>
+                      <td className="px-3 py-3 font-mono tabular-nums" style={{ color: 'var(--text-primary)' }}>
+                        {formatStorageBytes(item.fileSizeBytes)}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-[11px] max-w-[240px] truncate" style={{ color: 'var(--text-secondary)' }}>
+                        {item.storageKey}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
 
         {data && data.totalPages > 1 && (

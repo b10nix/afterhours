@@ -1,48 +1,25 @@
 /**
- * AdminPage Component — M6.8 Admin Foundation & Enhanced Lyrics Management
- *
- * Sections exposed for M6.8:
- * 1. Overview (real catalog, users, lyrics counts, active Jams)
- * 2. Lyrics Management (catalog search/filters, .lrc/.elrc/.txt upload or paste,
- *    M6.7 parser validation, controlled LyricsViewer preview, Edit/Replace/Delete/Refresh,
- *    and administrative audit trail).
- *
- * Vault & VPS Storage management remain intentionally deferred to M6.9.
+ * AdminPage Component — Consolidated 5-Tab Mobile-First Admin Console
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
-  Activity,
   AlignLeft,
   AlertTriangle,
-  Archive,
   ArrowLeft,
-  ArrowRightLeft,
   CheckCircle2,
-  Compass,
-  Database,
   FileText,
-  Flame,
-  HardDrive,
   History,
-  KeyRound,
-  LayoutDashboard,
   Loader2,
-  Music,
   Music2,
   Pause,
   Play,
   RefreshCw,
   Save,
   Search,
-  Settings,
-  ShieldAlert,
-  ShieldCheck,
-  Sliders,
   Trash2,
   Upload,
-  Users,
   XCircle,
 } from 'lucide-react';
 import {
@@ -50,10 +27,20 @@ import {
   AdminAuditItemDto,
   AdminLyricsExpectedMode,
   AdminLyricsValidationDto,
-  AdminOverviewDto,
   AdminTrackLyricsDetailDto,
   AdminTrackLyricsListItemDto,
 } from '../api/admin.api';
+import {
+  ADMIN_CORE_TABS,
+  AdminCoreTab,
+  AdminHealthStatus,
+  AdminSectionRefreshState,
+  AdminSubTab,
+  buildAdminSearchParams,
+  getCoreTabConfig,
+  resolveAdminRoute,
+  resolveLegacySection,
+} from '../components/admin/admin-navigation';
 import { AdminAuditLogsSection } from '../components/admin/AdminAuditLogsSection';
 import { AdminAuthSecuritySection } from '../components/admin/AdminAuthSecuritySection';
 import { AdminDiscoverySection } from '../components/admin/AdminDiscoverySection';
@@ -63,36 +50,15 @@ import { AdminHotCacheSection } from '../components/admin/AdminHotCacheSection';
 import { AdminLiveOpsSection } from '../components/admin/AdminLiveOpsSection';
 import { AdminMigrationsSection } from '../components/admin/AdminMigrationsSection';
 import { AdminMusicSourcesSection } from '../components/admin/AdminMusicSourcesSection';
-import { AdminProvidersCookiesSection } from '../components/admin/AdminProvidersCookiesSection';
 import { AdminStorageConfigSection } from '../components/admin/AdminStorageConfigSection';
 import { AdminStorageDashboardSection } from '../components/admin/AdminStorageDashboardSection';
 import { AdminStorageInventorySection } from '../components/admin/AdminStorageInventorySection';
-import { AdminSystemSettingsSection } from '../components/admin/AdminSystemSettingsSection';
 import { AdminUsersSection } from '../components/admin/AdminUsersSection';
 import { AdminVaultSection } from '../components/admin/AdminVaultSection';
 import { LyricsAvailabilityBadge } from '../components/common/LyricsAvailabilityBadge';
 import { LyricsViewer } from '../components/player/LyricsViewer';
 import { useUiStore } from '../stores/ui.store';
 import { LyricsDto } from '../types/api.types';
-
-type AdminSection =
-  | 'overview'
-  | 'storage'
-  | 'vault'
-  | 'hot-cache'
-  | 'migrations'
-  | 'inventory'
-  | 'sources'
-  | 'providers'
-  | 'live-ops'
-  | 'emergency'
-  | 'lyrics'
-  | 'discovery'
-  | 'audit'
-  | 'settings'
-  | 'security'
-  | 'users'
-  | 'eq-presets';
 
 const MAX_UPLOAD_BYTES = 256 * 1024;
 const ALLOWED_EXT_RE = /\.(lrc|elrc|txt)$/i;
@@ -129,48 +95,107 @@ function formatAuditAction(action: string): string {
   }
 }
 
+function formatStatusAppearance(status: AdminHealthStatus, label?: string): {
+  text: string;
+  dotColor: string;
+  textColor: string;
+  borderColor: string;
+} {
+  switch (status) {
+    case 'healthy':
+      return {
+        text: label || 'Healthy',
+        dotColor: 'var(--jam-indicator, #10b981)',
+        textColor: 'var(--text-primary)',
+        borderColor: 'var(--border-default)',
+      };
+    case 'degraded':
+      return {
+        text: label || 'Degraded',
+        dotColor: '#f59e0b',
+        textColor: '#fbbf24',
+        borderColor: 'rgba(245, 158, 11, 0.35)',
+      };
+    case 'error':
+      return {
+        text: label || 'Error',
+        dotColor: 'var(--danger, #ef4444)',
+        textColor: 'var(--danger, #ef4444)',
+        borderColor: 'rgba(239, 68, 68, 0.4)',
+      };
+    case 'loading':
+      return {
+        text: label || 'Syncing',
+        dotColor: 'var(--accent)',
+        textColor: 'var(--text-secondary)',
+        borderColor: 'var(--border-default)',
+      };
+    default:
+      return {
+        text: label || 'Pending',
+        dotColor: 'var(--text-muted)',
+        textColor: 'var(--text-muted)',
+        borderColor: 'var(--border-default)',
+      };
+  }
+}
+
 export const AdminPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { addToast } = useUiStore();
-  const initialTab = searchParams.get('tab');
-  const [section, setSection] = useState<AdminSection>(
-    initialTab === 'storage' ||
-      initialTab === 'vault' ||
-      initialTab === 'hot-cache' ||
-      initialTab === 'migrations' ||
-      initialTab === 'inventory' ||
-      initialTab === 'sources' ||
-      initialTab === 'providers' ||
-      initialTab === 'live-ops' ||
-      initialTab === 'emergency' ||
-      initialTab === 'lyrics' ||
-      initialTab === 'discovery' ||
-      initialTab === 'audit' ||
-      initialTab === 'settings' ||
-      initialTab === 'security' ||
-      initialTab === 'users' ||
-      initialTab === 'eq-presets'
-      ? initialTab
-      : 'overview',
-  );
 
-  const selectSection = useCallback(
-    (next: AdminSection) => {
-      setSection(next);
-      if (next === 'overview') {
-        setSearchParams({}, { replace: true });
-      } else {
-        setSearchParams({ tab: next }, { replace: true });
-      }
+  const resolvedRoute = useMemo(() => resolveAdminRoute(searchParams), [searchParams]);
+  const activeTab = resolvedRoute.tab;
+  const activeSub = resolvedRoute.sub;
+  const activeTabConfig = useMemo(() => getCoreTabConfig(activeTab), [activeTab]);
+  const activeViewKey = `${activeTab}/${activeSub ?? 'index'}`;
+
+  useEffect(() => {
+    if (resolvedRoute.wasLegacyOrNormalized) {
+      setSearchParams(buildAdminSearchParams(resolvedRoute.tab, resolvedRoute.sub), {
+        replace: true,
+      });
+    }
+  }, [resolvedRoute, setSearchParams]);
+
+  const selectCoreTab = useCallback(
+    (nextTab: AdminCoreTab) => {
+      const cfg = getCoreTabConfig(nextTab);
+      setSearchParams(buildAdminSearchParams(nextTab, cfg.defaultSub), { replace: true });
     },
     [setSearchParams],
   );
 
-  // Overview state
-  const [overview, setOverview] = useState<AdminOverviewDto | null>(null);
-  const [overviewLoading, setOverviewLoading] = useState(true);
-  const [overviewError, setOverviewError] = useState<string | null>(null);
+  const selectSubTab = useCallback(
+    (nextSub: AdminSubTab) => {
+      setSearchParams(buildAdminSearchParams(activeTab, nextSub), { replace: true });
+    },
+    [activeTab, setSearchParams],
+  );
+
+  const handleNavigateSection = useCallback(
+    (target: string) => {
+      const dest = resolveLegacySection(target);
+      setSearchParams(buildAdminSearchParams(dest.tab, dest.sub), { replace: true });
+    },
+    [setSearchParams],
+  );
+
+  const [refreshToken, setRefreshToken] = useState(0);
+  const [sectionState, setSectionState] = useState<AdminSectionRefreshState>({
+    loading: false,
+    status: 'unknown',
+  });
+
+  // Reset per-view derived status badge cleanly when switching views
+  useEffect(() => {
+    setSectionState({ loading: false, status: 'unknown' });
+  }, [activeViewKey]);
+
+  const handleSectionRefreshState = useCallback((next: AdminSectionRefreshState) => {
+    setSectionState(next);
+  }, []);
 
   // Lyrics catalog state
   const [search, setSearch] = useState('');
@@ -181,6 +206,7 @@ export const AdminPage: React.FC = () => {
   const [catalogTotal, setCatalogTotal] = useState(0);
   const [catalogTotalPages, setCatalogTotalPages] = useState(1);
   const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
 
   // Selected track + editor state
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
@@ -211,22 +237,11 @@ export const AdminPage: React.FC = () => {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const validateSeqRef = useRef(0);
-
-  const loadOverview = useCallback(async () => {
-    setOverviewLoading(true);
-    setOverviewError(null);
-    try {
-      const data = await adminApi.getOverview();
-      setOverview(data);
-    } catch (err: any) {
-      setOverviewError(err?.message || 'Failed to load admin overview.');
-    } finally {
-      setOverviewLoading(false);
-    }
-  }, []);
+  const lyricsRefreshInFlightRef = useRef(false);
 
   const loadCatalog = useCallback(async () => {
     setCatalogLoading(true);
+    setCatalogError(null);
     try {
       const res = await adminApi.listLyricsCatalog({
         search: search.trim() || undefined,
@@ -239,7 +254,9 @@ export const AdminPage: React.FC = () => {
       setCatalogTotal(res.total);
       setCatalogTotalPages(res.totalPages);
     } catch (err: any) {
-      addToast({ type: 'error', message: err?.message || 'Failed to load catalog.' });
+      const message = err?.message || 'Failed to load catalog.';
+      setCatalogError(message);
+      addToast({ type: 'error', message });
     } finally {
       setCatalogLoading(false);
     }
@@ -284,16 +301,14 @@ export const AdminPage: React.FC = () => {
     [addToast],
   );
 
-  useEffect(() => {
-    void loadOverview();
-  }, [loadOverview]);
+  const isLyricsView = activeTab === 'catalog' && activeSub === 'lyrics';
 
   useEffect(() => {
-    if (section === 'lyrics') {
+    if (isLyricsView) {
       void loadCatalog();
       void loadAudit();
     }
-  }, [section, loadCatalog, loadAudit]);
+  }, [isLyricsView, loadCatalog, loadAudit]);
 
   // Controlled preview timer (strictly UI-local)
   const previewMaxSec = useMemo(() => {
@@ -439,7 +454,6 @@ export const AdminPage: React.FC = () => {
       await Promise.all([
         loadTrackDetail(detail.track.id),
         loadCatalog(),
-        loadOverview(),
         loadAudit(),
       ]);
     } catch (err: any) {
@@ -464,7 +478,6 @@ export const AdminPage: React.FC = () => {
       await Promise.all([
         loadTrackDetail(detail.track.id),
         loadCatalog(),
-        loadOverview(),
         loadAudit(),
       ]);
     } catch (err: any) {
@@ -488,7 +501,6 @@ export const AdminPage: React.FC = () => {
       await Promise.all([
         loadTrackDetail(detail.track.id),
         loadCatalog(),
-        loadOverview(),
         loadAudit(),
       ]);
     } catch (err: any) {
@@ -498,569 +510,313 @@ export const AdminPage: React.FC = () => {
     }
   };
 
+  const effectiveLoading = isLyricsView
+    ? catalogLoading || auditLoading || detailLoading
+    : sectionState.loading;
+
+  const effectiveStatus: AdminHealthStatus = useMemo(() => {
+    if (effectiveLoading) return 'loading';
+    if (isLyricsView) {
+      if (catalogError) return 'error';
+      if (catalogItems.length > 0 || catalogTotal >= 0) return 'healthy';
+      return 'unknown';
+    }
+    return sectionState.status ?? 'unknown';
+  }, [effectiveLoading, isLyricsView, catalogError, catalogItems.length, catalogTotal, sectionState.status]);
+
+  const statusAppearance = useMemo(
+    () => formatStatusAppearance(effectiveStatus, isLyricsView ? undefined : sectionState.statusLabel),
+    [effectiveStatus, isLyricsView, sectionState.statusLabel],
+  );
+
+  const handleHeaderRefresh = useCallback(async () => {
+    if (effectiveLoading) return;
+    if (isLyricsView) {
+      if (lyricsRefreshInFlightRef.current) return;
+      lyricsRefreshInFlightRef.current = true;
+      try {
+        const tasks: Array<Promise<unknown>> = [loadCatalog(), loadAudit()];
+        if (selectedTrackId) {
+          tasks.push(loadTrackDetail(selectedTrackId));
+        }
+        await Promise.all(tasks);
+      } finally {
+        lyricsRefreshInFlightRef.current = false;
+      }
+      return;
+    }
+    setRefreshToken((prev) => prev + 1);
+  }, [effectiveLoading, isLyricsView, loadCatalog, loadAudit, loadTrackDetail, selectedTrackId]);
+
   return (
     <div
       data-testid="admin-page"
-      className="max-w-6xl mx-auto space-y-5 pb-32 sm:pb-24 min-w-0 animate-in fade-in duration-200"
-      style={{ paddingBottom: 'calc(7.5rem + env(safe-area-inset-bottom, 0px))' }}
+      className="max-w-6xl mx-auto space-y-4 min-w-0 animate-in fade-in duration-200"
+      style={{ paddingBottom: 'calc(5rem + env(safe-area-inset-bottom, 0px))' }}
     >
-      {/* Top Admin Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <button
-            type="button"
-            onClick={() => navigate('/profile')}
-            className="p-2 rounded-full border shrink-0 transition-colors"
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              borderColor: 'var(--border-default)',
-              color: 'var(--text-primary)',
-            }}
-            aria-label="Back to Profile"
-          >
-            <ArrowLeft className="w-4 h-4" />
-          </button>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
-              <h1
-                className="text-xl sm:text-2xl font-bold font-editorial-display tracking-tight truncate"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                Admin Console
-              </h1>
-            </div>
-            <p className="text-xs font-editorial-serif truncate" style={{ color: 'var(--text-secondary)' }}>
-              Catalog overview, Enhanced LRC curation &amp; Telegram Vault inventory
-            </p>
+      {/* Single Sticky Admin Header + 5 Core Tabs + Contextual Sub-Tabs */}
+      <header
+        data-testid="admin-header"
+        className="sticky top-0 z-20 -mx-1 px-1 pt-0.5 pb-2 space-y-2.5 backdrop-blur-md border-b min-w-0"
+        style={{
+          backgroundColor: 'color-mix(in srgb, var(--bg-primary) 92%, transparent)',
+          borderColor: 'var(--border-default)',
+        }}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              data-testid="admin-back-btn"
+              onClick={() => navigate('/')}
+              className="min-h-[44px] px-3 rounded-xl border inline-flex items-center gap-1.5 text-xs font-medium shrink-0 transition-colors"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-default)',
+                color: 'var(--text-primary)',
+              }}
+              aria-label="Back to App"
+            >
+              <ArrowLeft className="w-4 h-4 shrink-0" />
+              <span className="hidden xs:inline">Back to App</span>
+            </button>
+            <h1
+              className="text-base sm:text-lg font-sans font-semibold tracking-tight truncate"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              Admin Console
+            </h1>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <span
+              data-testid="admin-header-status"
+              data-status={effectiveStatus}
+              className="min-h-[36px] px-2.5 py-1 rounded-full border inline-flex items-center gap-1.5 text-[11px] font-medium tabular-nums"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: statusAppearance.borderColor,
+                color: statusAppearance.textColor,
+              }}
+            >
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${effectiveStatus === 'loading' ? 'animate-pulse' : ''}`}
+                style={{ backgroundColor: statusAppearance.dotColor }}
+                aria-hidden="true"
+              />
+              <span>{statusAppearance.text}</span>
+            </span>
+
+            <button
+              type="button"
+              data-testid="admin-header-refresh"
+              disabled={effectiveLoading}
+              onClick={() => void handleHeaderRefresh()}
+              aria-label="Refresh active section"
+              className="min-h-[44px] px-3 rounded-xl border inline-flex items-center gap-1.5 text-xs font-semibold transition-colors disabled:opacity-50"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-default)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${effectiveLoading ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </button>
           </div>
         </div>
 
-        {/* Compact Mobile Navigation Tabs */}
-        <div className="flex md:hidden flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            data-testid="admin-nav-overview-mobile"
-            onClick={() => selectSection('overview')}
-            className="px-3.5 py-1.5 rounded-full text-xs font-semibold border transition-colors"
-            style={
-              section === 'overview'
-                ? {
-                    backgroundColor: 'var(--button-primary-bg)',
-                    color: 'var(--button-primary-text)',
-                    borderColor: 'var(--button-primary-bg)',
-                  }
-                : {
-                    backgroundColor: 'var(--bg-surface)',
-                    color: 'var(--text-secondary)',
-                    borderColor: 'var(--border-default)',
-                  }
-            }
-          >
-            Overview
-          </button>
-          <button
-            type="button"
-            data-testid="admin-nav-lyrics-mobile"
-            onClick={() => selectSection('lyrics')}
-            className="px-3.5 py-1.5 rounded-full text-xs font-semibold border transition-colors"
-            style={
-              section === 'lyrics'
-                ? {
-                    backgroundColor: 'var(--button-primary-bg)',
-                    color: 'var(--button-primary-text)',
-                    borderColor: 'var(--button-primary-bg)',
-                  }
-                : {
-                    backgroundColor: 'var(--bg-surface)',
-                    color: 'var(--text-secondary)',
-                    borderColor: 'var(--border-default)',
-                  }
-            }
-          >
-            Lyrics
-          </button>
-          <button
-            type="button"
-            data-testid="admin-nav-vault-mobile"
-            onClick={() => selectSection('vault')}
-            className="px-3.5 py-1.5 rounded-full text-xs font-semibold border transition-colors"
-            style={
-              section === 'vault'
-                ? {
-                    backgroundColor: 'var(--button-primary-bg)',
-                    color: 'var(--button-primary-text)',
-                    borderColor: 'var(--button-primary-bg)',
-                  }
-                : {
-                    backgroundColor: 'var(--bg-surface)',
-                    color: 'var(--text-secondary)',
-                    borderColor: 'var(--border-default)',
-                  }
-            }
-          >
-            Vault
-          </button>
-          <button
-            type="button"
-            data-testid="admin-nav-storage-mobile"
-            onClick={() => selectSection('storage')}
-            className="px-3.5 py-1.5 rounded-full text-xs font-semibold border transition-colors"
-            style={
-              section === 'storage'
-                ? {
-                    backgroundColor: 'var(--button-primary-bg)',
-                    color: 'var(--button-primary-text)',
-                    borderColor: 'var(--button-primary-bg)',
-                  }
-                : {
-                    backgroundColor: 'var(--bg-surface)',
-                    color: 'var(--text-secondary)',
-                    borderColor: 'var(--border-default)',
-                  }
-            }
-          >
-            Storage
-          </button>
-          <button
-            type="button"
-            data-testid="admin-nav-hot-cache-mobile"
-            onClick={() => selectSection('hot-cache')}
-            className="px-3.5 py-1.5 rounded-full text-xs font-semibold border transition-colors"
-            style={
-              section === 'hot-cache'
-                ? {
-                    backgroundColor: 'var(--button-primary-bg)',
-                    color: 'var(--button-primary-text)',
-                    borderColor: 'var(--button-primary-bg)',
-                  }
-                : {
-                    backgroundColor: 'var(--bg-surface)',
-                    color: 'var(--text-secondary)',
-                    borderColor: 'var(--border-default)',
-                  }
-            }
-          >
-            Hot Cache
-          </button>
-          <button
-            type="button"
-            data-testid="admin-nav-migrations-mobile"
-            onClick={() => selectSection('migrations')}
-            className="px-3.5 py-1.5 rounded-full text-xs font-semibold border transition-colors"
-            style={
-              section === 'migrations'
-                ? {
-                    backgroundColor: 'var(--button-primary-bg)',
-                    color: 'var(--button-primary-text)',
-                    borderColor: 'var(--button-primary-bg)',
-                  }
-                : {
-                    backgroundColor: 'var(--bg-surface)',
-                    color: 'var(--text-secondary)',
-                    borderColor: 'var(--border-default)',
-                  }
-            }
-          >
-            Migrations
-          </button>
-          {(
-            [
-              ['inventory', 'Inventory'],
-              ['sources', 'Music Sources'],
-              ['providers', 'Providers'],
-              ['live-ops', 'Live Ops'],
-              ['emergency', 'Emergency'],
-              ['audit', 'Audit Logs'],
-              ['settings', 'Settings'],
-              ['security', 'Security'],
-            ] as Array<[AdminSection, string]>
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              data-testid={`admin-nav-${key}-mobile`}
-              onClick={() => selectSection(key)}
-              className="px-3.5 py-1.5 rounded-full text-xs font-semibold border transition-colors"
-              style={
-                section === key
-                  ? {
-                      backgroundColor: 'var(--button-primary-bg)',
-                      color: 'var(--button-primary-text)',
-                      borderColor: 'var(--button-primary-bg)',
-                    }
-                  : {
-                      backgroundColor: 'var(--bg-surface)',
-                      color: 'var(--text-secondary)',
-                      borderColor: 'var(--border-default)',
-                    }
-              }
-            >
-              {label}
-            </button>
-          ))}
-          <button
-            type="button"
-            data-testid="admin-nav-discovery-mobile"
-            onClick={() => selectSection('discovery')}
-            className="px-3.5 py-1.5 rounded-full text-xs font-semibold border transition-colors"
-            style={
-              section === 'discovery'
-                ? {
-                    backgroundColor: 'var(--button-primary-bg)',
-                    color: 'var(--button-primary-text)',
-                    borderColor: 'var(--button-primary-bg)',
-                  }
-                : {
-                    backgroundColor: 'var(--bg-surface)',
-                    color: 'var(--text-secondary)',
-                    borderColor: 'var(--border-default)',
-                  }
-            }
-          >
-            Discovery
-          </button>
-        </div>
-      </div>
+        {/* Five Core Tabs */}
+        <nav
+          role="tablist"
+          aria-label="Admin sections"
+          data-testid="admin-core-tabs"
+          className="flex flex-wrap items-center gap-1.5 pb-0.5 min-w-0"
+        >
+          {ADMIN_CORE_TABS.map((core) => {
+            const isSelected = activeTab === core.id;
+            return (
+              <button
+                key={core.id}
+                type="button"
+                role="tab"
+                aria-selected={isSelected}
+                data-testid={`admin-core-tab-${core.id}`}
+                onClick={() => selectCoreTab(core.id)}
+                className="min-h-[42px] sm:min-h-[44px] px-2.5 sm:px-3.5 rounded-xl text-[11px] sm:text-xs font-semibold border whitespace-nowrap shrink-0 transition-colors"
+                style={
+                  isSelected
+                    ? {
+                        backgroundColor: 'var(--button-primary-bg)',
+                        color: 'var(--button-primary-text)',
+                        borderColor: 'var(--button-primary-bg)',
+                      }
+                    : {
+                        backgroundColor: 'var(--bg-surface)',
+                        color: 'var(--text-secondary)',
+                        borderColor: 'var(--border-default)',
+                      }
+                }
+              >
+                {core.label}
+              </button>
+            );
+          })}
+        </nav>
 
-      {/* Responsive Split: Dedicated Admin Sidebar (Desktop) + Content Area */}
-      <div className="flex flex-col md:flex-row items-start gap-5 min-w-0">
-        <aside className="hidden md:flex flex-col w-52 shrink-0 theme-card p-3 space-y-1">
-          <button
-            type="button"
-            data-testid="admin-nav-overview"
-            onClick={() => selectSection('overview')}
-            className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors text-left"
-            style={
-              section === 'overview'
-                ? {
-                    backgroundColor: 'var(--bg-active)',
-                    color: 'var(--text-primary)',
-                    border: '1px solid var(--border-default)',
-                  }
-                : {
-                    color: 'var(--text-secondary)',
-                    border: '1px solid transparent',
-                  }
-            }
+        {/* Contextual Sub-Tabs (Omitted on Sources) */}
+        {activeTabConfig.subTabs.length > 0 && (
+          <nav
+            role="tablist"
+            aria-label={`${activeTabConfig.label} views`}
+            data-testid="admin-sub-tabs"
+            className="flex flex-wrap items-center gap-1.5 pt-0.5 min-w-0"
           >
-            <LayoutDashboard className="w-4 h-4" style={{ color: section === 'overview' ? 'var(--accent)' : undefined }} />
-            <span>Overview</span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="admin-nav-lyrics"
-            onClick={() => selectSection('lyrics')}
-            className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors text-left"
-            style={
-              section === 'lyrics'
-                ? {
-                    backgroundColor: 'var(--bg-active)',
-                    color: 'var(--text-primary)',
-                    border: '1px solid var(--border-default)',
-                  }
-                : {
-                    color: 'var(--text-secondary)',
-                    border: '1px solid transparent',
-                  }
-            }
-          >
-            <AlignLeft className="w-4 h-4" style={{ color: section === 'lyrics' ? 'var(--accent)' : undefined }} />
-            <span>Lyrics Management</span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="admin-nav-vault"
-            onClick={() => selectSection('vault')}
-            className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors text-left"
-            style={
-              section === 'vault'
-                ? {
-                    backgroundColor: 'var(--bg-active)',
-                    color: 'var(--text-primary)',
-                    border: '1px solid var(--border-default)',
-                  }
-                : {
-                    color: 'var(--text-secondary)',
-                    border: '1px solid transparent',
-                  }
-            }
-          >
-            <Archive className="w-4 h-4" style={{ color: section === 'vault' ? 'var(--accent)' : undefined }} />
-            <span>Telegram Vault</span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="admin-nav-storage"
-            onClick={() => selectSection('storage')}
-            className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors text-left"
-            style={
-              section === 'storage'
-                ? {
-                    backgroundColor: 'var(--bg-active)',
-                    color: 'var(--text-primary)',
-                    border: '1px solid var(--border-default)',
-                  }
-                : {
-                    color: 'var(--text-secondary)',
-                    border: '1px solid transparent',
-                  }
-            }
-          >
-            <HardDrive className="w-4 h-4" style={{ color: section === 'storage' ? 'var(--accent)' : undefined }} />
-            <span>Storage</span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="admin-nav-hot-cache"
-            onClick={() => selectSection('hot-cache')}
-            className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors text-left"
-            style={
-              section === 'hot-cache'
-                ? {
-                    backgroundColor: 'var(--bg-active)',
-                    color: 'var(--text-primary)',
-                    border: '1px solid var(--border-default)',
-                  }
-                : {
-                    color: 'var(--text-secondary)',
-                    border: '1px solid transparent',
-                  }
-            }
-          >
-            <Flame className="w-4 h-4" style={{ color: section === 'hot-cache' ? 'var(--accent)' : undefined }} />
-            <span>Hot Cache</span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="admin-nav-migrations"
-            onClick={() => selectSection('migrations')}
-            className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors text-left"
-            style={
-              section === 'migrations'
-                ? {
-                    backgroundColor: 'var(--bg-active)',
-                    color: 'var(--text-primary)',
-                    border: '1px solid var(--border-default)',
-                  }
-                : {
-                    color: 'var(--text-secondary)',
-                    border: '1px solid transparent',
-                  }
-            }
-          >
-            <ArrowRightLeft className="w-4 h-4" style={{ color: section === 'migrations' ? 'var(--accent)' : undefined }} />
-            <span>Migrations</span>
-          </button>
-          <button
-            type="button"
-            data-testid="admin-nav-discovery"
-            onClick={() => selectSection('discovery')}
-            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm font-medium transition-colors text-left"
-            style={
-              section === 'discovery'
-                ? {
-                    backgroundColor: 'var(--bg-active)',
-                    color: 'var(--text-primary)',
-                    border: '1px solid var(--border-default)',
-                  }
-                : {
-                    color: 'var(--text-secondary)',
-                    border: '1px solid transparent',
-                  }
-            }
-          >
-            <Compass className="w-4 h-4" style={{ color: section === 'discovery' ? 'var(--accent)' : undefined }} />
-            <span>Discovery</span>
-          </button>
-
-          {(
-            [
-              ['inventory', 'Storage Inventory', Database],
-              ['sources', 'Music Sources', Music],
-              ['providers', 'Providers & Cookies', KeyRound],
-              ['live-ops', 'Live Operations', Activity],
-              ['emergency', 'Emergency Controls', ShieldAlert],
-              ['audit', 'Audit Logs', History],
-              ['settings', 'System Settings', Settings],
-              ['security', 'Admin Security', ShieldCheck],
-              ['users', 'Users', Users],
-              ['eq-presets', 'EQ Presets', Sliders],
-            ] as Array<[AdminSection, string, React.ElementType]>
-          ).map(([key, label, Icon]) => (
-            <button
-              key={key}
-              type="button"
-              data-testid={`admin-nav-${key}`}
-              onClick={() => selectSection(key)}
-              className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors text-left"
-              style={
-                section === key
-                  ? {
-                      backgroundColor: 'var(--bg-active)',
-                      color: 'var(--text-primary)',
-                      border: '1px solid var(--border-default)',
-                    }
-                  : {
-                      color: 'var(--text-secondary)',
-                      border: '1px solid transparent',
-                    }
-              }
-            >
-              <Icon className="w-4 h-4" style={{ color: section === key ? 'var(--accent)' : undefined }} />
-              <span>{label}</span>
-            </button>
-          ))}
-        </aside>
-
-        {/* Section Content */}
-        <div className="flex-1 w-full min-w-0 space-y-5">
-          {section === 'storage' && <AdminStorageConfigSection />}
-          {section === 'hot-cache' && <AdminHotCacheSection />}
-          {section === 'migrations' && <AdminMigrationsSection />}
-          {section === 'inventory' && <AdminStorageInventorySection />}
-          {section === 'sources' && <AdminMusicSourcesSection />}
-          {section === 'providers' && <AdminProvidersCookiesSection />}
-          {section === 'live-ops' && <AdminLiveOpsSection />}
-          {section === 'emergency' && <AdminEmergencySection />}
-          {section === 'audit' && <AdminAuditLogsSection />}
-          {section === 'settings' && (
-            <AdminSystemSettingsSection
-              onNavigateSection={(target) => selectSection(target)}
-            />
-          )}
-          {section === 'security' && <AdminAuthSecuritySection />}
-          {section === 'users' && <AdminUsersSection />}
-          {section === 'eq-presets' && <AdminEqPresetsSection />}
-
-          {section === 'overview' && (
-            <>
-              <AdminStorageDashboardSection
-                overview={overview}
-                overviewLoading={overviewLoading}
-                onNavigateSection={(target) => selectSection(target)}
-              />
-              <div data-testid="admin-overview-section" className="space-y-4">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-base font-bold font-editorial-display" style={{ color: 'var(--text-primary)' }}>
-                  Platform Summary
-                </h2>
+            {activeTabConfig.subTabs.map((subItem) => {
+              const isSelected = activeSub === subItem.id;
+              return (
                 <button
+                  key={subItem.id}
                   type="button"
-                  onClick={() => void loadOverview()}
-                  disabled={overviewLoading}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors"
-                  style={{
-                    backgroundColor: 'var(--bg-surface)',
-                    borderColor: 'var(--border-default)',
-                    color: 'var(--text-secondary)',
-                  }}
+                  role="tab"
+                  aria-selected={isSelected}
+                  data-testid={`admin-sub-tab-${subItem.id}`}
+                  onClick={() => selectSubTab(subItem.id)}
+                  className="min-h-[38px] sm:min-h-[40px] px-2.5 sm:px-3 rounded-lg text-[11px] font-medium border whitespace-nowrap shrink-0 transition-colors"
+                  style={
+                    isSelected
+                      ? {
+                          backgroundColor: 'var(--bg-active)',
+                          color: 'var(--text-primary)',
+                          borderColor: 'var(--accent)',
+                        }
+                      : {
+                          backgroundColor: 'transparent',
+                          color: 'var(--text-secondary)',
+                          borderColor: 'var(--border-default)',
+                        }
+                  }
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${overviewLoading ? 'animate-spin' : ''}`} />
-                  <span>Refresh</span>
+                  {subItem.label}
                 </button>
-              </div>
+              );
+            })}
+          </nav>
+        )}
+      </header>
 
-              {overviewError ? (
-                <div className="theme-card p-5 space-y-2">
-                  <p className="text-sm font-semibold" style={{ color: 'var(--danger)' }}>
-                    {overviewError}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => void loadOverview()}
-                    className="px-3.5 py-1.5 rounded-full text-xs font-semibold theme-btn-primary"
-                  >
-                    Retry
-                  </button>
-                </div>
-              ) : overviewLoading && !overview ? (
-                <div className="theme-card p-8 flex items-center justify-center gap-2 text-xs" style={{ color: 'var(--text-secondary)' }}>
-                  <Loader2 className="w-4 h-4 animate-spin" style={{ color: 'var(--accent)' }} />
-                  <span>Loading summary counts...</span>
-                </div>
-              ) : overview ? (
-                <>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                    {[
-                      { label: 'Registered Users', value: overview.totalUsers },
-                      { label: 'Catalog Tracks', value: overview.totalTracks },
-                      { label: 'Stored Lyrics', value: overview.storedLyricsCount },
-                      { label: 'Admin Overrides', value: overview.adminOverrideCount },
-                      { label: 'Enhanced LRC', value: overview.enhancedCount },
-                      { label: 'Standard LRC', value: overview.standardCount },
-                      { label: 'Plain Lyrics', value: overview.plainCount },
-                      { label: 'Active Jams', value: overview.activeJamCount },
-                    ].map((stat) => (
-                      <div
-                        key={stat.label}
-                        className="theme-card-soft p-3.5 space-y-1 min-w-0"
-                      >
-                        <span className="block text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
-                          {stat.label}
-                        </span>
-                        <span
-                          className="block text-xl font-bold font-mono tabular-nums"
-                          style={{ color: 'var(--text-primary)' }}
-                        >
-                          {stat.value}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
+      {/* Active Section Content */}
+      <div className="w-full min-w-0 space-y-4">
+        {activeTab === 'overview' && activeSub === 'summary' && (
+          <AdminStorageDashboardSection
+            refreshToken={refreshToken}
+            hideSectionHeader
+            onRefreshStateChange={handleSectionRefreshState}
+            onNavigateSection={handleNavigateSection}
+          />
+        )}
+        {activeTab === 'overview' && activeSub === 'live-ops' && (
+          <AdminLiveOpsSection
+            refreshToken={refreshToken}
+            hideSectionHeader
+            onRefreshStateChange={handleSectionRefreshState}
+          />
+        )}
 
-                  <div className="theme-card-soft p-4 flex flex-wrap items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                        Enhanced LRC &amp; Lyrics Curation
-                      </p>
-                      <p className="text-xs font-editorial-serif mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-                        Upload, validate, preview, and prioritize authoritative track lyrics.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => selectSection('lyrics')}
-                      className="px-4 py-2 rounded-full text-xs font-semibold theme-btn-primary shrink-0"
-                    >
-                      Open Lyrics Management
-                    </button>
-                  </div>
+        {activeTab === 'catalog' && activeSub === 'vault' && (
+          <AdminVaultSection
+            refreshToken={refreshToken}
+            hideSectionHeader
+            onRefreshStateChange={handleSectionRefreshState}
+          />
+        )}
+        {activeTab === 'catalog' && activeSub === 'discovery' && (
+          <AdminDiscoverySection
+            refreshToken={refreshToken}
+            hideSectionHeader
+            onRefreshStateChange={handleSectionRefreshState}
+          />
+        )}
+        {activeTab === 'catalog' && activeSub === 'eq-presets' && (
+          <AdminEqPresetsSection
+            refreshToken={refreshToken}
+            hideSectionHeader
+            onRefreshStateChange={handleSectionRefreshState}
+          />
+        )}
 
-                  <div className="theme-card-soft p-4 flex flex-wrap items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                        Telegram Vault Historical Inventory
-                      </p>
-                      <p className="text-xs font-editorial-serif mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-                        Inspect channel connection, checkpoint progress, and index Vault audio metadata.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      data-testid="admin-overview-open-vault-btn"
-                      onClick={() => selectSection('vault')}
-                      className="px-4 py-2 rounded-full text-xs font-semibold theme-btn-primary shrink-0"
-                    >
-                      Open Telegram Vault
-                    </button>
-                  </div>
-                </>
-              ) : null}
-            </div>
-            </>
-          )}
+        {activeTab === 'storage' && activeSub === 'config' && (
+          <AdminStorageConfigSection
+            refreshToken={refreshToken}
+            hideSectionHeader
+            onRefreshStateChange={handleSectionRefreshState}
+          />
+        )}
+        {activeTab === 'storage' && activeSub === 'hot-cache' && (
+          <AdminHotCacheSection
+            refreshToken={refreshToken}
+            hideSectionHeader
+            onRefreshStateChange={handleSectionRefreshState}
+          />
+        )}
+        {activeTab === 'storage' && activeSub === 'migrations' && (
+          <AdminMigrationsSection
+            refreshToken={refreshToken}
+            hideSectionHeader
+            onRefreshStateChange={handleSectionRefreshState}
+          />
+        )}
+        {activeTab === 'storage' && activeSub === 'inventory' && (
+          <AdminStorageInventorySection
+            refreshToken={refreshToken}
+            hideSectionHeader
+            onRefreshStateChange={handleSectionRefreshState}
+          />
+        )}
 
-          {section === 'lyrics' && (
-            <div data-testid="admin-lyrics-section" className="space-y-5 min-w-0">
+        {activeTab === 'sources' && (
+          <AdminMusicSourcesSection
+            refreshToken={refreshToken}
+            hideSectionHeader
+            onRefreshStateChange={handleSectionRefreshState}
+            onNavigateSection={handleNavigateSection}
+          />
+        )}
+
+        {activeTab === 'system' && activeSub === 'emergency' && (
+          <AdminEmergencySection
+            refreshToken={refreshToken}
+            hideSectionHeader
+            onRefreshStateChange={handleSectionRefreshState}
+          />
+        )}
+        {activeTab === 'system' && activeSub === 'audit' && (
+          <AdminAuditLogsSection
+            refreshToken={refreshToken}
+            hideSectionHeader
+            onRefreshStateChange={handleSectionRefreshState}
+          />
+        )}
+        {activeTab === 'system' && activeSub === 'security' && (
+          <AdminAuthSecuritySection
+            refreshToken={refreshToken}
+            hideSectionHeader
+            onRefreshStateChange={handleSectionRefreshState}
+          />
+        )}
+        {activeTab === 'system' && activeSub === 'users' && (
+          <AdminUsersSection
+            refreshToken={refreshToken}
+            hideSectionHeader
+            onRefreshStateChange={handleSectionRefreshState}
+          />
+        )}
+
+        {isLyricsView && (
+            <div data-testid="admin-lyrics-section" className="space-y-4 min-w-0">
               {/* Filter Bar */}
-              <div className="theme-card p-3.5 sm:p-4 space-y-3">
-                <div className="flex flex-col sm:flex-row gap-2.5">
+              <div className="theme-card p-3.5 sm:p-4 space-y-3 min-w-0">
+                <div className="flex flex-col sm:flex-row gap-2.5 min-w-0">
                   <div className="relative flex-1 min-w-0">
                     <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2" style={{ color: 'var(--text-muted)' }} />
                     <input
@@ -1071,8 +827,8 @@ export const AdminPage: React.FC = () => {
                         setSearch(e.target.value);
                         setPage(1);
                       }}
-                      placeholder="Search tracks by title, artist, or external ID..."
-                      className="w-full pl-9 pr-3 py-2 rounded-xl text-xs sm:text-sm theme-input"
+                      placeholder="Search tracks by title, artist, or ID..."
+                      className="w-full min-w-0 pl-9 pr-3 py-2.5 min-h-[44px] rounded-xl text-xs sm:text-sm theme-input"
                     />
                   </div>
 
@@ -1083,7 +839,7 @@ export const AdminPage: React.FC = () => {
                       setFormatFilter(e.target.value as any);
                       setPage(1);
                     }}
-                    className="px-3 py-2 rounded-xl text-xs theme-input"
+                    className="w-full sm:w-auto px-3 py-2 min-h-[44px] rounded-xl text-xs theme-input"
                   >
                     <option value="all">All Formats</option>
                     <option value="enhanced">Enhanced LRC</option>
@@ -1099,7 +855,7 @@ export const AdminPage: React.FC = () => {
                       setAvailabilityFilter(e.target.value as any);
                       setPage(1);
                     }}
-                    className="px-3 py-2 rounded-xl text-xs theme-input"
+                    className="w-full sm:w-auto px-3 py-2 min-h-[44px] rounded-xl text-xs theme-input"
                   >
                     <option value="all">All Sources</option>
                     <option value="admin_override">Admin Curated</option>
@@ -1108,24 +864,24 @@ export const AdminPage: React.FC = () => {
                   </select>
                 </div>
 
-                <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  <span>{catalogTotal} matching track{catalogTotal === 1 ? '' : 's'}</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  <span className="tabular-nums">{catalogTotal} matching track{catalogTotal === 1 ? '' : 's'}</span>
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
                       disabled={page <= 1 || catalogLoading}
                       onClick={() => setPage((p) => Math.max(1, p - 1))}
-                      className="px-2.5 py-1 rounded-full border disabled:opacity-40"
+                      className="min-h-[36px] px-3 py-1 rounded-full border disabled:opacity-40"
                       style={{ borderColor: 'var(--border-default)' }}
                     >
                       Prev
                     </button>
-                    <span>Page {page} / {catalogTotalPages}</span>
+                    <span className="tabular-nums">Page {page} / {catalogTotalPages}</span>
                     <button
                       type="button"
                       disabled={page >= catalogTotalPages || catalogLoading}
                       onClick={() => setPage((p) => p + 1)}
-                      className="px-2.5 py-1 rounded-full border disabled:opacity-40"
+                      className="min-h-[36px] px-3 py-1 rounded-full border disabled:opacity-40"
                       style={{ borderColor: 'var(--border-default)' }}
                     >
                       Next
@@ -1566,18 +1322,15 @@ export const AdminPage: React.FC = () => {
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
                         <History className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-                        <h3 className="text-sm font-bold" style={{ color: 'var(--text-primary)' }}>
+                        <h3 className="text-sm font-sans font-semibold" style={{ color: 'var(--text-primary)' }}>
                           Recent Lyrics Audit Log
                         </h3>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => void loadAudit()}
-                        className="text-[11px] font-medium hover:underline"
-                        style={{ color: 'var(--text-secondary)' }}
-                      >
-                        {auditLoading ? 'Loading...' : 'Refresh'}
-                      </button>
+                      {auditLoading && (
+                        <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          Syncing...
+                        </span>
+                      )}
                     </div>
 
                     {auditItems.length === 0 ? (
@@ -1621,11 +1374,7 @@ export const AdminPage: React.FC = () => {
                 </div>
               </div>
             </div>
-          )}
-
-          {section === 'vault' && <AdminVaultSection />}
-          {section === 'discovery' && <AdminDiscoverySection />}
-        </div>
+        )}
       </div>
     </div>
   );

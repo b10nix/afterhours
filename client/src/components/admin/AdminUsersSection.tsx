@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Ban,
   CheckCircle2,
@@ -16,8 +16,13 @@ import {
   AdminUserListItemDto,
 } from '../../api/admin-users.api';
 import { useUiStore } from '../../stores/ui.store';
+import type { AdminSectionProps } from './admin-navigation';
 
-export const AdminUsersSection: React.FC = () => {
+export const AdminUsersSection: React.FC<AdminSectionProps> = ({
+  refreshToken,
+  hideSectionHeader = false,
+  onRefreshStateChange,
+}) => {
   const { addToast } = useUiStore();
   const [users, setUsers] = useState<AdminUserListItemDto[]>([]);
   const [total, setTotal] = useState(0);
@@ -33,9 +38,11 @@ export const AdminUsersSection: React.FC = () => {
   const [actionBusy, setActionBusy] = useState(false);
   const [suspendReason, setSuspendReason] = useState('');
   const [reactivateNote, setReactivateNote] = useState('');
+  const lastRefreshTokenRef = useRef<number | undefined>(refreshToken);
 
   const loadUsers = useCallback(async () => {
     setLoading(true);
+    onRefreshStateChange?.({ loading: true, status: 'loading' });
     try {
       const res = await adminUsersApi.listUsers({
         search: search.trim() || undefined,
@@ -47,17 +54,26 @@ export const AdminUsersSection: React.FC = () => {
       setUsers(res.items);
       setTotal(res.total);
       setTotalPages(res.totalPages);
+      onRefreshStateChange?.({ loading: false, status: 'healthy', statusLabel: 'Healthy' });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to load user directory';
       addToast({ type: 'error', message: msg });
+      onRefreshStateChange?.({ loading: false, status: 'error', statusLabel: 'Error' });
     } finally {
       setLoading(false);
     }
-  }, [search, statusFilter, roleFilter, page, addToast]);
+  }, [search, statusFilter, roleFilter, page, addToast, onRefreshStateChange]);
 
   useEffect(() => {
     void loadUsers();
   }, [loadUsers]);
+
+  useEffect(() => {
+    if (refreshToken !== undefined && refreshToken !== lastRefreshTokenRef.current) {
+      lastRefreshTokenRef.current = refreshToken;
+      void loadUsers();
+    }
+  }, [refreshToken, loadUsers]);
 
   const openDetail = useCallback(
     async (userId: string) => {
@@ -139,44 +155,49 @@ export const AdminUsersSection: React.FC = () => {
   };
 
   return (
-    <div className="space-y-5" data-testid="admin-users-section">
-      <div
-        className="rounded-2xl p-5"
-        style={{
-          backgroundColor: 'var(--bg-surface)',
-          border: '1px solid var(--border-subtle)',
-        }}
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-          <div className="flex items-center gap-2.5">
-            <Users className="w-5 h-5" style={{ color: 'var(--accent)' }} />
-            <div>
-              <h2 className="text-base font-bold" style={{ color: 'var(--text-primary)' }}>
-                Public User Directory
-              </h2>
-              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                {total} total registered account{total === 1 ? '' : 's'}
-              </p>
+    <div className="space-y-4 min-w-0" data-testid="admin-users-section">
+      <div className="theme-card p-4 space-y-4 min-w-0">
+        {!hideSectionHeader && (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Users className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
+              <div>
+                <h2 className="text-sm font-sans font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  Public User Directory
+                </h2>
+                <p className="text-xs tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                  {total} total registered account{total === 1 ? '' : 's'}
+                </p>
+              </div>
             </div>
+
+            <button
+              type="button"
+              onClick={() => void loadUsers()}
+              className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 rounded-xl text-xs font-semibold border"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                color: 'var(--text-primary)',
+                borderColor: 'var(--border-default)',
+              }}
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Refresh
+            </button>
           </div>
+        )}
 
-          <button
-            type="button"
-            onClick={() => void loadUsers()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold"
-            style={{
-              backgroundColor: 'var(--bg-elevated)',
-              color: 'var(--text-primary)',
-              border: '1px solid var(--border-default)',
-            }}
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Refresh
-          </button>
-        </div>
+        {hideSectionHeader && (
+          <div className="flex items-center justify-between text-xs" style={{ color: 'var(--text-secondary)' }}>
+            <span className="font-sans font-semibold" style={{ color: 'var(--text-primary)' }}>
+              User Directory
+            </span>
+            <span className="tabular-nums">{total} registered account{total === 1 ? '' : 's'}</span>
+          </div>
+        )}
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">
-          <div className="relative">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 min-w-0">
+          <div className="relative min-w-0">
             <Search
               className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2"
               style={{ color: 'var(--text-muted)' }}
@@ -189,10 +210,10 @@ export const AdminUsersSection: React.FC = () => {
                 setPage(1);
                 setSearch(e.target.value);
               }}
-              placeholder="Search username, display name, Telegram ID, UUID..."
-              className="w-full pl-9 pr-3 py-2 rounded-xl text-xs outline-none"
+              placeholder="Search username, ID, Telegram..."
+              className="w-full min-w-0 min-h-[44px] pl-9 pr-3 py-2 rounded-xl text-xs outline-none"
               style={{
-                backgroundColor: 'var(--bg-elevated)',
+                backgroundColor: 'var(--bg-surface)',
                 color: 'var(--text-primary)',
                 border: '1px solid var(--border-default)',
               }}
@@ -201,14 +222,15 @@ export const AdminUsersSection: React.FC = () => {
 
           <select
             data-testid="admin-users-status-filter"
+            aria-label="Filter users by status"
             value={statusFilter}
             onChange={(e) => {
               setPage(1);
               setStatusFilter(e.target.value as 'all' | 'active' | 'suspended');
             }}
-            className="px-3 py-2 rounded-xl text-xs outline-none"
+            className="w-full min-w-0 min-h-[44px] px-3 py-2 rounded-xl text-xs outline-none"
             style={{
-              backgroundColor: 'var(--bg-elevated)',
+              backgroundColor: 'var(--bg-surface)',
               color: 'var(--text-primary)',
               border: '1px solid var(--border-default)',
             }}
@@ -220,14 +242,15 @@ export const AdminUsersSection: React.FC = () => {
 
           <select
             data-testid="admin-users-role-filter"
+            aria-label="Filter users by role"
             value={roleFilter}
             onChange={(e) => {
               setPage(1);
               setRoleFilter(e.target.value as 'all' | 'user' | 'admin');
             }}
-            className="px-3 py-2 rounded-xl text-xs outline-none"
+            className="w-full min-w-0 min-h-[44px] px-3 py-2 rounded-xl text-xs outline-none"
             style={{
-              backgroundColor: 'var(--bg-elevated)',
+              backgroundColor: 'var(--bg-surface)',
               color: 'var(--text-primary)',
               border: '1px solid var(--border-default)',
             }}
@@ -247,87 +270,148 @@ export const AdminUsersSection: React.FC = () => {
             No matching users found.
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr style={{ color: 'var(--text-muted)', borderBottom: '1px solid var(--border-subtle)' }}>
-                  <th className="py-2 pr-3 font-semibold">User</th>
-                  <th className="py-2 pr-3 font-semibold">Telegram ID</th>
-                  <th className="py-2 pr-3 font-semibold">Role</th>
-                  <th className="py-2 pr-3 font-semibold">Status</th>
-                  <th className="py-2 pr-3 font-semibold">Active Sessions</th>
-                  <th className="py-2 pr-3 font-semibold">Joined</th>
-                  <th className="py-2 text-right font-semibold">Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {users.map((u) => (
-                  <tr
-                    key={u.id}
-                    data-testid={`admin-user-row-${u.id}`}
-                    style={{ borderBottom: '1px solid var(--border-subtle)' }}
-                  >
-                    <td className="py-2.5 pr-3">
-                      <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+          <>
+            {/* Mobile Stacked User Cards */}
+            <div className="divide-y md:hidden" style={{ borderColor: 'var(--border-default)' }}>
+              {users.map((u) => (
+                <div
+                  key={`card-${u.id}`}
+                  data-testid={`admin-user-card-${u.id}`}
+                  className="py-3 space-y-2 text-xs min-w-0"
+                >
+                  <div className="flex items-start justify-between gap-2 min-w-0">
+                    <div className="min-w-0">
+                      <div className="font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
                         {u.profile.displayName || u.profile.username || 'Unnamed User'}
                       </div>
-                      <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        @{u.profile.username || 'no_username'} · {u.id.slice(0, 8)}
+                      <div className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
+                        @{u.profile.username || 'no_username'} · TG {u.telegramUserId || '—'}
                       </div>
-                    </td>
-                    <td className="py-2.5 pr-3 font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                      {u.telegramUserId || '—'}
-                    </td>
-                    <td className="py-2.5 pr-3">
-                      <span
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold"
-                        style={{
-                          backgroundColor: u.globalRole === 'admin' ? 'rgba(99, 102, 241, 0.16)' : 'var(--bg-elevated)',
-                          color: u.globalRole === 'admin' ? '#818cf8' : 'var(--text-secondary)',
-                        }}
-                      >
-                        {u.globalRole === 'admin' ? <Shield className="w-3 h-3" /> : <UserIcon className="w-3 h-3" />}
-                        {u.globalRole}
-                      </span>
-                    </td>
-                    <td className="py-2.5 pr-3">
-                      <span
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold"
-                        style={{
-                          backgroundColor: u.isSuspended ? 'rgba(239, 68, 68, 0.16)' : 'rgba(16, 185, 129, 0.16)',
-                          color: u.isSuspended ? '#f87171' : '#34d399',
-                        }}
-                      >
-                        {u.isSuspended ? <Ban className="w-3 h-3" /> : <CheckCircle2 className="w-3 h-3" />}
-                        {u.isSuspended ? 'Suspended' : 'Active'}
-                      </span>
-                    </td>
-                    <td className="py-2.5 pr-3" style={{ color: 'var(--text-primary)' }}>
-                      {u.activeSessionsCount}
-                    </td>
-                    <td className="py-2.5 pr-3" style={{ color: 'var(--text-muted)' }}>
-                      {new Date(u.createdAt).toLocaleDateString()}
-                    </td>
-                    <td className="py-2.5 text-right">
-                      <button
-                        type="button"
-                        data-testid={`admin-user-inspect-${u.id}`}
-                        onClick={() => void openDetail(u.id)}
-                        className="px-2.5 py-1 rounded-lg text-[11px] font-semibold"
-                        style={{
-                          backgroundColor: 'var(--bg-elevated)',
-                          color: 'var(--text-primary)',
-                          border: '1px solid var(--border-default)',
-                        }}
-                      >
-                        Manage
-                      </button>
-                    </td>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid={`admin-user-inspect-mobile-${u.id}`}
+                      onClick={() => void openDetail(u.id)}
+                      className="min-h-[40px] px-3 rounded-xl text-xs font-semibold border shrink-0"
+                      style={{
+                        backgroundColor: 'var(--bg-surface)',
+                        color: 'var(--text-primary)',
+                        borderColor: 'var(--border-default)',
+                      }}
+                    >
+                      Manage
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <span
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-semibold"
+                      style={{
+                        backgroundColor: u.globalRole === 'admin' ? 'rgba(99, 102, 241, 0.16)' : 'var(--bg-surface)',
+                        color: u.globalRole === 'admin' ? '#818cf8' : 'var(--text-secondary)',
+                      }}
+                    >
+                      {u.globalRole}
+                    </span>
+                    <span
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-semibold"
+                      style={{
+                        backgroundColor: u.isSuspended ? 'rgba(239, 68, 68, 0.16)' : 'rgba(16, 185, 129, 0.16)',
+                        color: u.isSuspended ? '#f87171' : '#34d399',
+                      }}
+                    >
+                      {u.isSuspended ? 'Suspended' : 'Active'}
+                    </span>
+                    <span className="tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                      {u.activeSessionsCount} sessions
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Desktop Table */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr style={{ color: 'var(--text-muted)', borderBottom: '1px solid var(--border-default)' }}>
+                    <th className="py-2 pr-3 font-semibold">User</th>
+                    <th className="py-2 pr-3 font-semibold">Telegram ID</th>
+                    <th className="py-2 pr-3 font-semibold">Role</th>
+                    <th className="py-2 pr-3 font-semibold">Status</th>
+                    <th className="py-2 pr-3 font-semibold">Active Sessions</th>
+                    <th className="py-2 pr-3 font-semibold">Joined</th>
+                    <th className="py-2 text-right font-semibold">Action</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {users.map((u) => (
+                    <tr
+                      key={u.id}
+                      data-testid={`admin-user-row-${u.id}`}
+                      style={{ borderBottom: '1px solid var(--border-default)' }}
+                    >
+                      <td className="py-2.5 pr-3">
+                        <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                          {u.profile.displayName || u.profile.username || 'Unnamed User'}
+                        </div>
+                        <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          @{u.profile.username || 'no_username'} · {u.id.slice(0, 8)}
+                        </div>
+                      </td>
+                      <td className="py-2.5 pr-3 font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                        {u.telegramUserId || '—'}
+                      </td>
+                      <td className="py-2.5 pr-3">
+                        <span
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold"
+                          style={{
+                            backgroundColor: u.globalRole === 'admin' ? 'rgba(99, 102, 241, 0.16)' : 'var(--bg-surface)',
+                            color: u.globalRole === 'admin' ? '#818cf8' : 'var(--text-secondary)',
+                          }}
+                        >
+                          {u.globalRole === 'admin' ? <Shield className="w-3 h-3" /> : <UserIcon className="w-3 h-3" />}
+                          {u.globalRole}
+                        </span>
+                      </td>
+                      <td className="py-2.5 pr-3">
+                        <span
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold"
+                          style={{
+                            backgroundColor: u.isSuspended ? 'rgba(239, 68, 68, 0.16)' : 'rgba(16, 185, 129, 0.16)',
+                            color: u.isSuspended ? '#f87171' : '#34d399',
+                          }}
+                        >
+                          {u.isSuspended ? <Ban className="w-3 h-3" /> : <CheckCircle2 className="w-3 h-3" />}
+                          {u.isSuspended ? 'Suspended' : 'Active'}
+                        </span>
+                      </td>
+                      <td className="py-2.5 pr-3 tabular-nums" style={{ color: 'var(--text-primary)' }}>
+                        {u.activeSessionsCount}
+                      </td>
+                      <td className="py-2.5 pr-3 tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                        {new Date(u.createdAt).toLocaleDateString()}
+                      </td>
+                      <td className="py-2.5 text-right">
+                        <button
+                          type="button"
+                          data-testid={`admin-user-inspect-${u.id}`}
+                          onClick={() => void openDetail(u.id)}
+                          className="min-h-[36px] px-3 py-1 rounded-lg text-[11px] font-semibold border"
+                          style={{
+                            backgroundColor: 'var(--bg-surface)',
+                            color: 'var(--text-primary)',
+                            borderColor: 'var(--border-default)',
+                          }}
+                        >
+                          Manage
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
 
         {totalPages > 1 && (
@@ -394,22 +478,22 @@ export const AdminUsersSection: React.FC = () => {
                 </button>
               </div>
 
-              <div className="grid grid-cols-3 gap-3 text-xs">
-                <div className="p-3 rounded-xl" style={{ backgroundColor: 'var(--bg-elevated)' }}>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                <div className="p-3 rounded-xl" style={{ backgroundColor: 'var(--bg-surface)' }}>
                   <div style={{ color: 'var(--text-muted)' }}>Playlists</div>
-                  <div className="text-base font-bold" style={{ color: 'var(--text-primary)' }}>
+                  <div className="text-base font-bold tabular-nums" style={{ color: 'var(--text-primary)' }}>
                     {selectedUser.stats.playlistsCount}
                   </div>
                 </div>
-                <div className="p-3 rounded-xl" style={{ backgroundColor: 'var(--bg-elevated)' }}>
+                <div className="p-3 rounded-xl" style={{ backgroundColor: 'var(--bg-surface)' }}>
                   <div style={{ color: 'var(--text-muted)' }}>Owned Rooms</div>
-                  <div className="text-base font-bold" style={{ color: 'var(--text-primary)' }}>
+                  <div className="text-base font-bold tabular-nums" style={{ color: 'var(--text-primary)' }}>
                     {selectedUser.stats.roomsOwnedCount}
                   </div>
                 </div>
-                <div className="p-3 rounded-xl" style={{ backgroundColor: 'var(--bg-elevated)' }}>
+                <div className="p-3 rounded-xl" style={{ backgroundColor: 'var(--bg-surface)' }}>
                   <div style={{ color: 'var(--text-muted)' }}>Active Sessions</div>
-                  <div className="text-base font-bold" style={{ color: 'var(--text-primary)' }}>
+                  <div className="text-base font-bold tabular-nums" style={{ color: 'var(--text-primary)' }}>
                     {selectedUser.stats.activeSessionsCount}
                   </div>
                 </div>

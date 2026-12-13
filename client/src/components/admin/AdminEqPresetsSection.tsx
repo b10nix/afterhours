@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
@@ -16,14 +16,20 @@ import {
 } from '../../api/eq.api';
 import { useUiStore } from '../../stores/ui.store';
 import { buildDefaultGraphic10Bands } from '../../types/eq.types';
+import type { AdminSectionProps } from './admin-navigation';
 
-export const AdminEqPresetsSection: React.FC = () => {
+export const AdminEqPresetsSection: React.FC<AdminSectionProps> = ({
+  refreshToken,
+  hideSectionHeader = false,
+  onRefreshStateChange,
+}) => {
   const { addToast } = useUiStore();
   const [presets, setPresets] = useState<PublicEqPresetDto[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'published' | 'draft' | 'retired'>('all');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const lastRefreshTokenRef = useRef<number | undefined>(refreshToken);
 
   // Create / Import form state
   const [showCreate, setShowCreate] = useState(false);
@@ -41,23 +47,33 @@ export const AdminEqPresetsSection: React.FC = () => {
 
   const loadPresets = useCallback(async () => {
     setLoading(true);
+    onRefreshStateChange?.({ loading: true, status: 'loading' });
     try {
       const list = await adminEqApi.listAllPresets({
         search: search.trim() || undefined,
         status: statusFilter,
       });
       setPresets(list);
+      onRefreshStateChange?.({ loading: false, status: 'healthy', statusLabel: 'Healthy' });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to load EQ presets';
       addToast({ type: 'error', message: msg });
+      onRefreshStateChange?.({ loading: false, status: 'error', statusLabel: 'Error' });
     } finally {
       setLoading(false);
     }
-  }, [search, statusFilter, addToast]);
+  }, [search, statusFilter, addToast, onRefreshStateChange]);
 
   useEffect(() => {
     void loadPresets();
   }, [loadPresets]);
+
+  useEffect(() => {
+    if (refreshToken !== undefined && refreshToken !== lastRefreshTokenRef.current) {
+      lastRefreshTokenRef.current = refreshToken;
+      void loadPresets();
+    }
+  }, [refreshToken, loadPresets]);
 
   const handleCreate = async () => {
     if (name.trim().length < 2) {
@@ -136,23 +152,17 @@ export const AdminEqPresetsSection: React.FC = () => {
   };
 
   return (
-    <div className="space-y-5" data-testid="admin-eq-presets-section">
-      <div
-        className="rounded-2xl p-5"
-        style={{
-          backgroundColor: 'var(--bg-surface)',
-          border: '1px solid var(--border-subtle)',
-        }}
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-          <div className="flex items-center gap-2.5">
-            <Sliders className="w-5 h-5" style={{ color: 'var(--accent)' }} />
-            <div>
-              <h2 className="text-base font-bold" style={{ color: 'var(--text-primary)' }}>
+    <div className="space-y-4 min-w-0" data-testid="admin-eq-presets-section">
+      <div className="theme-card p-4 space-y-4 min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Sliders className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
+            <div className="min-w-0">
+              <h2 className="text-sm font-sans font-semibold" style={{ color: 'var(--text-primary)' }}>
                 EQ Presets &amp; Parametric Profiles
               </h2>
               <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                Manage public presets, provenance metadata, publishing lifecycle, and AutoEQ imports
+                Public presets, provenance, publishing lifecycle &amp; AutoEQ imports
               </p>
             </div>
           </div>
@@ -165,7 +175,7 @@ export const AdminEqPresetsSection: React.FC = () => {
                 setShowImport(false);
                 setShowCreate((v) => !v);
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold"
+              className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 rounded-xl text-xs font-semibold"
               style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-contrast)' }}
             >
               <Plus className="w-3.5 h-3.5" /> New Preset
@@ -177,27 +187,29 @@ export const AdminEqPresetsSection: React.FC = () => {
                 setShowCreate(false);
                 setShowImport((v) => !v);
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold"
+              className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 rounded-xl text-xs font-semibold border"
               style={{
-                backgroundColor: 'var(--bg-elevated)',
+                backgroundColor: 'var(--bg-surface)',
                 color: 'var(--text-primary)',
-                border: '1px solid var(--border-default)',
+                borderColor: 'var(--border-default)',
               }}
             >
               <Upload className="w-3.5 h-3.5" /> Import Parametric
             </button>
-            <button
-              type="button"
-              onClick={() => void loadPresets()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold"
-              style={{
-                backgroundColor: 'var(--bg-elevated)',
-                color: 'var(--text-primary)',
-                border: '1px solid var(--border-default)',
-              }}
-            >
-              <RefreshCw className="w-3.5 h-3.5" /> Refresh
-            </button>
+            {!hideSectionHeader && (
+              <button
+                type="button"
+                onClick={() => void loadPresets()}
+                className="min-h-[44px] inline-flex items-center gap-1.5 px-3 rounded-xl text-xs font-semibold border"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  color: 'var(--text-primary)',
+                  borderColor: 'var(--border-default)',
+                }}
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> Refresh
+              </button>
+            )}
           </div>
         </div>
 
@@ -353,93 +365,165 @@ export const AdminEqPresetsSection: React.FC = () => {
             <Loader2 className="w-5 h-5 animate-spin" style={{ color: 'var(--accent)' }} />
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr style={{ color: 'var(--text-muted)', borderBottom: '1px solid var(--border-subtle)' }}>
-                  <th className="py-2 pr-3 font-semibold">Preset</th>
-                  <th className="py-2 pr-3 font-semibold">Mode / Category</th>
-                  <th className="py-2 pr-3 font-semibold">Provenance</th>
-                  <th className="py-2 pr-3 font-semibold">Status</th>
-                  <th className="py-2 text-right font-semibold">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {presets.map((p) => (
-                  <tr
-                    key={p.id}
-                    data-testid={`admin-eq-row-${p.slug}`}
-                    style={{ borderBottom: '1px solid var(--border-subtle)' }}
-                  >
-                    <td className="py-2.5 pr-3">
-                      <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+          <>
+            {/* Mobile Stacked Preset Cards */}
+            <div className="divide-y md:hidden" style={{ borderColor: 'var(--border-default)' }}>
+              {presets.map((p) => (
+                <div key={`card-${p.id}`} data-testid={`admin-eq-card-${p.slug}`} className="py-3 space-y-2 text-xs min-w-0">
+                  <div className="flex items-start justify-between gap-2 min-w-0">
+                    <div className="min-w-0">
+                      <div className="font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
                         {p.name}
                       </div>
-                      <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        {p.slug} · v{p.version} · preamp {p.preampDb} dB ({p.bandsJson?.length ?? 0} bands)
+                      <div className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
+                        {p.mode} · {p.category} · {p.bandsJson?.length ?? 0} bands
                       </div>
-                    </td>
-                    <td className="py-2.5 pr-3" style={{ color: 'var(--text-secondary)' }}>
-                      {p.mode} · {p.category}
-                    </td>
-                    <td className="py-2.5 pr-3 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                      {p.sourceName || '—'} ({p.licenseName || '—'})
-                    </td>
-                    <td className="py-2.5 pr-3">
-                      <span
-                        className="px-2 py-0.5 rounded-full text-[11px] font-semibold"
-                        style={{
-                          backgroundColor: p.isRetired
-                            ? 'rgba(107,114,128,0.2)'
-                            : p.isPublished
-                              ? 'rgba(16,185,129,0.16)'
-                              : 'rgba(245,158,11,0.16)',
-                          color: p.isRetired ? '#9ca3af' : p.isPublished ? '#34d399' : '#fbbf24',
-                        }}
-                      >
-                        {p.isRetired ? 'Retired' : p.isPublished ? 'Published' : 'Draft'}
-                      </span>
-                    </td>
-                    <td className="py-2.5 text-right space-x-1.5">
-                      {!p.isRetired && !p.isPublished && (
+                    </div>
+                    <span
+                      className="px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0"
+                      style={{
+                        backgroundColor: p.isRetired
+                          ? 'rgba(107,114,128,0.2)'
+                          : p.isPublished
+                            ? 'rgba(16,185,129,0.16)'
+                            : 'rgba(245,158,11,0.16)',
+                        color: p.isRetired ? '#9ca3af' : p.isPublished ? '#34d399' : '#fbbf24',
+                      }}
+                    >
+                      {p.isRetired ? 'Retired' : p.isPublished ? 'Published' : 'Draft'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] truncate" style={{ color: 'var(--text-secondary)' }}>
+                    {p.sourceName || '—'} ({p.licenseName || '—'})
+                  </div>
+                  {!p.isRetired && (
+                    <div className="flex flex-wrap gap-2">
+                      {!p.isPublished && (
                         <button
                           type="button"
                           disabled={busyId === p.id}
                           onClick={() => void handleAction(p.id, 'publish')}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold"
+                          className="min-h-[40px] inline-flex items-center gap-1 px-3 rounded-xl text-xs font-semibold"
                           style={{ backgroundColor: '#059669', color: '#fff' }}
                         >
                           <CheckCircle2 className="w-3 h-3" /> Publish
                         </button>
                       )}
-                      {!p.isRetired && p.isPublished && (
+                      {p.isPublished && (
                         <button
                           type="button"
                           disabled={busyId === p.id}
                           onClick={() => void handleAction(p.id, 'unpublish')}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold"
-                          style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-primary)' }}
+                          className="min-h-[40px] inline-flex items-center gap-1 px-3 rounded-xl text-xs font-semibold border"
+                          style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-primary)', borderColor: 'var(--border-default)' }}
                         >
                           <EyeOff className="w-3 h-3" /> Unpublish
                         </button>
                       )}
-                      {!p.isRetired && (
-                        <button
-                          type="button"
-                          disabled={busyId === p.id}
-                          onClick={() => void handleAction(p.id, 'retire')}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold"
-                          style={{ backgroundColor: 'rgba(239,68,68,0.16)', color: '#f87171' }}
-                        >
-                          <Archive className="w-3 h-3" /> Retire
-                        </button>
-                      )}
-                    </td>
+                      <button
+                        type="button"
+                        disabled={busyId === p.id}
+                        onClick={() => void handleAction(p.id, 'retire')}
+                        className="min-h-[40px] inline-flex items-center gap-1 px-3 rounded-xl text-xs font-semibold"
+                        style={{ backgroundColor: 'rgba(239,68,68,0.16)', color: '#f87171' }}
+                      >
+                        <Archive className="w-3 h-3" /> Retire
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            {/* Desktop Table */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr style={{ color: 'var(--text-muted)', borderBottom: '1px solid var(--border-default)' }}>
+                    <th className="py-2 pr-3 font-semibold">Preset</th>
+                    <th className="py-2 pr-3 font-semibold">Mode / Category</th>
+                    <th className="py-2 pr-3 font-semibold">Provenance</th>
+                    <th className="py-2 pr-3 font-semibold">Status</th>
+                    <th className="py-2 text-right font-semibold">Actions</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {presets.map((p) => (
+                    <tr
+                      key={p.id}
+                      data-testid={`admin-eq-row-${p.slug}`}
+                      style={{ borderBottom: '1px solid var(--border-default)' }}
+                    >
+                      <td className="py-2.5 pr-3">
+                        <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                          {p.name}
+                        </div>
+                        <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          {p.slug} · v{p.version} · preamp {p.preampDb} dB ({p.bandsJson?.length ?? 0} bands)
+                        </div>
+                      </td>
+                      <td className="py-2.5 pr-3" style={{ color: 'var(--text-secondary)' }}>
+                        {p.mode} · {p.category}
+                      </td>
+                      <td className="py-2.5 pr-3 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        {p.sourceName || '—'} ({p.licenseName || '—'})
+                      </td>
+                      <td className="py-2.5 pr-3">
+                        <span
+                          className="px-2 py-0.5 rounded-full text-[11px] font-semibold"
+                          style={{
+                            backgroundColor: p.isRetired
+                              ? 'rgba(107,114,128,0.2)'
+                              : p.isPublished
+                                ? 'rgba(16,185,129,0.16)'
+                                : 'rgba(245,158,11,0.16)',
+                            color: p.isRetired ? '#9ca3af' : p.isPublished ? '#34d399' : '#fbbf24',
+                          }}
+                        >
+                          {p.isRetired ? 'Retired' : p.isPublished ? 'Published' : 'Draft'}
+                        </span>
+                      </td>
+                      <td className="py-2.5 text-right space-x-1.5">
+                        {!p.isRetired && !p.isPublished && (
+                          <button
+                            type="button"
+                            disabled={busyId === p.id}
+                            onClick={() => void handleAction(p.id, 'publish')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold"
+                            style={{ backgroundColor: '#059669', color: '#fff' }}
+                          >
+                            <CheckCircle2 className="w-3 h-3" /> Publish
+                          </button>
+                        )}
+                        {!p.isRetired && p.isPublished && (
+                          <button
+                            type="button"
+                            disabled={busyId === p.id}
+                            onClick={() => void handleAction(p.id, 'unpublish')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border"
+                            style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-primary)', borderColor: 'var(--border-default)' }}
+                          >
+                            <EyeOff className="w-3 h-3" /> Unpublish
+                          </button>
+                        )}
+                        {!p.isRetired && (
+                          <button
+                            type="button"
+                            disabled={busyId === p.id}
+                            onClick={() => void handleAction(p.id, 'retire')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold"
+                            style={{ backgroundColor: 'rgba(239,68,68,0.16)', color: '#f87171' }}
+                          >
+                            <Archive className="w-3 h-3" /> Retire
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </div>
     </div>

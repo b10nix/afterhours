@@ -19,8 +19,13 @@ import {
 import { useUiStore } from '../../stores/ui.store';
 import { AdminConfirmDialog } from './AdminConfirmDialog';
 import { formatStorageBytes, formatTargetLabel } from './AdminStorageDashboardSection';
+import type { AdminSectionProps } from './admin-navigation';
 
-export const AdminStorageConfigSection: React.FC = () => {
+export const AdminStorageConfigSection: React.FC<AdminSectionProps> = ({
+  refreshToken,
+  hideSectionHeader = false,
+  onRefreshStateChange,
+}) => {
   const { addToast } = useUiStore();
   const [config, setConfig] = useState<StorageConfigResponseDto | null>(null);
   const [health, setHealth] = useState<StorageHealthResponseDto | null>(null);
@@ -32,11 +37,13 @@ export const AdminStorageConfigSection: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const requestIdRef = useRef(0);
+  const lastRefreshTokenRef = useRef<number | undefined>(refreshToken);
 
   const loadAll = useCallback(async () => {
     const reqId = ++requestIdRef.current;
     setLoading(true);
     setError(null);
+    onRefreshStateChange?.({ loading: true, status: 'loading' });
     try {
       const [cfgRes, healthRes] = await Promise.all([
         adminStorageApi.getConfig(),
@@ -47,15 +54,21 @@ export const AdminStorageConfigSection: React.FC = () => {
       setHealth(healthRes);
       setVaultTarget(cfgRes.policy.vaultTarget);
       setHotCacheTarget(cfgRes.policy.hotCacheTarget);
+      onRefreshStateChange?.({
+        loading: false,
+        status: healthRes.localDisk.accessible ? 'healthy' : 'degraded',
+        statusLabel: healthRes.localDisk.accessible ? 'Healthy' : 'Degraded',
+      });
     } catch (err: unknown) {
       if (reqId !== requestIdRef.current) return;
       setError(err instanceof Error ? err.message : 'Failed to load storage configuration');
+      onRefreshStateChange?.({ loading: false, status: 'error', statusLabel: 'Error' });
     } finally {
       if (reqId === requestIdRef.current) {
         setLoading(false);
       }
     }
-  }, []);
+  }, [onRefreshStateChange]);
 
   useEffect(() => {
     void loadAll();
@@ -63,6 +76,13 @@ export const AdminStorageConfigSection: React.FC = () => {
       requestIdRef.current++;
     };
   }, [loadAll]);
+
+  useEffect(() => {
+    if (refreshToken !== undefined && refreshToken !== lastRefreshTokenRef.current) {
+      lastRefreshTokenRef.current = refreshToken;
+      void loadAll();
+    }
+  }, [refreshToken, loadAll]);
 
   const refreshHealthOnly = async () => {
     setRefreshingHealth(true);
@@ -130,10 +150,10 @@ export const AdminStorageConfigSection: React.FC = () => {
       )}
 
       {/* Storage Target Configuration */}
-      <div className="theme-card p-5 space-y-4">
+      <div className="theme-card p-4 sm:p-5 space-y-4 min-w-0">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-bold" style={{ color: 'var(--text-primary)' }}>
+            <h2 className="text-sm font-sans font-semibold" style={{ color: 'var(--text-primary)' }}>
               Independent Storage Targets
             </h2>
             <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
@@ -145,20 +165,22 @@ export const AdminStorageConfigSection: React.FC = () => {
               )}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => void loadAll()}
-            disabled={loading}
-            className="px-3 py-1.5 rounded-xl text-xs font-semibold border flex items-center gap-1.5"
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              borderColor: 'var(--border-default)',
-              color: 'var(--text-primary)',
-            }}
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Reload
-          </button>
+          {!hideSectionHeader && (
+            <button
+              type="button"
+              onClick={() => void loadAll()}
+              disabled={loading}
+              className="min-h-[44px] px-3 rounded-xl text-xs font-semibold border inline-flex items-center gap-1.5"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-default)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Reload
+            </button>
+          )}
         </div>
 
         <div

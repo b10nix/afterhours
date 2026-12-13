@@ -41,6 +41,12 @@ describe('adminOpsApi & Storage Inventory API', () => {
     await adminOpsApi.getTelemetry();
     expect(getSpy).toHaveBeenCalledWith('/admin/ops/telemetry');
 
+    await adminOpsApi.getTelemetryHistory();
+    expect(getSpy).toHaveBeenCalledWith('/admin/ops/telemetry/history');
+
+    await adminOpsApi.getTelemetryHistory(300);
+    expect(getSpy).toHaveBeenCalledWith('/admin/ops/telemetry/history?windowSec=300');
+
     await adminOpsApi.getSwitches();
     expect(getSpy).toHaveBeenCalledWith('/admin/ops/switches');
 

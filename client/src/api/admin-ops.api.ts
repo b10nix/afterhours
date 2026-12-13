@@ -136,6 +136,44 @@ export interface ForceStopFfmpegResponseDto {
   reason: string | null;
 }
 
+export type TelemetryCpuSource = 'cgroup_v2' | 'process_fallback' | 'unavailable';
+
+export interface TelemetryUtilizationSummaryDto {
+  cpuPercent: number | null;
+  cpuSource: TelemetryCpuSource;
+  effectiveCpuCores: number | null;
+  eventLoopUtilizationPercent: number | null;
+  eventLoopLagP95Ms: number | null;
+  lagWindowMs: number;
+  sampleIntervalMs: number;
+  sampledAt: string | null;
+  activeStreamCount: number | null;
+  stuckStreamCount: number | null;
+}
+
+export interface TelemetryHistorySampleDto {
+  timestamp: string;
+  cpuPercent: number | null;
+  eventLoopUtilizationPercent: number | null;
+  eventLoopLagP95Ms: number | null;
+  processRssBytes: number;
+  heapUsedBytes: number;
+  containerMemoryBytes: number | null;
+  containerMemoryLimitBytes: number | null;
+  activeStreamCount: number | null;
+  stuckStreamCount: number | null;
+}
+
+export interface OperationsTelemetryHistoryDto {
+  sampleIntervalMs: number;
+  maxSamples: number;
+  windowSeconds: number;
+  cpuSource: TelemetryCpuSource;
+  effectiveCpuCores: number | null;
+  scopeNote: string;
+  samples: TelemetryHistorySampleDto[];
+}
+
 export interface OperationsTelemetryDto {
   scopeNote: string;
   collectedAt: string;
@@ -172,6 +210,14 @@ export interface OperationsTelemetryDto {
     memoryLimitBytes: number | null;
     cpuUsageMicros: number | null;
     limitation: string | null;
+  };
+  utilization?: TelemetryUtilizationSummaryDto;
+  eventLoop?: {
+    lagMinMs: number;
+    lagMeanMs: number;
+    lagP95Ms: number;
+    lagMaxMs: number;
+    utilization: number | null;
   };
 }
 
@@ -263,6 +309,14 @@ export const adminOpsApi = {
 
   async getTelemetry(): Promise<OperationsTelemetryDto> {
     return apiClient.get('/admin/ops/telemetry');
+  },
+
+  async getTelemetryHistory(windowSec?: number): Promise<OperationsTelemetryHistoryDto> {
+    const suffix =
+      typeof windowSec === 'number' && Number.isFinite(windowSec)
+        ? `?windowSec=${encodeURIComponent(String(Math.floor(windowSec)))}`
+        : '';
+    return apiClient.get(`/admin/ops/telemetry/history${suffix}`);
   },
 
   async getSwitches(): Promise<OperationalSwitchesSnapshotDto> {

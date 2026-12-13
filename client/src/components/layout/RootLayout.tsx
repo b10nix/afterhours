@@ -502,11 +502,17 @@ export const RootLayout: FC<RootLayoutProps> = ({ children }) => {
         onClose={closeModal}
       />
 
-      {/* Single Responsive TopBar */}
-      <TopBar />
+      {/* Single Responsive TopBar (suppressed on Admin routes, which provide a single dedicated Admin Header) */}
+      {!isAdminRoute && <TopBar />}
 
       {/* Main Responsive Shell: Floating Left Sidebar (md+) + Main Content */}
-      <div className="flex-1 w-full max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6 flex items-start gap-6 min-w-0 relative z-10">
+      <div
+        className={`flex-1 w-full max-w-7xl mx-auto px-3.5 sm:px-6 lg:px-8 flex items-start gap-6 min-w-0 relative z-10 ${
+          isAdminRoute
+            ? 'pt-[calc(0.5rem+env(safe-area-inset-top,0px))] pb-4 sm:py-5'
+            : 'py-4 sm:py-6'
+        }`}
+      >
         {!isAdminRoute && <Sidebar />}
 
         <main

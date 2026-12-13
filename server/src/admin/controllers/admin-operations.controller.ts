@@ -259,6 +259,14 @@ export class AdminOperationsController {
     return this.telemetryService.getSnapshot();
   }
 
+  @Get('telemetry/history')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Get bounded 5-second rolling telemetry history (up to 15 minutes / 180 samples)' })
+  public getTelemetryHistory(@Query('windowSec') windowSec?: string) {
+    const parsed = windowSec !== undefined ? Number(windowSec) : undefined;
+    return this.telemetryService.getHistory(parsed);
+  }
+
   @Get('switches')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Get emergency operational switches (Vault-Only Mode, Maintenance Mode)' })

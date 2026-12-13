@@ -23,6 +23,7 @@ import {
 import { useUiStore } from '../../stores/ui.store';
 import { AdminConfirmDialog } from './AdminConfirmDialog';
 import { formatStorageBytes, formatTargetLabel } from './AdminStorageDashboardSection';
+import type { AdminSectionProps } from './admin-navigation';
 
 function getJobProgressPercent(job: StorageMigrationJobDto): number {
   if (typeof job.progressPercent === 'number') return job.progressPercent;
@@ -35,7 +36,11 @@ function getJobProgressPercent(job: StorageMigrationJobDto): number {
   );
 }
 
-export const AdminMigrationsSection: React.FC = () => {
+export const AdminMigrationsSection: React.FC<AdminSectionProps> = ({
+  refreshToken,
+  hideSectionHeader = false,
+  onRefreshStateChange,
+}) => {
   const { addToast } = useUiStore();
   const [jobsData, setJobsData] = useState<PaginatedResponseDto<StorageMigrationJobDto> | null>(null);
   const [loadingJobs, setLoadingJobs] = useState(true);
@@ -59,6 +64,7 @@ export const AdminMigrationsSection: React.FC = () => {
   const [cancelConfirmJob, setCancelConfirmJob] = useState<StorageMigrationJobDto | null>(null);
   const [actingJobId, setActingJobId] = useState<string | null>(null);
   const reqRef = useRef(0);
+  const lastRefreshTokenRef = useRef<number | undefined>(refreshToken);
 
   const destinationBackend: StorageTarget =
     newSource === 'local_disk' ? 'cloudflare_r2' : 'local_disk';
@@ -67,6 +73,7 @@ export const AdminMigrationsSection: React.FC = () => {
     const reqId = ++reqRef.current;
     setLoadingJobs(true);
     setError(null);
+    onRefreshStateChange?.({ loading: true, status: 'loading' });
     try {
       const res = await adminStorageApi.listMigrations({
         page,
@@ -76,15 +83,17 @@ export const AdminMigrationsSection: React.FC = () => {
       });
       if (reqId !== reqRef.current) return;
       setJobsData(res);
+      onRefreshStateChange?.({ loading: false, status: 'healthy', statusLabel: 'Healthy' });
     } catch (err: unknown) {
       if (reqId !== reqRef.current) return;
       setError(err instanceof Error ? err.message : 'Failed to load migration jobs');
+      onRefreshStateChange?.({ loading: false, status: 'error', statusLabel: 'Error' });
     } finally {
       if (reqId === reqRef.current) {
         setLoadingJobs(false);
       }
     }
-  }, [page, categoryFilter, statusFilter]);
+  }, [page, categoryFilter, statusFilter, onRefreshStateChange]);
 
   const loadSelectedDetail = useCallback(
     async (jobId: string) => {
@@ -117,6 +126,16 @@ export const AdminMigrationsSection: React.FC = () => {
     if (!selectedJob) return;
     void loadSelectedDetail(selectedJob.id);
   }, [selectedJob?.id, itemsPage, itemStatusFilter, loadSelectedDetail]);
+
+  useEffect(() => {
+    if (refreshToken !== undefined && refreshToken !== lastRefreshTokenRef.current) {
+      lastRefreshTokenRef.current = refreshToken;
+      void loadJobs();
+      if (selectedJob) {
+        void loadSelectedDetail(selectedJob.id);
+      }
+    }
+  }, [refreshToken, loadJobs, loadSelectedDetail, selectedJob]);
 
   // Smart polling only while a job is running/pending
   useEffect(() => {
@@ -197,7 +216,7 @@ export const AdminMigrationsSection: React.FC = () => {
   const jobs = jobsData?.items ?? [];
 
   return (
-    <div className="space-y-5" data-testid="admin-migrations-section">
+    <div className="space-y-4 min-w-0" data-testid="admin-migrations-section">
       {/* Persistent Source Preservation Warning */}
       <div
         data-testid="migration-source-preservation-warning"
@@ -336,18 +355,19 @@ export const AdminMigrationsSection: React.FC = () => {
 
       {/* Job List */}
       <div className="theme-card overflow-hidden">
-        <div className="p-4 border-b flex flex-wrap items-center justify-between gap-3" style={{ borderColor: 'var(--border-default)' }}>
-          <h3 className="text-xs font-bold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
+        <div className="p-4 border-b flex flex-wrap items-center justify-between gap-2.5 min-w-0" style={{ borderColor: 'var(--border-default)' }}>
+          <h3 className="text-xs font-sans font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
             Migration Jobs ({jobsData?.total ?? 0})
           </h3>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
             <select
               value={categoryFilter}
+              aria-label="Filter migration jobs by category"
               onChange={(e) => {
                 setPage(1);
                 setCategoryFilter(e.target.value as '' | StorageMigrationCategory);
               }}
-              className="rounded-xl border px-2.5 py-1.5 text-xs"
+              className="min-h-[40px] rounded-xl border px-2.5 py-1.5 text-xs"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 borderColor: 'var(--border-default)',
@@ -360,11 +380,12 @@ export const AdminMigrationsSection: React.FC = () => {
             </select>
             <select
               value={statusFilter}
+              aria-label="Filter migration jobs by status"
               onChange={(e) => {
                 setPage(1);
                 setStatusFilter(e.target.value as '' | StorageMigrationJobStatus);
               }}
-              className="rounded-xl border px-2.5 py-1.5 text-xs"
+              className="min-h-[40px] rounded-xl border px-2.5 py-1.5 text-xs"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 borderColor: 'var(--border-default)',
@@ -378,15 +399,17 @@ export const AdminMigrationsSection: React.FC = () => {
               <option value="failed">Failed</option>
               <option value="cancelled">Cancelled</option>
             </select>
-            <button
-              type="button"
-              onClick={() => void loadJobs()}
-              className="p-1.5 rounded-lg border"
-              style={{ borderColor: 'var(--border-default)', color: 'var(--text-primary)' }}
-              aria-label="Refresh migrations"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loadingJobs ? 'animate-spin' : ''}`} />
-            </button>
+            {!hideSectionHeader && (
+              <button
+                type="button"
+                onClick={() => void loadJobs()}
+                className="min-h-[40px] px-2.5 rounded-xl border"
+                style={{ borderColor: 'var(--border-default)', color: 'var(--text-primary)' }}
+                aria-label="Refresh migrations"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingJobs ? 'animate-spin' : ''}`} />
+              </button>
+            )}
           </div>
         </div>
 
@@ -399,76 +422,58 @@ export const AdminMigrationsSection: React.FC = () => {
             No storage migration jobs found.
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)' }}>
-                <tr>
-                  <th className="px-4 py-2.5 font-semibold">Job</th>
-                  <th className="px-3 py-2.5 font-semibold">Direction</th>
-                  <th className="px-3 py-2.5 font-semibold">Status</th>
-                  <th className="px-3 py-2.5 font-semibold">Progress</th>
-                  <th className="px-3 py-2.5 font-semibold">Transferred</th>
-                  <th className="px-4 py-2.5 font-semibold text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y" style={{ borderColor: 'var(--border-default)' }}>
-                {jobs.map((job) => {
-                  const pct = getJobProgressPercent(job);
-                  const canRetry =
-                    job.status === 'failed' || job.status === 'completed_with_errors';
-                  const canCancel = job.status === 'running' || job.status === 'pending';
+          <>
+            {/* Mobile Stacked Job Cards */}
+            <div className="divide-y md:hidden" style={{ borderColor: 'var(--border-default)' }}>
+              {jobs.map((job) => {
+                const pct = getJobProgressPercent(job);
+                const canRetry =
+                  job.status === 'failed' || job.status === 'completed_with_errors';
+                const canCancel = job.status === 'running' || job.status === 'pending';
 
-                  return (
-                    <tr
-                      key={job.id}
-                      data-testid={`migration-row-${job.id}`}
-                      className="cursor-pointer hover:bg-white/[0.02]"
-                      onClick={() => {
-                        setItemsPage(1);
-                        setSelectedJob(job);
-                      }}
-                    >
-                      <td className="px-4 py-3">
+                return (
+                  <div
+                    key={`card-${job.id}`}
+                    data-testid={`migration-card-${job.id}`}
+                    onClick={() => {
+                      setItemsPage(1);
+                      setSelectedJob(job);
+                    }}
+                    className="p-3.5 space-y-2 text-xs cursor-pointer min-w-0"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
                         <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>
                           {job.category === 'vault' ? 'Vault' : 'Hot Cache'} · {job.id.slice(0, 8)}
                         </div>
                         <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                          {new Date(job.createdAt).toLocaleString()}
+                          {formatTargetLabel(job.sourceBackend)} → {formatTargetLabel(job.destinationBackend)}
                         </div>
-                      </td>
-                      <td className="px-3 py-3" style={{ color: 'var(--text-primary)' }}>
-                        {formatTargetLabel(job.sourceBackend)} → {formatTargetLabel(job.destinationBackend)}
-                      </td>
-                      <td className="px-3 py-3 capitalize" style={{ color: 'var(--text-primary)' }}>
+                      </div>
+                      <span className="text-[11px] capitalize font-semibold shrink-0" style={{ color: 'var(--text-primary)' }}>
                         {job.status.replace(/_/g, ' ')}
-                      </td>
-                      <td className="px-3 py-3">
-                        <div className="w-28 space-y-1">
-                          <div className="h-1.5 rounded-full overflow-hidden bg-white/10">
-                            <div
-                              className="h-full transition-all"
-                              style={{ width: `${pct}%`, backgroundColor: 'var(--accent)' }}
-                            />
-                          </div>
-                          <div className="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
-                            {job.completedItems}/{job.totalItems} ok · {job.failedItems} err · {job.skippedItems} skip
-                          </div>
-                        </div>
-                      </td>
-                      <td className="px-3 py-3" style={{ color: 'var(--text-secondary)' }}>
-                        {formatStorageBytes(job.bytesTransferred)}
-                      </td>
-                      <td
-                        className="px-4 py-3 text-right space-x-1.5"
-                        onClick={(e) => e.stopPropagation()}
-                      >
+                      </span>
+                    </div>
+                    <div className="space-y-1">
+                      <div className="h-1.5 rounded-full overflow-hidden bg-white/10">
+                        <div
+                          className="h-full transition-all"
+                          style={{ width: `${pct}%`, backgroundColor: 'var(--accent)' }}
+                        />
+                      </div>
+                      <div className="flex justify-between text-[11px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                        <span>{job.completedItems}/{job.totalItems} ok · {job.failedItems} err</span>
+                        <span>{formatStorageBytes(job.bytesTransferred)}</span>
+                      </div>
+                    </div>
+                    {(canRetry || canCancel) && (
+                      <div className="flex flex-wrap gap-2 pt-1" onClick={(e) => e.stopPropagation()}>
                         {canRetry && (
                           <button
                             type="button"
                             disabled={actingJobId === job.id}
                             onClick={() => void handleRetry(job)}
-                            data-testid={`retry-migration-${job.id}`}
-                            className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border inline-flex items-center gap-1"
+                            className="min-h-[40px] px-3 rounded-xl text-xs font-semibold border inline-flex items-center gap-1"
                             style={{ borderColor: 'var(--border-default)', color: 'var(--text-primary)' }}
                           >
                             <RotateCcw className="w-3 h-3" /> Retry
@@ -479,8 +484,7 @@ export const AdminMigrationsSection: React.FC = () => {
                             type="button"
                             disabled={actingJobId === job.id}
                             onClick={() => setCancelConfirmJob(job)}
-                            data-testid={`cancel-migration-${job.id}`}
-                            className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border inline-flex items-center gap-1"
+                            className="min-h-[40px] px-3 rounded-xl text-xs font-semibold border inline-flex items-center gap-1"
                             style={{
                               backgroundColor: 'var(--danger-soft)',
                               borderColor: 'var(--danger)',
@@ -490,22 +494,122 @@ export const AdminMigrationsSection: React.FC = () => {
                             <XCircle className="w-3 h-3" /> Cancel
                           </button>
                         )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Desktop Table */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)' }}>
+                  <tr>
+                    <th className="px-4 py-2.5 font-semibold">Job</th>
+                    <th className="px-3 py-2.5 font-semibold">Direction</th>
+                    <th className="px-3 py-2.5 font-semibold">Status</th>
+                    <th className="px-3 py-2.5 font-semibold">Progress</th>
+                    <th className="px-3 py-2.5 font-semibold">Transferred</th>
+                    <th className="px-4 py-2.5 font-semibold text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y" style={{ borderColor: 'var(--border-default)' }}>
+                  {jobs.map((job) => {
+                    const pct = getJobProgressPercent(job);
+                    const canRetry =
+                      job.status === 'failed' || job.status === 'completed_with_errors';
+                    const canCancel = job.status === 'running' || job.status === 'pending';
+
+                    return (
+                      <tr
+                        key={job.id}
+                        data-testid={`migration-row-${job.id}`}
+                        className="cursor-pointer hover:bg-white/[0.02]"
+                        onClick={() => {
+                          setItemsPage(1);
+                          setSelectedJob(job);
+                        }}
+                      >
+                        <td className="px-4 py-3">
+                          <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                            {job.category === 'vault' ? 'Vault' : 'Hot Cache'} · {job.id.slice(0, 8)}
+                          </div>
+                          <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                            {new Date(job.createdAt).toLocaleString()}
+                          </div>
+                        </td>
+                        <td className="px-3 py-3" style={{ color: 'var(--text-primary)' }}>
+                          {formatTargetLabel(job.sourceBackend)} → {formatTargetLabel(job.destinationBackend)}
+                        </td>
+                        <td className="px-3 py-3 capitalize" style={{ color: 'var(--text-primary)' }}>
+                          {job.status.replace(/_/g, ' ')}
+                        </td>
+                        <td className="px-3 py-3">
+                          <div className="w-28 space-y-1">
+                            <div className="h-1.5 rounded-full overflow-hidden bg-white/10">
+                              <div
+                                className="h-full transition-all"
+                                style={{ width: `${pct}%`, backgroundColor: 'var(--accent)' }}
+                              />
+                            </div>
+                            <div className="text-[10px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                              {job.completedItems}/{job.totalItems} ok · {job.failedItems} err · {job.skippedItems} skip
+                            </div>
+                          </div>
+                        </td>
+                        <td className="px-3 py-3 tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                          {formatStorageBytes(job.bytesTransferred)}
+                        </td>
+                        <td
+                          className="px-4 py-3 text-right space-x-1.5"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {canRetry && (
+                            <button
+                              type="button"
+                              disabled={actingJobId === job.id}
+                              onClick={() => void handleRetry(job)}
+                              data-testid={`retry-migration-${job.id}`}
+                              className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border inline-flex items-center gap-1"
+                              style={{ borderColor: 'var(--border-default)', color: 'var(--text-primary)' }}
+                            >
+                              <RotateCcw className="w-3 h-3" /> Retry
+                            </button>
+                          )}
+                          {canCancel && (
+                            <button
+                              type="button"
+                              disabled={actingJobId === job.id}
+                              onClick={() => setCancelConfirmJob(job)}
+                              data-testid={`cancel-migration-${job.id}`}
+                              className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border inline-flex items-center gap-1"
+                              style={{
+                                backgroundColor: 'var(--danger-soft)',
+                                borderColor: 'var(--danger)',
+                                color: 'var(--danger)',
+                              }}
+                            >
+                              <XCircle className="w-3 h-3" /> Cancel
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </div>
 
       {/* Selected Job Details */}
       {selectedJob && (
-        <div className="theme-card p-5 space-y-4" data-testid="migration-detail-panel">
+        <div className="theme-card p-4 space-y-3 min-w-0" data-testid="migration-detail-panel">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-bold" style={{ color: 'var(--text-primary)' }}>
+            <div className="min-w-0">
+              <h3 className="text-sm font-sans font-semibold break-all" style={{ color: 'var(--text-primary)' }}>
                 Job Detail: {selectedJob.id}
               </h3>
               <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
@@ -523,7 +627,7 @@ export const AdminMigrationsSection: React.FC = () => {
                 setItemsPage(1);
                 setItemStatusFilter(e.target.value as '' | StorageMigrationItemStatus);
               }}
-              className="rounded-xl border px-2.5 py-1.5 text-xs"
+              className="min-h-[40px] rounded-xl border px-2.5 py-1.5 text-xs"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 borderColor: 'var(--border-default)',
@@ -538,7 +642,36 @@ export const AdminMigrationsSection: React.FC = () => {
             </select>
           </div>
 
-          <div className="overflow-x-auto">
+          {/* Mobile Stacked Migration Items */}
+          <div className="divide-y md:hidden" style={{ borderColor: 'var(--border-default)' }}>
+            {(jobItems?.items || []).map((item) => {
+              const displaySize =
+                item.bytesSize ||
+                Number(item.verifiedSizeBytes || item.expectedSizeBytes || 0);
+              const verStatus =
+                item.verificationStatus ||
+                (item.checksumVerified ? 'verified' : 'not_available');
+              return (
+                <div key={`item-card-${item.id}`} className="py-2.5 space-y-1 text-xs min-w-0">
+                  <div className="font-mono text-[11px] break-all" style={{ color: 'var(--text-primary)' }}>
+                    {item.storageKey || item.destinationKey || item.sourceKey}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                    <span className="capitalize">{item.status} ({item.attempts}x)</span>
+                    <span>{verStatus}</span>
+                    <span>{formatStorageBytes(displaySize)}</span>
+                  </div>
+                  {(item.verificationError || item.errorMessage) && (
+                    <div className="text-[11px]" style={{ color: 'var(--danger)' }}>
+                      {item.verificationError || item.errorMessage}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)' }}>
                 <tr>
