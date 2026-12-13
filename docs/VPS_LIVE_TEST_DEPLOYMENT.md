@@ -1,10 +1,10 @@
-# VPS Live-Test Deployment Guide
+# VPS Production Deployment Guide
 
 - **Target Domain:** `afterhoursfm.app`
-- **Public Application URL:** `https://afterhoursfm.app:8443`
-- **Host Port:** `8443/tcp` → Container HTTPS `443/tcp`
+- **Public Application URL:** `https://afterhoursfm.app`
+- **Host Port:** `${PUBLIC_HTTPS_PORT:-443}/tcp` → Container HTTPS `443/tcp` (`PUBLIC_HTTPS_PORT` sets only the host-side published port; Caddy always listens internally on `443`)
 - **Compose Project Name:** `afterhours-live-test`
-- **Protected Ports (Untouched x-ui):** `80`, `443`, `8080`
+- **Untouched Host Ports:** `80`, `8080` (Historical note: the previous test VPS used `PUBLIC_HTTPS_PORT=8443` while `x-ui` occupied `443`.)
 
 > [!WARNING]
 > Do **NOT** run `docker compose down -v`, `docker volume prune`, `docker system prune`, or modify/restart `x-ui`.
@@ -23,20 +23,20 @@
 ## 2. Check Host Ports & Firewall Before Cloning
 
 ```bash
-# Verify port 8443 is free (and observe x-ui on 80/443/8080 untouched)
-ss -lntp | grep -E ":(80|443|8080|8443)\b" || true
+# Verify port 443 is free (and observe existing host ports 80/8080 untouched)
+ss -lntp | grep -E ":(80|443|8080)\b" || true
 
 # Check current firewall status (read-only)
 sudo ufw status || sudo firewall-cmd --list-ports || true
 ```
 
-If a host firewall (`ufw`) is active and `8443/tcp` is not allowed yet, allow **only** `8443/tcp`:
+If a host firewall (`ufw`) is active and `443/tcp` is not allowed yet, allow `443/tcp`:
 
 ```bash
-sudo ufw allow 8443/tcp comment "Afterhours V2 live test HTTPS"
+sudo ufw allow 443/tcp comment "Afterhours V2 HTTPS"
 ```
 
-Also ensure your VPS hosting provider's cloud firewall / security group permits inbound `8443/tcp`, and verify external ISP reachability from another network (see [VPS_PORT_AND_CADDY_CONFIGURATION.md](file:///c:/Users/ASUS/Documents/Afterhours/afterhours-v2/docs/VPS_PORT_AND_CADDY_CONFIGURATION.md)).
+Also ensure your VPS hosting provider's cloud firewall / security group permits inbound `443/tcp`, and verify external reachability from another network (see [VPS_PORT_AND_CADDY_CONFIGURATION.md](file:///c:/Users/ASUS/Documents/Afterhours/afterhours-v2/docs/VPS_PORT_AND_CADDY_CONFIGURATION.md)).
 
 ---
 
@@ -77,7 +77,7 @@ chmod +x deploy/scripts/*.sh
 Or run the exact steps manually:
 
 ```bash
-# 1. Preflight (checks port 8443, .env.vps, and forbids ports 80/443/8080)
+# 1. Preflight (checks host port $PUBLIC_HTTPS_PORT [default 443], .env.vps, and forbids ports 80/8080)
 ./deploy/scripts/vps-preflight.sh
 
 # 2. Validate rendered Compose config
@@ -110,8 +110,8 @@ docker compose \
 ## 5. BotFather Configuration
 
 In `@BotFather`:
-1. Set your bot's **Web App / Main Mini App URL** to `https://afterhoursfm.app:8443`.
-2. Set the **Menu Button URL** (if used) to `https://afterhoursfm.app:8443`.
+1. Set your bot's **Web App / Main Mini App URL** to `https://afterhoursfm.app`.
+2. Set the **Menu Button URL** (if used) to `https://afterhoursfm.app`.
 3. Ensure `TELEGRAM_BOT_TOKEN` and `TELEGRAM_BOT_USERNAME` in `.env.vps` match that bot.
 
 ---
@@ -121,7 +121,7 @@ In `@BotFather`:
 From an external machine (not the VPS):
 
 ```bash
-curl -I https://afterhoursfm.app:8443/api/health/live
+curl -I https://afterhoursfm.app/api/health/live
 ```
 
-Then open `https://afterhoursfm.app:8443` in a desktop/mobile browser and Telegram Mini App and execute [VPS_LIVE_TEST_CHECKLIST.md](file:///c:/Users/ASUS/Documents/Afterhours/afterhours-v2/docs/VPS_LIVE_TEST_CHECKLIST.md).
+Then open `https://afterhoursfm.app` in a desktop/mobile browser and Telegram Mini App and execute [VPS_LIVE_TEST_CHECKLIST.md](file:///c:/Users/ASUS/Documents/Afterhours/afterhours-v2/docs/VPS_LIVE_TEST_CHECKLIST.md).

@@ -6,7 +6,13 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 COMPOSE_FILE="${REPO_ROOT}/deploy/docker-compose.vps.yml"
 ENV_FILE="${ENV_FILE:-${REPO_ROOT}/.env.vps}"
 PROJECT_NAME="${COMPOSE_PROJECT_NAME:-afterhours-live-test}"
-TARGET_PORT="${PUBLIC_HTTPS_PORT:-8443}"
+if [[ -z "${PUBLIC_HTTPS_PORT:-}" && -f "${ENV_FILE}" ]]; then
+  ENV_PORT="$(grep -E '^PUBLIC_HTTPS_PORT=' "${ENV_FILE}" | tail -n 1 | cut -d '=' -f2- | tr -d '\r"' | xargs || true)"
+  if [[ -n "${ENV_PORT}" ]]; then
+    PUBLIC_HTTPS_PORT="${ENV_PORT}"
+  fi
+fi
+TARGET_PORT="${PUBLIC_HTTPS_PORT:-443}"
 
 echo "=== Afterhours V2 VPS Preflight Check ==="
 echo "Repo root:    ${REPO_ROOT}"
@@ -102,8 +108,8 @@ if command -v ss >/dev/null 2>&1; then
   else
     echo "[OK] Host port ${TARGET_PORT}/tcp is free locally."
   fi
-  echo "Info: Existing x-ui / system ports (80, 443, 8080) will remain untouched:"
-  ss -lntp | grep -E ":(80|443|8080)\b" || true
+  echo "Info: Existing unrelated system ports (80, 8080) remain untouched:"
+  ss -lntp | grep -E ":(80|8080)\b" || true
 else
   echo "WARN: 'ss' not found; cannot verify host port ${TARGET_PORT} locally."
 fi
@@ -124,12 +130,16 @@ else
   echo "Info: Neither ufw nor firewall-cmd detected; check iptables/nftables and cloud provider firewall manually."
 fi
 
-# 6. Validate rendered Compose config & ensure ports 80, 443, 8080 are NOT published
+# 6. Validate rendered Compose config & ensure ports 80 and 8080 are NOT published
 echo ""
 echo "--- Validating Compose configuration ---"
 RENDERED="$(docker compose --project-name "${PROJECT_NAME}" --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" config)"
-if echo "${RENDERED}" | grep -E "published: \"?(80|443|8080)\"?" >/dev/null 2>&1; then
-  echo "ERROR: Rendered Compose config attempts to publish forbidden host port 80, 443, or 8080!"
+if echo "${RENDERED}" | grep -E "published: \"?(80|8080)\"?" >/dev/null 2>&1; then
+  echo "ERROR: Rendered Compose config attempts to publish forbidden host port 80 or 8080!"
+  exit 1
+fi
+if ! echo "${RENDERED}" | grep -E "published: \"?${TARGET_PORT}\"?" >/dev/null 2>&1; then
+  echo "ERROR: Rendered Compose config does not publish expected host port ${TARGET_PORT}!"
   exit 1
 fi
 echo "[OK] Compose config valid; only host port ${TARGET_PORT} is published."

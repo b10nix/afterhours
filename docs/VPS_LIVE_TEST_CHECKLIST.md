@@ -1,14 +1,14 @@
 # VPS Live-Test & Performance Measurement Checklist
 
-Target URL: `https://afterhoursfm.app:8443`
+Target URL: `https://afterhoursfm.app`
 
 ## 1. Pre-Test Infrastructure Checks
 
-- [ ] `x-ui` still running and unaffected on ports `80`, `443`, `8080`
+- [ ] Existing system services on `80` / `8080` remain unaffected
 - [ ] `./deploy/scripts/vps-health-check.sh` passes all checks
-- [ ] External `curl -I https://afterhoursfm.app:8443/api/health/live` returns `200 OK` with valid TLS cert
-- [ ] Browser opens `https://afterhoursfm.app:8443` with no mixed-content or CORS errors
-- [ ] Telegram Mini App opens `https://afterhoursfm.app:8443` and authenticates via `initData` (no dev bypass)
+- [ ] External `curl -I https://afterhoursfm.app/api/health/live` returns `200 OK` with valid TLS cert
+- [ ] Browser opens `https://afterhoursfm.app` with no mixed-content or CORS errors
+- [ ] Telegram Mini App opens `https://afterhoursfm.app` and authenticates via `initData` (no dev bypass)
 
 ---
 

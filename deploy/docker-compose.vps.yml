@@ -16,12 +16,12 @@ services:
     restart: unless-stopped
     logging: *vps-logging
     ports:
-      - '${PUBLIC_HTTPS_PORT:-8443}:443'
+      - '${PUBLIC_HTTPS_PORT:-443}:443'
     environment:
       DOMAIN: ${DOMAIN:-afterhoursfm.app}
       ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL is required}
       CF_API_TOKEN: ${CF_API_TOKEN:?CF_API_TOKEN is required}
-      PUBLIC_HTTPS_PORT: ${PUBLIC_HTTPS_PORT:-8443}
+      PUBLIC_HTTPS_PORT: ${PUBLIC_HTTPS_PORT:-443}
     volumes:
       - caddy-data:/data
       - caddy-config:/config
@@ -100,7 +100,7 @@ services:
       VAULT_DIR: /app/data/vault
       LOG_LEVEL: ${LOG_LEVEL:-info}
       ENABLE_SWAGGER: ${ENABLE_SWAGGER:-false}
-      CORS_ORIGINS: ${CORS_ORIGINS:-https://afterhoursfm.app:8443}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://afterhoursfm.app}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
       TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}

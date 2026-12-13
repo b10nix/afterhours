@@ -5,14 +5,14 @@ Template file: `deploy/.env.vps.example` → Copy to `.env.vps` on the VPS (`chm
 | Variable | Required | Live-Test Value / Guidance |
 | :--- | :--- | :--- |
 | `COMPOSE_PROJECT_NAME` | Yes | `afterhours-live-test` (isolates containers & volumes) |
-| `PUBLIC_HTTPS_PORT` | Yes | `8443` |
+| `PUBLIC_HTTPS_PORT` | Yes | `443` (controls the host-side published port; Caddy always listens internally on container port `443`) |
 | `DOMAIN` | Yes | `afterhoursfm.app` |
-| `PUBLIC_ORIGIN` | Yes | `https://afterhoursfm.app:8443` |
+| `PUBLIC_ORIGIN` | Yes | `https://afterhoursfm.app` |
 | `CF_API_TOKEN` | Yes | Scoped Cloudflare `Zone:DNS:Edit` token for `afterhoursfm.app` |
 | `ACME_EMAIL` | Yes | Email for Let's Encrypt ACME registration |
 | `NODE_ENV` | Yes | `production` (disables `/api/auth/dev` bypass and dev login UI) |
 | `ENABLE_SWAGGER` | No | `false` (keep disabled in live test / production) |
-| `CORS_ORIGINS` | Yes | `https://afterhoursfm.app:8443` (exact origin with port; never `*`) |
+| `CORS_ORIGINS` | Yes | `https://afterhoursfm.app` (exact origin without default port `443`; never `*`) |
 | `COOKIE_DOMAIN` | No | Leave empty so cookies bind to exact host `afterhoursfm.app` |
 | `COOKIE_SECURE` | Yes | `true` (required for `SameSite=None` in Telegram WebApp iframes) |
 | `POSTGRES_DB` | Yes | `afterhours_v2_live_test` |
