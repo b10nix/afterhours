@@ -21,6 +21,7 @@ import {
   NormalizedTrack,
   ResolvedPlaybackSource,
 } from '../providers/interfaces/music-provider.interface';
+import { ProviderHealthService } from '../providers/provider-health.service';
 import {
   MusicSourcesPolicy,
   ProviderManagerService,
@@ -32,6 +33,11 @@ import {
 } from '../providers/youtube/youtube-match.util';
 import { HotCacheService } from '../storage/hot-cache.service';
 import { CanonicalCatalogService } from './canonical-catalog.service';
+import {
+  PlaybackCandidateInput,
+  PlaybackScoringContext,
+  rankPlaybackCandidates,
+} from './playback-candidate-scorer.util';
 import { TrackMatcherService } from './track-matcher.service';
 
 export type FullTrackResolutionStatus =
@@ -89,6 +95,7 @@ export class CatalogFullTrackResolverService {
     private readonly providerManager: ProviderManagerService,
     @Optional() private readonly hotCacheService?: HotCacheService,
     @Optional() private readonly redisCache?: RedisCacheService,
+    @Optional() private readonly providerHealth?: ProviderHealthService,
   ) {}
 
   public async resolveCanonicalTrack(
@@ -197,25 +204,172 @@ export class CatalogFullTrackResolverService {
       : await this.canonicalCatalog.getAssetsForCanonical(canonical.id);
 
     const providerStatuses: Record<string, ProviderProbeOutcome> = {};
+    const candidates: PlaybackCandidateInput[] = [];
+    const seenKeys = new Set<string>();
+    const addCandidate = (candidate: PlaybackCandidateInput) => {
+      if (seenKeys.has(candidate.key)) return;
+      seenKeys.add(candidate.key);
+      candidates.push(candidate);
+    };
 
-    // 1. Telegram Vault (highest priority when enabled)
+    // Deezer is strictly metadata-only across all resolution paths.
+    providerStatuses.deezer = !policy.deezerEnabled
+      ? 'disabled'
+      : assets.some((a) => a.provider === 'deezer')
+        ? 'preview_only'
+        : 'not_found';
+
+    // 1. Gather Telegram Vault candidates
     if (policy.vaultEnabled) {
-      const vaultAsset = assets.find(
+      const vaultAssets = assets.filter(
         (a) =>
           a.provider === 'telegram_vault' &&
           a.availabilityState === TrackAssetAvailabilityState.Available &&
           Boolean(a.legacyTrackId || a.mediaAssetId),
       );
-      if (vaultAsset) {
+      if (vaultAssets.length === 0) {
+        providerStatuses.telegram_vault = 'not_found';
+      }
+      for (const vaultAsset of vaultAssets) {
+        addCandidate({
+          key: `vault:${vaultAsset.providerTrackId}`,
+          provider: 'telegram_vault',
+          externalId: vaultAsset.providerTrackId,
+          storageTier: 'vault',
+          storageBackend: vaultAsset.storageBackend ?? 'telegram_vault',
+          legacyTrackId: vaultAsset.legacyTrackId ?? null,
+          isAvailable: true,
+          isPreviewOnly: false,
+          matchConfidence: vaultAsset.matchConfidence ?? 1,
+          bitrateKbps: vaultAsset.bitrateKbps ?? null,
+          codec: vaultAsset.codec ?? vaultAsset.format ?? null,
+        });
+      }
+    } else {
+      providerStatuses.telegram_vault = 'disabled';
+    }
+
+    // 2. Gather Hot Cache candidates (SoundCloud / YouTube only; never Deezer)
+    const eligibleHotProviders: string[] = [];
+    if (policy.soundcloudEnabled) eligibleHotProviders.push('soundcloud');
+    if (policy.youtubeMode !== 'off') eligibleHotProviders.push('youtube');
+
+    const hotEntryStorageBackends = new Map<string, string>();
+    if (eligibleHotProviders.length > 0 && this.hotCacheService?.isEnabled()) {
+      const hotHit = await this.hotCacheService
+        .findReadyCanonicalEntry(canonical.id, eligibleHotProviders)
+        .catch(() => null);
+      if (
+        hotHit &&
+        hotHit.entry.provider !== 'deezer' &&
+        (!hotHit.entry.durationMs || hotHit.entry.durationMs >= MIN_FULL_DURATION_MS)
+      ) {
+        const matchingAsset = assets.find(
+          (a) =>
+            a.provider === hotHit.entry.provider &&
+            a.providerTrackId === hotHit.entry.externalId,
+        );
+        const hcKey = `hot_cache:${hotHit.entry.provider}:${hotHit.entry.externalId}`;
+        hotEntryStorageBackends.set(hcKey, hotHit.entry.storageBackend);
+        addCandidate({
+          key: hcKey,
+          provider: hotHit.entry.provider,
+          externalId: hotHit.entry.externalId,
+          storageTier: 'hot_cache',
+          storageBackend: hotHit.entry.storageBackend,
+          legacyTrackId: matchingAsset?.legacyTrackId ?? null,
+          isAvailable: true,
+          isPreviewOnly: false,
+          matchConfidence: matchingAsset?.matchConfidence ?? 0.98,
+          bitrateKbps: matchingAsset?.bitrateKbps ?? null,
+          codec: matchingAsset?.codec ?? matchingAsset?.format ?? null,
+        });
+      }
+    }
+
+    if (eligibleHotProviders.length > 0) {
+      const readyEntry = await this.hotCacheRepo
+        .findOne({
+          where: { canonicalTrackId: canonical.id, status: HotCacheStatus.Ready },
+          order: { lastAccessedAt: 'DESC' },
+        })
+        .catch(() => null);
+      if (
+        readyEntry &&
+        eligibleHotProviders.includes((readyEntry.provider || '').toLowerCase()) &&
+        readyEntry.provider !== 'deezer' &&
+        (!readyEntry.durationMs || readyEntry.durationMs >= MIN_FULL_DURATION_MS)
+      ) {
+        const matchingAsset = assets.find(
+          (a) =>
+            a.provider === readyEntry.provider &&
+            a.providerTrackId === readyEntry.externalId,
+        );
+        const hcKey = `hot_cache:${readyEntry.provider}:${readyEntry.externalId}`;
+        hotEntryStorageBackends.set(hcKey, readyEntry.storageBackend);
+        addCandidate({
+          key: hcKey,
+          provider: readyEntry.provider,
+          externalId: readyEntry.externalId,
+          storageTier: 'hot_cache',
+          storageBackend: readyEntry.storageBackend,
+          legacyTrackId: matchingAsset?.legacyTrackId ?? null,
+          isAvailable: true,
+          isPreviewOnly: false,
+          matchConfidence: matchingAsset?.matchConfidence ?? 0.98,
+          bitrateKbps: matchingAsset?.bitrateKbps ?? null,
+          codec: matchingAsset?.codec ?? matchingAsset?.format ?? null,
+        });
+      }
+    }
+
+    // 3. Gather existing playable provider assets (SoundCloud / YouTube only)
+    for (const asset of assets) {
+      const prov = (asset.provider || '').toLowerCase();
+      if (prov !== 'soundcloud' && prov !== 'youtube') continue;
+      if (asset.availabilityState !== TrackAssetAvailabilityState.Available) continue;
+      addCandidate({
+        key: `provider:${prov}:${asset.providerTrackId}`,
+        provider: prov,
+        externalId: asset.providerTrackId,
+        storageTier: 'provider',
+        legacyTrackId: asset.legacyTrackId ?? null,
+        isAvailable: true,
+        isPreviewOnly: false,
+        matchConfidence: asset.matchConfidence ?? 0.92,
+        bitrateKbps: asset.bitrateKbps ?? null,
+        codec: asset.codec ?? asset.format ?? null,
+        healthScoreAdjustment: this.providerHealth?.getPlaybackScoreAdjustment(prov) ?? 0,
+        isCircuitOpen: this.providerHealth?.isCircuitOpen(prov) ?? false,
+      });
+    }
+
+    const scoringContext: PlaybackScoringContext = {
+      policy,
+      enabledProviders: {
+        soundcloud: Boolean(this.providerManager.getProvider('soundcloud')?.isEnabled()),
+        youtube: Boolean(this.providerManager.getProvider('youtube')?.isEnabled()),
+      },
+    };
+
+    const rankedCandidates = rankPlaybackCandidates(candidates, scoringContext);
+    const attemptedKeys = new Set<string>();
+
+    for (const scored of rankedCandidates) {
+      const cand = scored.candidate;
+      if (attemptedKeys.has(cand.key)) continue;
+      attemptedKeys.add(cand.key);
+
+      if (cand.storageTier === 'vault') {
         providerStatuses.telegram_vault = 'available';
         const res: FullTrackResolutionResult = {
           canonicalTrackId: canonical.id,
           status: 'resolved',
           playable: true,
           isPreviewOnly: false,
-          preferredTrackId: vaultAsset.legacyTrackId ?? null,
+          preferredTrackId: cand.legacyTrackId ?? null,
           preferredProvider: 'telegram_vault',
-          preferredExternalId: vaultAsset.providerTrackId,
+          preferredExternalId: cand.externalId,
           sourceKind: 'vault',
           reason: 'Resolved from Telegram Vault',
           cached: false,
@@ -224,172 +378,130 @@ export class CatalogFullTrackResolverService {
         await this.cacheResult(cacheKey, res, RESOLVED_CACHE_TTL_SEC);
         return res;
       }
-      providerStatuses.telegram_vault = 'not_found';
-    } else {
-      providerStatuses.telegram_vault = 'disabled';
-    }
 
-    // 2. Local SSD / Cloudflare R2 Hot Cache (eligible enabled full-track providers only)
-    const eligibleHotProviders: string[] = [];
-    if (policy.soundcloudEnabled) eligibleHotProviders.push('soundcloud');
-    if (policy.youtubeMode !== 'off') eligibleHotProviders.push('youtube');
-    if (policy.deezerEnabled) eligibleHotProviders.push('deezer');
-
-    if (eligibleHotProviders.length > 0 && this.hotCacheService?.isEnabled()) {
-      const hotHit = await this.hotCacheService
-        .findReadyCanonicalEntry(canonical.id, eligibleHotProviders)
-        .catch(() => null);
-      if (hotHit) {
-        const matchingAsset = assets.find(
-          (a) =>
-            a.provider === hotHit.entry.provider &&
-            a.providerTrackId === hotHit.entry.externalId,
-        );
+      if (cand.storageTier === 'hot_cache') {
+        const backend = cand.storageBackend || hotEntryStorageBackends.get(cand.key) || 'local_disk';
         const res: FullTrackResolutionResult = {
           canonicalTrackId: canonical.id,
           status: 'resolved',
           playable: true,
           isPreviewOnly: false,
-          preferredTrackId: matchingAsset?.legacyTrackId ?? null,
-          preferredProvider: hotHit.entry.provider,
-          preferredExternalId: hotHit.entry.externalId,
+          preferredTrackId: cand.legacyTrackId ?? null,
+          preferredProvider: cand.provider,
+          preferredExternalId: cand.externalId,
           sourceKind: 'hot_cache',
-          reason: `Resolved from Hot Cache (${hotHit.entry.storageBackend})`,
+          reason: `Resolved from Hot Cache (${backend})`,
           cached: false,
           providerStatuses: {
             ...providerStatuses,
-            [hotHit.entry.provider]: 'available',
+            [cand.provider]: 'available',
           },
         };
         await this.cacheResult(cacheKey, res, RESOLVED_CACHE_TTL_SEC);
         return res;
       }
-    }
 
-    // Also check direct Ready HotCacheEntry by canonicalTrackId even if HotCacheService wrapper is mocked
-    if (eligibleHotProviders.length > 0) {
-      const readyEntry = await this.hotCacheRepo.findOne({
-        where: { canonicalTrackId: canonical.id, status: HotCacheStatus.Ready },
-        order: { lastAccessedAt: 'DESC' },
-      });
-      if (
-        readyEntry &&
-        eligibleHotProviders.includes((readyEntry.provider || '').toLowerCase()) &&
-        readyEntry.provider !== 'deezer' &&
-        (readyEntry.durationMs === 0 || readyEntry.durationMs >= MIN_FULL_DURATION_MS)
-      ) {
-        const matchingAsset = assets.find(
-          (a) =>
-            a.provider === readyEntry.provider &&
-            a.providerTrackId === readyEntry.externalId,
-        );
-        const res: FullTrackResolutionResult = {
-          canonicalTrackId: canonical.id,
-          status: 'resolved',
-          playable: true,
-          isPreviewOnly: false,
-          preferredTrackId: matchingAsset?.legacyTrackId ?? null,
-          preferredProvider: readyEntry.provider,
-          preferredExternalId: readyEntry.externalId,
-          sourceKind: 'hot_cache',
-          reason: `Resolved from Hot Cache (${readyEntry.storageBackend})`,
-          cached: false,
-          providerStatuses: {
-            ...providerStatuses,
-            [readyEntry.provider]: 'available',
-          },
-        };
-        await this.cacheResult(cacheKey, res, RESOLVED_CACHE_TTL_SEC);
-        return res;
-      }
-    }
-
-    // 3. SoundCloud (existing asset or search + conservative match)
-    if (policy.soundcloudEnabled && this.providerManager.getProvider('soundcloud')?.isEnabled()) {
-      const scRes = await this.tryResolveViaProvider(canonical, assets, 'soundcloud');
-      providerStatuses.soundcloud = scRes.outcome;
-      if (scRes.resolved) {
-        const finalRes: FullTrackResolutionResult = {
-          canonicalTrackId: canonical.id,
-          status: 'resolved',
-          playable: true,
-          isPreviewOnly: false,
-          preferredTrackId: scRes.legacyTrackId ?? null,
-          preferredProvider: 'soundcloud',
-          preferredExternalId: scRes.externalId!,
-          sourceKind: 'provider',
-          reason: 'Resolved full-length audio from SoundCloud',
-          cached: false,
-          providerStatuses,
-          ...(scRes.resolvedSource ? { resolvedSource: scRes.resolvedSource } : {}),
-        };
-        await this.cacheResult(cacheKey, finalRes, RESOLVED_CACHE_TTL_SEC);
-        return finalRes;
-      }
-    } else {
-      providerStatuses.soundcloud = 'disabled';
-    }
-
-    // 4. YouTube (existing asset or search + conservative match)
-    if (policy.youtubeMode !== 'off' && this.providerManager.getProvider('youtube')?.isEnabled()) {
-      const ytRes = await this.tryResolveViaProvider(canonical, assets, 'youtube');
-      providerStatuses.youtube = ytRes.outcome;
-      if (ytRes.resolved) {
-        const finalRes: FullTrackResolutionResult = {
-          canonicalTrackId: canonical.id,
-          status: 'resolved',
-          playable: true,
-          isPreviewOnly: false,
-          preferredTrackId: ytRes.legacyTrackId ?? null,
-          preferredProvider: 'youtube',
-          preferredExternalId: ytRes.externalId!,
-          sourceKind: 'provider',
-          reason: 'Resolved full-length audio from YouTube',
-          cached: false,
-          providerStatuses,
-          ...(ytRes.resolvedSource ? { resolvedSource: ytRes.resolvedSource } : {}),
-        };
-        await this.cacheResult(cacheKey, finalRes, RESOLVED_CACHE_TTL_SEC);
-        return finalRes;
-      }
-    } else {
-      providerStatuses.youtube = 'disabled';
-    }
-
-    // 5. Deezer (ONLY if genuinely streamable full-length source; NEVER 30s preview URLs)
-    const deezerProvider = this.providerManager.getProvider('deezer');
-    if (policy.deezerEnabled && deezerProvider?.isEnabled()) {
-      const dzAsset = assets.find((a) => a.provider === 'deezer');
-      if (dzAsset && deezerProvider.getCapabilities().canStream) {
+      if (cand.storageTier === 'provider') {
+        const resolveOpts = cand.provider === 'youtube' ? { isFallback: true } : undefined;
+        const startedAt = Date.now();
         try {
-          const resolved = await this.providerManager.resolvePlayback('deezer', dzAsset.providerTrackId);
-          if (resolved?.uri && !resolved.isPreviewOnly && !this.isDeezerPreviewUrl(resolved.uri)) {
-            providerStatuses.deezer = 'available';
+          const resolved = await this.providerManager.resolvePlayback(
+            cand.provider,
+            cand.externalId,
+            resolveOpts,
+          );
+          if (resolved?.uri && !resolved.isPreviewOnly) {
+            this.providerHealth?.recordPlaybackSuccess(cand.provider, Date.now() - startedAt);
+            providerStatuses[cand.provider] = 'available';
             const finalRes: FullTrackResolutionResult = {
               canonicalTrackId: canonical.id,
               status: 'resolved',
               playable: true,
               isPreviewOnly: false,
-              preferredTrackId: dzAsset.legacyTrackId ?? null,
-              preferredProvider: 'deezer',
-              preferredExternalId: dzAsset.providerTrackId,
+              preferredTrackId: cand.legacyTrackId ?? null,
+              preferredProvider: cand.provider,
+              preferredExternalId: cand.externalId,
               sourceKind: 'provider',
-              reason: 'Resolved full-length audio from Deezer',
+              reason: `Resolved full-length audio from ${cand.provider === 'soundcloud' ? 'SoundCloud' : 'YouTube'}`,
               cached: false,
               providerStatuses,
+              resolvedSource: resolved,
             };
             await this.cacheResult(cacheKey, finalRes, RESOLVED_CACHE_TTL_SEC);
             return finalRes;
           }
-          providerStatuses.deezer = 'preview_only';
+          providerStatuses[cand.provider] = 'preview_only';
+          this.providerHealth?.recordPlaybackFailure(cand.provider, Date.now() - startedAt, 'preview_only');
         } catch (err: unknown) {
-          providerStatuses.deezer = this.classifyProviderError(err);
+          const outcome = this.classifyProviderError(err);
+          providerStatuses[cand.provider] = outcome;
+          this.providerHealth?.recordPlaybackFailure(cand.provider, Date.now() - startedAt, outcome);
+          if (outcome === 'preview_only' || outcome === 'not_found') {
+            const matchingAsset = assets.find(
+              (a) => a.provider === cand.provider && a.providerTrackId === cand.externalId,
+            );
+            if (matchingAsset) {
+              matchingAsset.availabilityState =
+                outcome === 'preview_only'
+                  ? TrackAssetAvailabilityState.PreviewOnly
+                  : TrackAssetAvailabilityState.Unavailable;
+              await this.assetRepo.save(matchingAsset).catch(() => {});
+            }
+          }
         }
-      } else {
-        providerStatuses.deezer = dzAsset ? 'preview_only' : 'not_found';
       }
-    } else {
-      providerStatuses.deezer = 'disabled';
+    }
+
+    // 4. Probe live providers ordered by health score (SoundCloud preferred on tie; never Deezer)
+    const liveProviders: Array<'soundcloud' | 'youtube'> = ['soundcloud', 'youtube'];
+    liveProviders.sort((a, b) => {
+      const adjB = this.providerHealth?.getPlaybackScoreAdjustment(b) ?? 0;
+      const adjA = this.providerHealth?.getPlaybackScoreAdjustment(a) ?? 0;
+      if (adjB !== adjA) return adjB - adjA;
+      return a === 'soundcloud' ? -1 : 1;
+    });
+
+    for (const providerName of liveProviders) {
+      const enabledByPolicy =
+        providerName === 'soundcloud' ? policy.soundcloudEnabled : policy.youtubeMode !== 'off';
+      if (
+        !enabledByPolicy ||
+        !this.providerManager.getProvider(providerName)?.isEnabled() ||
+        this.providerHealth?.isCircuitOpen(providerName)
+      ) {
+        providerStatuses[providerName] =
+          this.providerHealth?.isCircuitOpen(providerName) && enabledByPolicy
+            ? 'timeout'
+            : 'disabled';
+        continue;
+      }
+
+      const probeRes = await this.tryResolveViaProvider(
+        canonical,
+        assets,
+        providerName,
+        attemptedKeys,
+      );
+      providerStatuses[providerName] = probeRes.outcome;
+      if (probeRes.resolved && probeRes.externalId) {
+        const label = providerName === 'soundcloud' ? 'SoundCloud' : 'YouTube';
+        const finalRes: FullTrackResolutionResult = {
+          canonicalTrackId: canonical.id,
+          status: 'resolved',
+          playable: true,
+          isPreviewOnly: false,
+          preferredTrackId: probeRes.legacyTrackId ?? null,
+          preferredProvider: providerName,
+          preferredExternalId: probeRes.externalId,
+          sourceKind: 'provider',
+          reason: `Resolved full-length audio from ${label}`,
+          cached: false,
+          providerStatuses,
+          ...(probeRes.resolvedSource ? { resolvedSource: probeRes.resolvedSource } : {}),
+        };
+        await this.cacheResult(cacheKey, finalRes, RESOLVED_CACHE_TTL_SEC);
+        return finalRes;
+      }
     }
 
     // Classify final non-resolved status accurately
@@ -451,6 +563,7 @@ export class CatalogFullTrackResolverService {
     canonical: CanonicalTrack,
     assets: TrackAsset[],
     providerName: 'soundcloud' | 'youtube',
+    attemptedKeys: Set<string> = new Set(),
   ): Promise<{
     resolved: boolean;
     externalId?: string;
@@ -464,14 +577,18 @@ export class CatalogFullTrackResolverService {
     }
     const resolveOpts = providerName === 'youtube' ? { isFallback: true } : undefined;
 
-    // Check existing non-rejected asset first
+    // Check existing non-rejected asset if not already attempted
     const existingAsset = assets.find(
       (a) =>
         a.provider === providerName &&
-        a.availabilityState === TrackAssetAvailabilityState.Available,
+        a.availabilityState === TrackAssetAvailabilityState.Available &&
+        !attemptedKeys.has(`provider:${providerName}:${a.providerTrackId}`),
     );
 
     if (existingAsset) {
+      const key = `provider:${providerName}:${existingAsset.providerTrackId}`;
+      attemptedKeys.add(key);
+      const startedAt = Date.now();
       try {
         const resolved = await this.providerManager.resolvePlayback(
           providerName,
@@ -479,6 +596,7 @@ export class CatalogFullTrackResolverService {
           resolveOpts,
         );
         if (resolved?.uri && !resolved.isPreviewOnly) {
+          this.providerHealth?.recordPlaybackSuccess(providerName, Date.now() - startedAt);
           return {
             resolved: true,
             externalId: existingAsset.providerTrackId,
@@ -487,8 +605,10 @@ export class CatalogFullTrackResolverService {
             resolvedSource: resolved,
           };
         }
+        this.providerHealth?.recordPlaybackFailure(providerName, Date.now() - startedAt, 'preview_only');
       } catch (err: unknown) {
         const outcome = this.classifyProviderError(err);
+        this.providerHealth?.recordPlaybackFailure(providerName, Date.now() - startedAt, outcome);
         if (outcome === 'preview_only' || outcome === 'not_found') {
           existingAsset.availabilityState =
             outcome === 'preview_only'
@@ -503,18 +623,28 @@ export class CatalogFullTrackResolverService {
     // Search provider using primaryArtist + title
     const searchQuery = `${canonical.primaryArtist} ${canonical.title}`.trim();
     let candidates: NormalizedTrack[] = [];
+    const searchStartedAt = Date.now();
     try {
       candidates = await provider.searchTracks(searchQuery, 8);
+      this.providerHealth?.recordSearchSuccess(providerName, Date.now() - searchStartedAt);
     } catch (err: unknown) {
-      return { resolved: false, outcome: this.classifyProviderError(err) };
+      const outcome = this.classifyProviderError(err);
+      this.providerHealth?.recordSearchFailure(providerName, Date.now() - searchStartedAt, outcome);
+      return { resolved: false, outcome };
     }
 
     const best = this.selectConservativeMatch(canonical, candidates);
     if (!best) {
       return { resolved: false, outcome: 'not_found' };
     }
+    const candidateKey = `provider:${providerName}:${best.externalId}`;
+    if (attemptedKeys.has(candidateKey)) {
+      return { resolved: false, outcome: 'not_found' };
+    }
+    attemptedKeys.add(candidateKey);
 
     // Verify full-track playback resolution (rejects SoundCloud SNIP/preview or broken URLs)
+    const resolveStartedAt = Date.now();
     try {
       const playback = await this.providerManager.resolvePlayback(
         providerName,
@@ -522,8 +652,11 @@ export class CatalogFullTrackResolverService {
         resolveOpts,
       );
       if (!playback?.uri || playback.isPreviewOnly) {
-        return { resolved: false, outcome: playback?.isPreviewOnly ? 'preview_only' : 'not_found' };
+        const outcome = playback?.isPreviewOnly ? 'preview_only' : 'not_found';
+        this.providerHealth?.recordPlaybackFailure(providerName, Date.now() - resolveStartedAt, outcome);
+        return { resolved: false, outcome };
       }
+      this.providerHealth?.recordPlaybackSuccess(providerName, Date.now() - resolveStartedAt);
 
       // Persist TrackAsset on the SAME CanonicalTrack without creating duplicate CanonicalTrack
       const savedAsset = await this.canonicalCatalog
@@ -555,7 +688,9 @@ export class CatalogFullTrackResolverService {
         resolvedSource: playback,
       };
     } catch (err: unknown) {
-      return { resolved: false, outcome: this.classifyProviderError(err) };
+      const outcome = this.classifyProviderError(err);
+      this.providerHealth?.recordPlaybackFailure(providerName, Date.now() - resolveStartedAt, outcome);
+      return { resolved: false, outcome };
     }
   }
 
@@ -688,10 +823,6 @@ export class CatalogFullTrackResolverService {
       return 'not_found';
     }
     return 'error';
-  }
-
-  private isDeezerPreviewUrl(url: string): boolean {
-    return /dzcdn\.net\/stream\/c-/i.test(url) || /preview/i.test(url);
   }
 
   private buildPolicyFingerprint(policy: MusicSourcesPolicy): string {

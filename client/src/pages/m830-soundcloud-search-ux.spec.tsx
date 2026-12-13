@@ -60,16 +60,14 @@ describe('Phase 2 Progressive Search SoundCloud Visibility & Top-2 Pinning', () 
     vi.restoreAllMocks();
   });
 
-  it('pins Top-2 fast results, places late-arriving SoundCloud hits right beneath Top-2 above YouTube/long-tail, and surfaces SoundCloud attribution on deduped matches', async () => {
+  it('pins Top-2 fast results, places late-arriving SoundCloud hits right beneath Top-2, and surfaces SoundCloud attribution on deduped matches', async () => {
     const localDef = createDeferred<any>();
-    const dzDef = createDeferred<any>();
     const scDef = createDeferred<any>();
     const ytDef = createDeferred<any>();
 
     vi.spyOn(searchApi, 'search').mockImplementation(
       (_q, _limit, _cont, _cat, _page, _signal, _mode, provider?: string) => {
         if (provider === 'local') return localDef.promise;
-        if (provider === 'deezer') return dzDef.promise;
         if (provider === 'soundcloud') return scDef.promise;
         if (provider === 'youtube') return ytDef.promise;
         return localDef.promise;
@@ -90,7 +88,7 @@ describe('Phase 2 Progressive Search SoundCloud Visibility & Top-2 Pinning', () 
       await vi.advanceTimersByTimeAsync(500);
     });
 
-    // Deezer and YouTube arrive BEFORE SoundCloud
+    // YouTube arrives BEFORE SoundCloud with Top-2 + tail result
     await act(async () => {
       localDef.resolve({
         query: 'afterhours',
@@ -101,24 +99,13 @@ describe('Phase 2 Progressive Search SoundCloud Visibility & Top-2 Pinning', () 
         rooms: [],
         playlists: [],
       });
-      dzDef.resolve({
-        query: 'afterhours',
-        tracks: [],
-        externalTracks: [
-          makeTrack('deezer', 'dz-0', 'After Hours', 'The Weeknd'),
-          makeTrack('deezer', 'dz-1', 'Pinned Second', 'Artist Two'),
-          makeTrack('deezer', 'dz-2', 'Deezer Tail Three', 'Artist Three'),
-        ],
-        artists: [],
-        albums: [],
-        rooms: [],
-        playlists: [],
-      });
       ytDef.resolve({
         query: 'afterhours',
         tracks: [],
         externalTracks: [
-          makeTrack('youtube', 'yt-0', 'YouTube Result One', 'YT Artist'),
+          makeTrack('youtube', 'yt-0', 'After Hours', 'The Weeknd'),
+          makeTrack('youtube', 'yt-1', 'Pinned Second', 'Artist Two'),
+          makeTrack('youtube', 'yt-2', 'YouTube Result One', 'YT Artist'),
         ],
         artists: [],
         albums: [],
@@ -149,7 +136,7 @@ describe('Phase 2 Progressive Search SoundCloud Visibility & Top-2 Pinning', () 
       (el.textContent || '').trim(),
     );
 
-    // Top-2 must stay pinned first; distinct SoundCloud track must appear BEFORE Deezer Tail / YouTube!
+    // Top-2 must stay pinned first; distinct SoundCloud track must appear BEFORE long-tail YouTube!
     expect(rowTitles[0]).toBe('After Hours');
     expect(rowTitles[1]).toBe('Pinned Second');
     expect(rowTitles.indexOf('After Hours (Club Remix)')).toBe(2);
@@ -157,9 +144,9 @@ describe('Phase 2 Progressive Search SoundCloud Visibility & Top-2 Pinning', () 
       rowTitles.indexOf('YouTube Result One'),
     );
 
-    // Merged Top-1 track must show SoundCloud attribution alongside Deezer!
+    // Merged Top-1 track must show SoundCloud attribution alongside YouTube!
     const topRowText = container.querySelectorAll('h4')[0]?.closest('.group')?.textContent || '';
-    expect(topRowText).toContain('Deezer');
+    expect(topRowText).toContain('YouTube');
     expect(topRowText).toContain('SoundCloud');
   });
 });

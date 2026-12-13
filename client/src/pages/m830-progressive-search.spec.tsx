@@ -44,21 +44,37 @@ describe('M8.3.0 Progressive Search UX & Race Protection', () => {
     vi.restoreAllMocks();
   });
 
-  it('displays fast Deezer results immediately, appends SoundCloud results progressively, and preserves fast results if SoundCloud fails', async () => {
+  it('dispatches immediate fast YouTube+SoundCloud slices without blocking on Deezer, preserves fast results on failure, and hydrates enriched metadata in-place without reordering', async () => {
     const localDef = createDeferred<any>();
-    const dzDef = createDeferred<any>();
     const scDef = createDeferred<any>();
     const ytDef = createDeferred<any>();
 
     const searchSpy = vi.spyOn(searchApi, 'search').mockImplementation(
       (_q, _limit, _cont, _cat, _page, _signal, _mode, provider?: string) => {
         if (provider === 'local') return localDef.promise;
-        if (provider === 'deezer') return dzDef.promise;
         if (provider === 'soundcloud') return scDef.promise;
         if (provider === 'youtube') return ytDef.promise;
         return localDef.promise;
       },
     );
+    const enrichSpy = vi.spyOn(searchApi, 'getEnrichment').mockResolvedValue({
+      tracks: [
+        {
+          canonicalTrackId: 'canon-yt-1',
+          title: 'Midnight Signal',
+          artistName: 'Official Band',
+          artists: ['Official Band'],
+          albumTitle: 'Night Album',
+          artworkUrl: 'https://e-cdns-images.dzcdn.net/images/cover/enriched/500x500.jpg',
+          releaseDate: '2020-01-01',
+          isrc: 'US123456',
+          explicit: false,
+          durationMs: 200_000,
+          metadataSource: 'deezer',
+          metadataConfidence: 0.94,
+        },
+      ],
+    });
 
     await act(async () => {
       root.render(
@@ -74,12 +90,15 @@ describe('M8.3.0 Progressive Search UX & Race Protection', () => {
       await vi.advanceTimersByTimeAsync(500);
     });
 
-    // Must dispatch progressive provider slices rather than blocking all providers behind one full call
+    // Stage 3 fast search dispatches ['local', 'youtube', 'soundcloud'] in fast mode — NEVER 'deezer'
     const calledProviders = searchSpy.mock.calls.map((c) => c[7]);
-    expect(calledProviders).toContain('deezer');
+    const calledModes = searchSpy.mock.calls.map((c) => c[6]);
+    expect(calledProviders).not.toContain('deezer');
+    expect(calledProviders).toContain('youtube');
     expect(calledProviders).toContain('soundcloud');
+    expect(calledModes.every((m) => m === 'fast')).toBe(true);
 
-    // 1. Deezer resolves fast
+    // 1. YouTube resolves fast
     await act(async () => {
       localDef.resolve({
         query: 'midnight',
@@ -90,18 +109,19 @@ describe('M8.3.0 Progressive Search UX & Race Protection', () => {
         rooms: [],
         playlists: [],
       });
-      dzDef.resolve({
+      ytDef.resolve({
         query: 'midnight',
         tracks: [],
         externalTracks: [
           {
-            id: 'deezer:101',
-            provider: 'deezer',
+            id: 'youtube:101',
+            canonicalTrackId: 'canon-yt-1',
+            provider: 'youtube',
             externalId: '101',
-            title: 'Midnight Signal (Deezer)',
-            artistName: 'DZ Artist',
+            title: 'Midnight Signal (Official Audio)',
+            artistName: 'YT Channel',
             durationMs: 200_000,
-            sourceAttribution: 'Deezer',
+            sourceAttribution: 'YouTube',
             isPlayable: true,
             isAvailable: true,
             isPreviewOnly: false,
@@ -116,57 +136,33 @@ describe('M8.3.0 Progressive Search UX & Race Protection', () => {
     });
 
     expect(container.textContent).toContain('Midnight Signal');
-    expect(container.textContent).toContain('Deezer');
+    expect(container.textContent).toContain('YouTube');
 
-    // 2. SoundCloud arrives later -> appended without erasing Deezer!
+    // 2. SoundCloud fails/times out -> MUST NOT erase fast YouTube results!
     await act(async () => {
-      scDef.resolve({
-        query: 'midnight',
-        tracks: [],
-        externalTracks: [
-          {
-            id: 'soundcloud:202',
-            provider: 'soundcloud',
-            externalId: '202',
-            title: 'Midnight Cloud (SoundCloud)',
-            artistName: 'SC Artist',
-            durationMs: 215_000,
-            sourceAttribution: 'SoundCloud',
-            isPlayable: true,
-            isAvailable: true,
-          },
-        ],
-        artists: [],
-        albums: [],
-        rooms: [],
-        playlists: [],
-      });
+      scDef.reject(new Error('SoundCloud timeout'));
       await Promise.resolve();
     });
-
     expect(container.textContent).toContain('Midnight Signal');
-    expect(container.textContent).toContain('Midnight Cloud');
-    expect(container.textContent).toContain('Deezer');
-    expect(container.textContent).toContain('SoundCloud');
 
-    // 3. YouTube fails/times out -> MUST NOT erase existing Deezer or SoundCloud results!
+    // 3. Background enrichment hydrates clean Deezer catalog artist & album in-place without reordering
     await act(async () => {
-      ytDef.reject(new Error('YouTube timeout'));
+      await vi.advanceTimersByTimeAsync(1000);
       await Promise.resolve();
     });
-
-    expect(container.textContent).toContain('Midnight Signal');
-    expect(container.textContent).toContain('Midnight Cloud');
+    expect(enrichSpy).toHaveBeenCalledWith(['canon-yt-1'], expect.any(AbortSignal));
+    expect(container.textContent).toContain('Official Band');
+    expect(container.textContent).toContain('Night Album');
   });
 
   it('rejects delayed provider responses from an older query after user types a newer query', async () => {
     const oldScDef = createDeferred<any>();
-    const newDzDef = createDeferred<any>();
+    const newYtDef = createDeferred<any>();
 
     vi.spyOn(searchApi, 'search').mockImplementation(
       (q, _limit, _cont, _cat, _page, _signal, _mode, provider?: string) => {
         if (q === 'alpha' && provider === 'soundcloud') return oldScDef.promise;
-        if (q === 'beta' && provider === 'deezer') return newDzDef.promise;
+        if (q === 'beta' && provider === 'youtube') return newYtDef.promise;
         return Promise.resolve({
           query: q,
           tracks: [],
@@ -202,18 +198,18 @@ describe('M8.3.0 Progressive Search UX & Race Protection', () => {
     });
 
     await act(async () => {
-      newDzDef.resolve({
+      newYtDef.resolve({
         query: 'beta',
         tracks: [],
         externalTracks: [
           {
-            id: 'deezer:999',
-            provider: 'deezer',
+            id: 'youtube:999',
+            provider: 'youtube',
             externalId: '999',
             title: 'Beta Result',
             artistName: 'Beta Artist',
             durationMs: 180_000,
-            sourceAttribution: 'Deezer',
+            sourceAttribution: 'YouTube',
             isPlayable: true,
             isAvailable: true,
             isPreviewOnly: false,

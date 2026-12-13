@@ -183,4 +183,75 @@ describe('ProviderManagerService — SoundCloud Primary Search & YouTube Fallbac
       }),
     ).rejects.toThrow(UnprocessableEntityException);
   });
+
+  it('falls back bidirectionally from failed YouTube playback to conservative SoundCloud match while rejecting version mismatch and Deezer', async () => {
+    const ytProvider = {
+      id: 'youtube',
+      name: 'YouTube',
+      isEnabled: () => true,
+      getCapabilities: () => ({ canSearchTracks: true, canStream: true }),
+      resolvePlayback: jest.fn().mockRejectedValue(new Error('HTTP 403 Forbidden')),
+    };
+    const scProvider = {
+      id: 'soundcloud',
+      name: 'SoundCloud',
+      isEnabled: () => true,
+      isCircuitOpen: () => false,
+      getCapabilities: () => ({ canSearchTracks: true, canStream: true }),
+      searchTracks: jest.fn().mockResolvedValue([
+        makeTrack({
+          id: 'soundcloud:remix',
+          provider: 'soundcloud',
+          externalId: 'sc-remix',
+          title: 'Midnight City (Slowed)',
+          artistName: 'M83',
+          durationMs: 243_000,
+          sourceAttribution: 'SoundCloud',
+        }),
+        makeTrack({
+          id: 'soundcloud:sc-exact',
+          provider: 'soundcloud',
+          externalId: 'sc-exact',
+          title: 'Midnight City',
+          artistName: 'M83',
+          durationMs: 244_000,
+          sourceAttribution: 'SoundCloud',
+        }),
+      ]),
+      resolvePlayback: jest.fn().mockResolvedValue({
+        sourceType: 'url',
+        uri: 'https://cf-hls-media.sndcdn.com/full.mp3',
+        seekable: true,
+        isPreviewOnly: false,
+      }),
+    };
+
+    const manager = new ProviderManagerService(
+      { id: 'audius', name: 'Audius', isEnabled: () => false } as any,
+      { id: 'musicbrainz', name: 'MB', isEnabled: () => false } as any,
+      { id: 'jamendo', name: 'Jamendo', isEnabled: () => false } as any,
+      ytProvider as any,
+      undefined,
+      scProvider as any,
+      undefined,
+      {
+        getPolicy: jest.fn().mockResolvedValue({
+          vaultEnabled: true,
+          deezerEnabled: true,
+          soundcloudEnabled: true,
+          youtubeMode: 'on',
+        }),
+        registerOnPolicyChanged: jest.fn(),
+      } as any,
+    );
+
+    const fb = await manager.resolvePlaybackWithFallback('youtube', 'yt-fail', {
+      title: 'Midnight City',
+      artistName: 'M83',
+      durationMs: 243_000,
+    });
+    expect(fb.fellBack).toBe(true);
+    expect(fb.actualProvider).toBe('soundcloud');
+    expect(fb.actualExternalId).toBe('sc-exact');
+  });
 });

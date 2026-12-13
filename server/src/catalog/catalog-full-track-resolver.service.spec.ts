@@ -172,7 +172,7 @@ describe('CatalogFullTrackResolverService (M8.2.1)', () => {
     expect(ytRes.preferredExternalId).toBe('ZmDBbnmKpqQ');
   });
 
-  it('6 & 7. rejects Deezer 30s preview URLs as preview_only while accepting genuine Deezer full URLs', async () => {
+  it('6 & 7. keeps Deezer strictly metadata-only even if a Deezer asset or URL is mocked', async () => {
     const canonical = baseCanonical({
       assets: [
         {
@@ -189,28 +189,67 @@ describe('CatalogFullTrackResolverService (M8.2.1)', () => {
       getCapabilities: () => ({ canStream: true }),
     };
 
-    const { service: previewSvc } = makeService({
-      canonical,
-      providers: { deezer: deezerProvider },
-      resolvePlayback: jest
-        .fn()
-        .mockResolvedValue({ uri: 'https://cdns-preview-1.dzcdn.net/stream/c-abc123.mp3', isPreviewOnly: true }),
-    });
-    const previewRes = await previewSvc.resolveCanonicalTrack('ct-1');
-    expect(previewRes.playable).toBe(false);
-    expect(previewRes.status).toBe('preview_only');
-    expect(previewRes.isPreviewOnly).toBe(true);
-
-    const { service: fullSvc } = makeService({
+    const { service: dzOnlySvc } = makeService({
       canonical,
       providers: { deezer: deezerProvider },
       resolvePlayback: jest
         .fn()
         .mockResolvedValue({ uri: 'https://e-cdns-proxy-a.dzcdn.net/mobile/v1/full_track.flac', isPreviewOnly: false }),
     });
-    const fullRes = await fullSvc.resolveCanonicalTrack('ct-1');
-    expect(fullRes.playable).toBe(true);
-    expect(fullRes.preferredProvider).toBe('deezer');
+    const dzRes = await dzOnlySvc.resolveCanonicalTrack('ct-1');
+    expect(dzRes.playable).toBe(false);
+    expect(dzRes.preferredProvider).not.toBe('deezer');
+    expect(dzRes.status).toBe('preview_only');
+  });
+
+  it('8. ranks existing playable candidates by verified bitrate/health and never retries failed candidate twice', async () => {
+    const canonical = baseCanonical({
+      assets: [
+        {
+          id: 'a-sc',
+          provider: 'soundcloud',
+          providerTrackId: 'sc-low',
+          availabilityState: TrackAssetAvailabilityState.Available,
+          playbackCapability: TrackAssetPlaybackCapability.Stream,
+          bitrateKbps: 128,
+        } as any,
+        {
+          id: 'a-yt',
+          provider: 'youtube',
+          providerTrackId: 'yt-hq',
+          availabilityState: TrackAssetAvailabilityState.Available,
+          playbackCapability: TrackAssetPlaybackCapability.Stream,
+          bitrateKbps: 256,
+        } as any,
+      ],
+    });
+    const resolvePlayback = jest.fn().mockImplementation(async (prov: string, extId: string) => {
+      if (prov === 'youtube' && extId === 'yt-hq') {
+        throw new Error('timeout upstream');
+      }
+      return {
+        sourceType: 'url',
+        uri: 'https://cf-media.sndcdn.com/full.mp3',
+        seekable: true,
+        isPreviewOnly: false,
+      };
+    });
+
+    const { service } = makeService({
+      canonical,
+      providers: {
+        soundcloud: { isEnabled: () => true, searchTracks: jest.fn().mockResolvedValue([]) },
+        youtube: { isEnabled: () => true, searchTracks: jest.fn().mockResolvedValue([]) },
+      },
+      resolvePlayback,
+    });
+
+    const res = await service.resolveCanonicalTrack('ct-1');
+    expect(res.playable).toBe(true);
+    // Tried 256kbps yt-hq first, failed once, fell back cleanly to sc-low without repeating yt-hq
+    expect(res.preferredProvider).toBe('soundcloud');
+    expect(res.preferredExternalId).toBe('sc-low');
+    expect(resolvePlayback).toHaveBeenCalledTimes(2);
   });
 
   it('10, 11 & 12. distinguishes disabled, region-restricted, and timeout provider states', async () => {

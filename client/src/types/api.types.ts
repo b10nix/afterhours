@@ -329,6 +329,7 @@ export interface VaultTrackItemDto {
 
 export interface ExternalTrackDto {
   id: string; // e.g. "youtube:dQw4w9WgXcQ"
+  canonicalTrackId?: string;
   provider: string; // e.g. "youtube" (plus legacy "audius" for saved history)
   externalId: string;
   title: string;
@@ -339,6 +340,8 @@ export interface ExternalTrackDto {
   durationMs: number;
   artworkUrl?: string | null;
   releaseDate?: string;
+  metadataSource?: string | null;
+  metadataConfidence?: number;
   sourceAttribution: string; // e.g. "YouTube"
   sourceProviders?: string[];
   isOfficialArtist?: boolean;
@@ -347,6 +350,11 @@ export interface ExternalTrackDto {
   isPlayable: boolean;
   isAvailable: boolean;
   isPreviewOnly?: boolean;
+  metadataAvailable?: boolean;
+  hasFullTrackPlayback?: boolean;
+  hasPreviewOnlyPlayback?: boolean;
+  playbackVerified?: boolean;
+  uploaderName?: string;
   playbackCapabilities?: {
     streamType: string;
     seekable: boolean;

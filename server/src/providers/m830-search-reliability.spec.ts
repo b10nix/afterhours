@@ -90,14 +90,11 @@ describe('M8.3.0 Search Provider Reliability & Runner Independence', () => {
     jest.useRealTimers();
   });
 
-  it('returns more than 6 Deezer tracks when requested and works with YouTube disabled', async () => {
-    const dzTracks = Array.from({ length: 10 }, (_, idx) =>
-      makeTrack('deezer', `dz-${idx}`, `Song ${idx}`, `Artist ${idx}`),
-    );
+  it('runs SoundCloud and YouTube concurrently in both fast and full mode while excluding Deezer from discovery', async () => {
     const dz = {
       ...noopProvider('deezer'),
       isEnabled: () => true,
-      searchTracks: jest.fn().mockResolvedValue(dzTracks),
+      searchTracks: jest.fn().mockResolvedValue([]),
     };
     const sc = {
       ...noopProvider('soundcloud'),
@@ -106,8 +103,13 @@ describe('M8.3.0 Search Provider Reliability & Runner Independence', () => {
     };
     const yt = {
       ...noopProvider('youtube'),
-      isEnabled: () => false,
-      searchDiscovery: jest.fn(),
+      isEnabled: () => true,
+      searchDiscovery: jest.fn().mockResolvedValue({
+        tracks: Array.from({ length: 8 }, (_, idx) =>
+          makeTrack('youtube', `yt-${idx}`, `Song ${idx}`, `Artist ${idx}`),
+        ),
+        playlists: [],
+      }),
     };
 
     const manager = new ProviderManagerService(
@@ -123,18 +125,24 @@ describe('M8.3.0 Search Provider Reliability & Runner Independence', () => {
           vaultEnabled: true,
           deezerEnabled: true,
           soundcloudEnabled: true,
-          youtubeMode: 'off',
+          youtubeMode: 'on',
         }),
         registerOnPolicyChanged: jest.fn(),
       } as any,
       dz as any,
     );
 
-    const res = await manager.searchDiscovery('Song', 15);
-    expect(dz.searchTracks).toHaveBeenCalledWith('Song', 15);
-    expect(yt.searchDiscovery).not.toHaveBeenCalled();
-    expect(res.tracks.filter((t) => t.provider === 'deezer').length).toBe(10);
+    const res = await manager.searchDiscovery('Song', 15, undefined, { mode: 'fast' });
+    expect(dz.searchTracks).not.toHaveBeenCalled();
+    expect(sc.searchTracks).toHaveBeenCalled();
+    expect(yt.searchDiscovery).toHaveBeenCalled();
+    expect(res.tracks.filter((t) => t.provider === 'deezer').length).toBe(0);
+    expect(res.tracks.filter((t) => t.provider === 'youtube').length).toBe(8);
     expect(res.tracks.filter((t) => t.provider === 'soundcloud').length).toBe(1);
+
+    const explicitDz = await manager.searchDiscovery('Song', 15, undefined, { provider: 'deezer' });
+    expect(explicitDz.tracks).toEqual([]);
+    expect(explicitDz.providerTelemetry?.[0]?.omittedReason).toBe('metadata_only_enrichment');
   });
 
   it('decouples SoundCloud yt-dlp path from youtube.enabled=false and uses shared ytdlp.path', () => {
@@ -148,7 +156,7 @@ describe('M8.3.0 Search Provider Reliability & Runner Independence', () => {
     expect((sc as any).ytdlpPath).toBe('/usr/local/bin/yt-dlp');
   });
 
-  it('reports auth_error, timeout, zero_results, and ok distinctly in providerTelemetry without leaking secrets', async () => {
+  it('reports rate_limited, zero_results, and ok distinctly in providerTelemetry without leaking secrets', async () => {
     const sc = {
       ...noopProvider('soundcloud'),
       isEnabled: () => true,
@@ -156,13 +164,6 @@ describe('M8.3.0 Search Provider Reliability & Runner Independence', () => {
         new SoundCloudRateLimitError('rate limited token=secret_cookie_123'),
       ),
       searchTracks: jest.fn().mockResolvedValue([]),
-    };
-    const dz = {
-      ...noopProvider('deezer'),
-      isEnabled: () => true,
-      searchTracks: jest.fn().mockRejectedValue(
-        new DeezerCatalogError('provider_unavailable', 'Deezer ARL rejected arl=supersecret_arl', 401),
-      ),
     };
     const yt = {
       ...noopProvider('youtube'),
@@ -187,23 +188,19 @@ describe('M8.3.0 Search Provider Reliability & Runner Independence', () => {
         }),
         registerOnPolicyChanged: jest.fn(),
       } as any,
-      dz as any,
     );
 
     const res: any = await manager.searchDiscovery('test query', 10);
     expect(Array.isArray(res.providerTelemetry)).toBe(true);
     const scTel = res.providerTelemetry.find((p: any) => p.provider === 'soundcloud');
-    const dzTel = res.providerTelemetry.find((p: any) => p.provider === 'deezer');
     const ytTel = res.providerTelemetry.find((p: any) => p.provider === 'youtube');
 
     expect(scTel?.status).toBe('rate_limited');
-    expect(dzTel?.status).toBe('auth_error');
     expect(ytTel?.status).toBe('zero_results');
-    expect(JSON.stringify(res.providerTelemetry)).not.toContain('supersecret_arl');
     expect(JSON.stringify(res.providerTelemetry)).not.toContain('secret_cookie_123');
   });
 
-  it('merges duplicate SoundCloud + Deezer recordings while preserving attribution', async () => {
+  it('merges duplicate SoundCloud + YouTube recordings while preserving attribution', async () => {
     const sc = {
       ...noopProvider('soundcloud'),
       isEnabled: () => true,
@@ -211,15 +208,17 @@ describe('M8.3.0 Search Provider Reliability & Runner Independence', () => {
         makeTrack('soundcloud', 'sc-1', 'Midnight City', 'M83'),
       ]),
     };
-    const dz = {
-      ...noopProvider('deezer'),
+    const yt = {
+      ...noopProvider('youtube'),
       isEnabled: () => true,
-      searchTracks: jest.fn().mockResolvedValue([
-        makeTrack('deezer', 'dz-1', 'Midnight City', 'M83'),
-        makeTrack('deezer', 'dz-2', 'Wait', 'M83'),
-      ]),
+      searchDiscovery: jest.fn().mockResolvedValue({
+        tracks: [
+          makeTrack('youtube', 'yt-1', 'Midnight City', 'M83'),
+          makeTrack('youtube', 'yt-2', 'Wait', 'M83'),
+        ],
+        playlists: [],
+      }),
     };
-    const yt = { ...noopProvider('youtube'), isEnabled: () => false };
 
     const manager = new ProviderManagerService(
       noopProvider('audius') as any,
@@ -232,21 +231,20 @@ describe('M8.3.0 Search Provider Reliability & Runner Independence', () => {
       {
         getPolicy: jest.fn().mockResolvedValue({
           vaultEnabled: true,
-          deezerEnabled: true,
+          deezerEnabled: false,
           soundcloudEnabled: true,
-          youtubeMode: 'off',
+          youtubeMode: 'on',
         }),
         registerOnPolicyChanged: jest.fn(),
       } as any,
-      dz as any,
     );
 
     const res: any = await manager.searchDiscovery('M83', 10);
     expect(res.tracks).toHaveLength(2);
-    expect(res.tracks[0].sourceProviders).toEqual(['soundcloud', 'deezer']);
+    expect(res.tracks[0].sourceProviders).toEqual(['soundcloud', 'youtube']);
   });
 
-  it('excludes Deezer preview-only results BEFORE pagination slicing and elevates Verified Exact YouTube matches cleanly', async () => {
+  it('elevates Verified Exact YouTube matches cleanly in fast discovery without blocking on Deezer', async () => {
     const sc = {
       ...noopProvider('soundcloud'),
       isEnabled: () => true,
@@ -257,18 +255,7 @@ describe('M8.3.0 Search Provider Reliability & Runner Independence', () => {
     const dz = {
       ...noopProvider('deezer'),
       isEnabled: () => true,
-      searchTracks: jest.fn().mockResolvedValue([
-        makeTrack('deezer', 'dz-prev-1', 'Cruel Summer', 'Taylor Swift', {
-          isPlayable: false,
-          isPreviewOnly: true,
-          playbackCapabilities: { streamType: 'none', seekable: false },
-        }),
-        makeTrack('deezer', 'dz-prev-2', 'Other Preview', 'Other', {
-          isPlayable: false,
-          isPreviewOnly: true,
-          playbackCapabilities: { streamType: 'none', seekable: false },
-        }),
-      ]),
+      searchTracks: jest.fn(),
     };
     const yt = {
       ...noopProvider('youtube'),
@@ -309,7 +296,7 @@ describe('M8.3.0 Search Provider Reliability & Runner Independence', () => {
     );
 
     const res = await manager.searchDiscovery('Taylor Swift - Cruel Summer', 2);
-    // Limit=2 must NOT be consumed by filtered Deezer previews, and Verified Exact YouTube ranks #1
+    expect(dz.searchTracks).not.toHaveBeenCalled();
     expect(res.tracks).toHaveLength(2);
     expect(res.tracks[0]).toMatchObject({
       provider: 'youtube',
@@ -318,9 +305,5 @@ describe('M8.3.0 Search Provider Reliability & Runner Independence', () => {
     });
     expect(res.tracks[1].externalId).toBe('yt-wrong');
     expect(res.tracks[1].isOfficialArtist).toBe(false);
-    expect(res.tracks.some((t) => t.provider === 'deezer' && t.isPreviewOnly !== false)).toBe(false);
-
-    const dzTel = res.providerTelemetry?.find((p) => p.provider === 'deezer');
-    expect(dzTel?.omittedReason).toBe('preview_only_filtered');
   });
 });

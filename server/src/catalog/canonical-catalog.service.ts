@@ -1,6 +1,7 @@
 import { Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { resolveConservativeArtistTitle } from '../common/title-cleaner';
 import {
   CanonicalTrack,
   HotCacheEntry,
@@ -44,6 +45,9 @@ export interface UpsertProviderAssetInput {
   hotCacheEntryId?: string | null;
   verificationState?: TrackAssetVerificationState;
   metadataSource?: string | null;
+  uploaderName?: string | null;
+  isOfficialArtist?: boolean;
+  isTopicChannel?: boolean;
   originalMetadata?: Record<string, unknown> | null;
 }
 
@@ -131,6 +135,17 @@ export class CanonicalCatalogService {
     @InjectRepository(HotCacheEntry)
     private readonly hotCacheRepo?: Repository<HotCacheEntry>,
   ) {}
+
+  public async findByIds(ids: string[]): Promise<CanonicalTrack[]> {
+    const clean = Array.from(
+      new Set((ids || []).map((id) => String(id || '').trim()).filter(Boolean)),
+    ).slice(0, 50);
+    if (clean.length === 0) return [];
+    const rows = await Promise.all(
+      clean.map((id) => this.canonicalRepo.findOne({ where: { id } })),
+    );
+    return rows.filter((r): r is CanonicalTrack => Boolean(r));
+  }
 
   public async findById(id: string): Promise<CanonicalTrack | null> {
     return this.canonicalRepo.findOne({
@@ -269,15 +284,43 @@ export class CanonicalCatalogService {
       relations: ['canonicalTrack'],
     });
 
+    const isDeezer = cleanProvider === 'deezer';
+    const isVerifiedFullDeezer =
+      isDeezer &&
+      input.playbackCapability === TrackAssetPlaybackCapability.Stream &&
+      input.verificationState === TrackAssetVerificationState.Verified;
+    const effectiveSourceKind =
+      isDeezer && !isVerifiedFullDeezer
+        ? TrackAssetSourceKind.CatalogMetadata
+        : input.sourceKind ?? TrackAssetSourceKind.ExternalTrack;
+    const effectiveAvailability =
+      isDeezer && !isVerifiedFullDeezer
+        ? input.availabilityState === TrackAssetAvailabilityState.Unavailable
+          ? TrackAssetAvailabilityState.Unavailable
+          : TrackAssetAvailabilityState.PreviewOnly
+        : input.availabilityState ?? TrackAssetAvailabilityState.Available;
+    const effectivePlaybackCapability =
+      isDeezer && !isVerifiedFullDeezer
+        ? input.playbackCapability === TrackAssetPlaybackCapability.Preview
+          ? TrackAssetPlaybackCapability.Preview
+          : TrackAssetPlaybackCapability.MetadataOnly
+        : input.playbackCapability ?? TrackAssetPlaybackCapability.None;
+
     if (existingAsset && existingAsset.canonicalTrack) {
       if (input.legacyTrackId && !existingAsset.legacyTrackId) {
         existingAsset.legacyTrackId = input.legacyTrackId;
       }
-      if (input.availabilityState) {
-        existingAsset.availabilityState = input.availabilityState;
-      }
-      if (input.playbackCapability) {
-        existingAsset.playbackCapability = input.playbackCapability;
+      if (isDeezer && !isVerifiedFullDeezer) {
+        existingAsset.sourceKind = effectiveSourceKind;
+        existingAsset.availabilityState = effectiveAvailability;
+        existingAsset.playbackCapability = effectivePlaybackCapability;
+      } else {
+        if (input.availabilityState) {
+          existingAsset.availabilityState = input.availabilityState;
+        }
+        if (input.playbackCapability) {
+          existingAsset.playbackCapability = input.playbackCapability;
+        }
       }
       if (input.mediaAssetId) {
         existingAsset.mediaAssetId = input.mediaAssetId;
@@ -324,6 +367,10 @@ export class CanonicalCatalogService {
       title: input.title,
       artistName: input.artistName,
       artists: input.artists,
+      uploaderName: input.uploaderName,
+      isOfficialArtist: input.isOfficialArtist,
+      isTopicChannel: input.isTopicChannel,
+      provider: cleanProvider,
       explicit: input.explicit,
     });
 
@@ -362,6 +409,10 @@ export class CanonicalCatalogService {
           title: input.title,
           artistName: input.artistName,
           artists: input.artists,
+          uploaderName: input.uploaderName,
+          isOfficialArtist: input.isOfficialArtist,
+          isTopicChannel: input.isTopicChannel,
+          provider: cleanProvider,
           albumTitle: input.albumTitle,
           durationMs: input.durationMs,
           isrc: input.isrc,
@@ -407,15 +458,18 @@ export class CanonicalCatalogService {
         this.assetRepo.create({
           canonicalTrackId: matchedCanonical.id,
           legacyTrackId: input.legacyTrackId ?? null,
-          sourceKind: input.sourceKind ?? TrackAssetSourceKind.ExternalTrack,
+          sourceKind: effectiveSourceKind,
           provider: cleanProvider,
           providerTrackId: cleanExternalId,
           providerUrl: this.sanitizeProviderUrl(input.providerUrl),
-          assetType: input.assetType ?? 'external_stream',
-          availabilityState:
-            input.availabilityState ?? TrackAssetAvailabilityState.Available,
-          playbackCapability:
-            input.playbackCapability ?? TrackAssetPlaybackCapability.None,
+          assetType:
+            isDeezer && !isVerifiedFullDeezer
+              ? effectivePlaybackCapability === TrackAssetPlaybackCapability.Preview
+                ? 'deezer_preview'
+                : 'metadata'
+              : input.assetType ?? 'external_stream',
+          availabilityState: effectiveAvailability,
+          playbackCapability: effectivePlaybackCapability,
           durationMs: input.durationMs ?? null,
           codec: input.codec ?? null,
           format: input.format ?? null,
@@ -480,28 +534,36 @@ export class CanonicalCatalogService {
   ): Promise<{ canonicalTrack: CanonicalTrack; asset: TrackAsset; matchReason: string }> {
     const provider = track.provider.toLowerCase();
     const isDeezer = provider === 'deezer';
+    const isFullPlayable = isDeezer
+      ? Boolean(
+          track.isPlayable &&
+            track.isPreviewOnly === false &&
+            track.hasFullTrackPlayback === true &&
+            track.playbackVerified === true,
+        )
+      : Boolean(track.isPlayable && track.isPreviewOnly !== true);
 
     let availabilityState = TrackAssetAvailabilityState.Available;
     if (track.isAvailable === false) {
       availabilityState = TrackAssetAvailabilityState.Unavailable;
-    } else if (!track.isPlayable) {
-      availabilityState = isDeezer
-        ? TrackAssetAvailabilityState.Unavailable
-        : TrackAssetAvailabilityState.Unavailable;
-    } else if (isDeezer && track.playbackCapabilities?.streamType === 'direct_url') {
-      // Deezer public tracks resolve preview streams without guaranteeing full-track lossless/320kbps
+    } else if (!isFullPlayable) {
+      availabilityState =
+        isDeezer && (track.isPlayable || track.hasPreviewOnlyPlayback)
+          ? TrackAssetAvailabilityState.PreviewOnly
+          : TrackAssetAvailabilityState.Unavailable;
+    } else if (isDeezer && !isFullPlayable && track.playbackCapabilities?.streamType === 'direct_url') {
       availabilityState = TrackAssetAvailabilityState.PreviewOnly;
     }
 
     let playbackCapability = TrackAssetPlaybackCapability.None;
-    if (track.isPlayable) {
-      if (isDeezer) {
-        playbackCapability = TrackAssetPlaybackCapability.Preview;
-      } else if (track.playbackCapabilities?.streamType === 'direct_url') {
-        playbackCapability = TrackAssetPlaybackCapability.DirectUrl;
-      } else {
-        playbackCapability = TrackAssetPlaybackCapability.Stream;
-      }
+    if (isFullPlayable) {
+      playbackCapability =
+        track.playbackCapabilities?.streamType === 'direct_url'
+          ? TrackAssetPlaybackCapability.DirectUrl
+          : TrackAssetPlaybackCapability.Stream;
+    } else if (isDeezer && (track.isPlayable || track.hasPreviewOnlyPlayback)) {
+      // Preserve metadata-only classification: Deezer previews never map to full playback capabilities
+      playbackCapability = TrackAssetPlaybackCapability.Preview;
     } else {
       playbackCapability = TrackAssetPlaybackCapability.MetadataOnly;
     }
@@ -517,19 +579,24 @@ export class CanonicalCatalogService {
       provider,
       providerTrackId: track.externalId,
       providerUrl: permalink,
-      sourceKind: track.isPlayable
+      sourceKind: isFullPlayable
         ? TrackAssetSourceKind.PlayableAsset
         : TrackAssetSourceKind.CatalogMetadata,
-      assetType: isDeezer && playbackCapability === TrackAssetPlaybackCapability.Preview
-        ? 'deezer_preview'
-        : track.isPlayable
-          ? 'external_stream'
-          : 'metadata',
+      assetType:
+        isDeezer && !isFullPlayable
+          ? playbackCapability === TrackAssetPlaybackCapability.Preview
+            ? 'deezer_preview'
+            : 'metadata'
+          : isFullPlayable
+            ? 'external_stream'
+            : 'metadata',
       availabilityState,
       playbackCapability,
       title: track.title,
       artistName: track.artistName,
       artists: track.artists,
+      uploaderName: track.uploaderName ?? null,
+      isOfficialArtist: Boolean(track.isOfficialArtist),
       albumTitle: track.albumTitle ?? null,
       durationMs: track.durationMs,
       isrc: track.isrc ?? null,
@@ -543,9 +610,11 @@ export class CanonicalCatalogService {
         externalId: track.externalId,
         title: track.title,
         artistName: track.artistName,
+        ...(track.uploaderName ? { uploaderName: track.uploaderName } : {}),
         albumTitle: track.albumTitle ?? null,
         durationMs: track.durationMs,
-        isPlayable: track.isPlayable,
+        isPlayable: isFullPlayable,
+        isPreviewOnly: !isFullPlayable && Boolean(track.isPreviewOnly || track.hasPreviewOnlyPlayback),
         isAvailable: track.isAvailable,
       },
     });
@@ -772,6 +841,168 @@ export class CanonicalCatalogService {
     }
   }
 
+  /**
+   * Applies verified high-confidence (>= 0.85) Deezer catalog metadata to an existing
+   * CanonicalTrack without overwriting curated/manual/vault identities or altering playability.
+   */
+  public async applyVerifiedDeezerEnrichment(
+    canonicalTrackId: string,
+    deezerTrack: NormalizedTrack,
+    matchConfidence: number,
+  ): Promise<CanonicalTrack | null> {
+    if (!canonicalTrackId || !deezerTrack || matchConfidence < 0.85) {
+      return null;
+    }
+    const canonical = await this.canonicalRepo.findOne({
+      where: { id: canonicalTrackId },
+    });
+    if (!canonical) return null;
+
+    const currentSource = String(canonical.metadataSource || '').toLowerCase();
+    const isProtectedSource =
+      currentSource === 'vault' || currentSource === 'manual' || currentSource === 'admin';
+    const isProvisionalSource =
+      !currentSource ||
+      currentSource === 'youtube' ||
+      currentSource === 'soundcloud' ||
+      currentSource === 'audius' ||
+      currentSource === 'jamendo';
+
+    let dirty = false;
+
+    if (!isProtectedSource) {
+      const incomingArt = deezerTrack.artworkUrl?.trim() || null;
+      const existingArt = canonical.artworkUrl?.trim() || null;
+      const shouldUpgradeArtwork =
+        Boolean(incomingArt) &&
+        (!existingArt ||
+          existingArt.includes('i.ytimg.com') ||
+          existingArt.includes('ytimg.com') ||
+          (isProvisionalSource && !existingArt.includes('dzcdn.net')));
+      if (shouldUpgradeArtwork && incomingArt && incomingArt !== existingArt) {
+        canonical.artworkUrl = incomingArt;
+        dirty = true;
+      }
+
+      if (deezerTrack.isrc && (!canonical.isrc || isProvisionalSource)) {
+        const cleanIsrc = deezerTrack.isrc.trim().toUpperCase();
+        if (cleanIsrc && cleanIsrc !== canonical.isrc) {
+          canonical.isrc = cleanIsrc;
+          dirty = true;
+        }
+      }
+
+      if (deezerTrack.albumTitle && (!canonical.albumTitle || isProvisionalSource)) {
+        const cleanAlbum = deezerTrack.albumTitle.trim();
+        if (cleanAlbum && cleanAlbum !== canonical.albumTitle) {
+          canonical.albumTitle = cleanAlbum;
+          dirty = true;
+        }
+      }
+
+      if (deezerTrack.releaseDate && (!canonical.releaseDate || isProvisionalSource)) {
+        const cleanRelease = deezerTrack.releaseDate.trim();
+        if (cleanRelease && cleanRelease !== canonical.releaseDate) {
+          canonical.releaseDate = cleanRelease;
+          dirty = true;
+        }
+      }
+
+      if (typeof deezerTrack.explicit === 'boolean' && canonical.explicit === null) {
+        canonical.explicit = deezerTrack.explicit;
+        dirty = true;
+      }
+
+      if (canonical.durationMs <= 0 && deezerTrack.durationMs > 0) {
+        canonical.durationMs = deezerTrack.durationMs;
+        dirty = true;
+      }
+
+      if (isProvisionalSource && matchConfidence >= 0.85) {
+        const parsed = this.matcher.parseIdentity({
+          title: deezerTrack.title,
+          artistName: deezerTrack.artistName,
+          artists: deezerTrack.artists,
+          isOfficialArtist: true,
+          provider: 'deezer',
+          explicit: deezerTrack.explicit ?? null,
+        });
+        if (parsed.baseTitle && parsed.primaryArtist) {
+          if (
+            canonical.title !== parsed.baseTitle ||
+            canonical.primaryArtist !== parsed.primaryArtist
+          ) {
+            canonical.title = parsed.baseTitle;
+            canonical.normalizedTitle = parsed.normalizedTitle;
+            canonical.primaryArtist = parsed.primaryArtist;
+            canonical.normalizedArtist = parsed.normalizedArtist;
+            canonical.artists = parsed.artists;
+            canonical.versionType = parsed.versionType;
+            canonical.versionMarkers = parsed.versionMarkers;
+            dirty = true;
+          }
+        }
+        canonical.metadataSource = 'deezer';
+        canonical.metadataConfidence = Math.max(
+          Number(canonical.metadataConfidence || 0),
+          Math.min(1, Number(matchConfidence.toFixed(2))),
+        );
+        dirty = true;
+      }
+    }
+
+    if (dirty) {
+      await this.canonicalRepo.save(canonical).catch(() => {});
+    }
+
+    // Record metadata-only Deezer TrackAsset link if not already bound elsewhere
+    if (deezerTrack.externalId) {
+      const cleanExternalId = String(deezerTrack.externalId).trim();
+      const existingDzAsset = await this.assetRepo
+        .findOne({
+          where: { provider: 'deezer', providerTrackId: cleanExternalId },
+        })
+        .catch(() => null);
+      if (!existingDzAsset) {
+        await this.assetRepo
+          .save(
+            this.assetRepo.create({
+              canonicalTrackId: canonical.id,
+              legacyTrackId: null,
+              sourceKind: TrackAssetSourceKind.CatalogMetadata,
+              provider: 'deezer',
+              providerTrackId: cleanExternalId,
+              providerUrl: `https://www.deezer.com/track/${cleanExternalId}`,
+              assetType: 'metadata',
+              availabilityState: TrackAssetAvailabilityState.PreviewOnly,
+              playbackCapability: TrackAssetPlaybackCapability.MetadataOnly,
+              durationMs: deezerTrack.durationMs ?? null,
+              codec: null,
+              format: null,
+              bitrateKbps: null,
+              verificationState: TrackAssetVerificationState.Verified,
+              matchConfidence: Math.min(1, Number(matchConfidence.toFixed(2))),
+              matchReason: 'deezer_background_enrichment',
+              lastVerifiedAt: new Date(),
+              originalMetadata: {
+                provider: 'deezer',
+                externalId: cleanExternalId,
+                title: deezerTrack.title,
+                artistName: deezerTrack.artistName,
+                albumTitle: deezerTrack.albumTitle ?? null,
+                durationMs: deezerTrack.durationMs,
+                isPlayable: false,
+                isPreviewOnly: true,
+              },
+            }),
+          )
+          .catch(() => {});
+      }
+    }
+
+    return canonical;
+  }
+
   private async enrichCanonicalIfMissing(
     canonical: CanonicalTrack,
     input: UpsertProviderAssetInput,
@@ -800,6 +1031,41 @@ export class CanonicalCatalogService {
     if (canonical.explicit === null && typeof input.explicit === 'boolean') {
       canonical.explicit = input.explicit;
       dirty = true;
+    }
+    if (canonical.metadataSource !== 'deezer') {
+      const cleaned = resolveConservativeArtistTitle({
+        title: input.title,
+        artistName: input.artistName,
+        uploaderName: input.uploaderName,
+        isOfficialArtist: input.isOfficialArtist,
+        isTopicChannel: input.isTopicChannel,
+        provider: input.provider,
+      });
+      if (
+        cleaned.splitApplied &&
+        cleaned.confidence === 'high' &&
+        cleaned.uploaderName &&
+        canonical.primaryArtist.toLowerCase() === cleaned.uploaderName.toLowerCase() &&
+        cleaned.primaryArtist.toLowerCase() !== cleaned.uploaderName.toLowerCase()
+      ) {
+        const healedParsed = this.matcher.parseIdentity({
+          title: input.title,
+          artistName: input.artistName,
+          artists: input.artists,
+          uploaderName: input.uploaderName,
+          isOfficialArtist: input.isOfficialArtist,
+          isTopicChannel: input.isTopicChannel,
+          provider: input.provider,
+        });
+        canonical.title = healedParsed.baseTitle;
+        canonical.normalizedTitle = healedParsed.normalizedTitle;
+        canonical.primaryArtist = healedParsed.primaryArtist;
+        canonical.normalizedArtist = healedParsed.normalizedArtist;
+        canonical.artists = healedParsed.artists;
+        canonical.versionType = healedParsed.versionType;
+        canonical.versionMarkers = healedParsed.versionMarkers;
+        dirty = true;
+      }
     }
     if (dirty) {
       await this.canonicalRepo.save(canonical).catch(() => {});

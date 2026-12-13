@@ -6,7 +6,15 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { promisify } from 'util';
+import { resolveConservativeArtistTitle } from '../../common/title-cleaner';
 import { detectAudioContainerFromFile } from '../../storage/http-range.util';
+import {
+  evaluateSearchTrackMatch,
+  extractDetailedVersionModifiers,
+  isPreviewOnlyTrack,
+  normalizeSearchText,
+  parseSearchQuery,
+} from '../search-relevance.util';
 import { RedisCacheService } from '../cache/redis-cache.service';
 import {
   IMusicProvider,
@@ -191,8 +199,12 @@ export class SoundCloudProvider implements IMusicProvider {
     }
   }
 
+  public isCircuitOpen(): boolean {
+    return Date.now() < this.circuitOpenUntilMs;
+  }
+
   private assertCircuitClosed(): void {
-    if (Date.now() < this.circuitOpenUntilMs) {
+    if (this.isCircuitOpen()) {
       throw new SoundCloudRateLimitError(
         'SoundCloud provider temporarily paused due to rate limiting',
       );
@@ -328,7 +340,7 @@ export class SoundCloudProvider implements IMusicProvider {
     }
 
     const clampedLimit = Math.min(Math.max(limit, 1), 15);
-    const cacheKey = `sc:search:${q.toLowerCase()}:${clampedLimit}`;
+    const cacheKey = `sc:search:v2:${q.toLowerCase()}:${clampedLimit}`;
 
     if (this.cache) {
       try {
@@ -369,12 +381,13 @@ export class SoundCloudProvider implements IMusicProvider {
       const previewFilteredCount = rawItems.length - playableRaw.length;
       const candidates = playableRaw
         .map((item) => this.normalizeTrack(item))
-        .filter((t): t is NormalizedTrack => t !== null);
+        .filter((t): t is NormalizedTrack => t !== null && !isPreviewOnlyTrack(t));
 
-      const normalized = this.rankSearchResults(candidates, q).slice(0, clampedLimit);
+      const relevant = this.filterRelevantSearchResults(candidates, q);
+      const normalized = this.rankSearchResults(relevant, q).slice(0, clampedLimit);
       const status: ProviderSearchStatus = normalized.length > 0 ? 'ok' : 'zero_results';
       this.logger.debug(
-        `[SoundCloudTelemetry] status=${status} ms=${Date.now() - startedAt} raw=${rawItems.length} previewsFiltered=${previewFilteredCount} normalized=${candidates.length} out=${normalized.length} cookies=${this.getCookieStatus()}`,
+        `[SoundCloudTelemetry] status=${status} ms=${Date.now() - startedAt} raw=${rawItems.length} previewsFiltered=${previewFilteredCount} normalized=${candidates.length} relevant=${relevant.length} out=${normalized.length} cookies=${this.getCookieStatus()}`,
       );
       if (this.cache && normalized.length > 0) {
         await this.cache.set(cacheKey, normalized, this.searchCacheTtlSec).catch(() => {});
@@ -416,7 +429,7 @@ export class SoundCloudProvider implements IMusicProvider {
     if (!q) return [];
 
     const clampedLimit = Math.min(Math.max(limit, 1), 15);
-    const cacheKey = `sc:search:${q.toLowerCase()}:${clampedLimit}`;
+    const cacheKey = `sc:search:v2:${q.toLowerCase()}:${clampedLimit}`;
     const existingFlight = this.inFlightSearches.get(cacheKey);
     if (existingFlight) return existingFlight;
 
@@ -428,6 +441,111 @@ export class SoundCloudProvider implements IMusicProvider {
 
     this.inFlightSearches.set(cacheKey, searchPromise);
     return searchPromise;
+  }
+
+  private filterRelevantSearchResults(
+    tracks: NormalizedTrack[],
+    query: string,
+  ): NormalizedTrack[] {
+    if (!Array.isArray(tracks) || tracks.length === 0) return [];
+    const parsedQuery = parseSearchQuery(query);
+    if (!parsedQuery.normalizedQuery) return tracks;
+
+    const queryLower = query.toLowerCase().trim();
+    const queryTokens = parsedQuery.normalizedQuery.split(' ').filter(Boolean);
+    const queryWantsMixOrPodcast =
+      /\b(podcast|episode|interview|audiobook|mix|megamix|dj\s+set|continuous\s+mix|compilation|full\s+album|hour|mashup)\b/i.test(
+        queryLower,
+      );
+
+    const nonMusicOrMixRe =
+      /\b(podcast|episode\s*\d+|ep\.?\s*\d+|interview|audiobook|lecture|sermon|reacts?|reaction|review|tutorial|lesson|how\s+to\s+play|full\s+album|compilation|megamix|continuous\s+mix|dj\s+set|mixed\s+by|live\s+set|yearmix|best\s+of\s+20\d{2}|#\s*shorts?)\b/i;
+
+    const strictDistinctVersions = new Set([
+      'remix',
+      'live',
+      'acoustic',
+      'cover',
+      'slowed',
+      'sped up',
+      'instrumental',
+      'karaoke',
+    ]);
+
+    return tracks.filter((track) => {
+      if (isPreviewOnlyTrack(track)) return false;
+
+      const rawTitle = String(track.title || '').trim();
+      const rawArtist = String(track.artistName || '').trim();
+      if (!rawTitle) return false;
+
+      // Reject podcasts, non-music uploads, and unrelated mixes/compilations unless requested
+      if (!queryWantsMixOrPodcast) {
+        if (nonMusicOrMixRe.test(rawTitle)) {
+          return false;
+        }
+        // Reject very long mixes/podcasts (>15 min) while preserving missing (0ms) and short full songs
+        if (track.durationMs > 15 * 60_000) {
+          return false;
+        }
+      }
+
+      const candMods = extractDetailedVersionModifiers(rawTitle);
+      const evalRes = evaluateSearchTrackMatch(track, query);
+
+      // Strict version safety:
+      // 1. If query specifies a distinct version, reject candidates lacking it.
+      for (const qMod of parsedQuery.queryMods) {
+        if (strictDistinctVersions.has(qMod) && !candMods.has(qMod)) {
+          return false;
+        }
+      }
+
+      // 2. Reject candidates introducing unrequested distinct versions so Remix/Acoustic/Live/Slowed/etc.
+      //    are never treated as interchangeable with Original.
+      for (const cMod of candMods) {
+        if (strictDistinctVersions.has(cMod) && !parsedQuery.queryMods.has(cMod)) {
+          return false;
+        }
+      }
+
+      const normTitle = normalizeSearchText(rawTitle);
+      const normArtist =
+        !rawArtist || rawArtist.toLowerCase() === 'unknown artist'
+          ? ''
+          : normalizeSearchText(rawArtist);
+      const combinedTokens = new Set(
+        `${normTitle} ${normArtist}`.split(' ').filter(Boolean),
+      );
+
+      let matchedQueryTokens = 0;
+      for (const tok of queryTokens) {
+        if (combinedTokens.has(tok)) matchedQueryTokens += 1;
+      }
+
+      // Guard against 1-token accidental matches on multi-word queries
+      if (queryTokens.length >= 2) {
+        if (matchedQueryTokens < 2 && matchedQueryTokens / queryTokens.length < 0.5) {
+          return false;
+        }
+      } else if (queryTokens.length === 1) {
+        if (matchedQueryTokens === 0 && !`${normTitle} ${normArtist}`.includes(queryTokens[0])) {
+          return false;
+        }
+      }
+
+      // Reject explicit wrong-artist uploads and low-confidence Priority 4 matches when artist metadata exists,
+      // while still allowing partial matches by the right artist or tracks missing artist metadata when title is strong.
+      if (normArtist) {
+        if (evalRes.priority === 4 && evalRes.score < 68) {
+          return false;
+        }
+      } else if (evalRes.score < 42) {
+        return false;
+      }
+
+      return true;
+    });
   }
 
   private rankSearchResults(tracks: NormalizedTrack[], query: string): NormalizedTrack[] {
@@ -1072,10 +1190,19 @@ export class SoundCloudProvider implements IMusicProvider {
 
   public normalizeTrack(raw: SoundCloudRawMetadata): NormalizedTrack | null {
     const externalId = extractSoundCloudExternalId(raw);
-    const title = String(raw.track || raw.title || '').trim();
-    if (!externalId || !title) return null;
+    const rawTitle = String(raw.track || raw.title || '').trim();
+    if (!externalId || !rawTitle) return null;
 
-    const artistName = String(raw.artist || raw.uploader || 'Unknown Artist').trim();
+    const explicitArtist = String(raw.artist || '').trim() || undefined;
+    const rawUploader = String(raw.uploader || '').trim() || undefined;
+    const cleaned = resolveConservativeArtistTitle({
+      title: rawTitle,
+      artistName: explicitArtist || rawUploader || 'Unknown Artist',
+      explicitArtist,
+      uploaderName: rawUploader,
+      provider: 'soundcloud',
+    });
+
     const numericDuration = Number(raw.duration);
     const durationMs =
       Number.isFinite(numericDuration) && numericDuration > 0
@@ -1085,22 +1212,30 @@ export class SoundCloudProvider implements IMusicProvider {
       raw.thumbnail ||
       (Array.isArray(raw.thumbnails) && raw.thumbnails[raw.thumbnails.length - 1]?.url) ||
       undefined;
+    const previewOnly = isSoundCloudPreview(raw);
 
     return {
       id: `soundcloud:${externalId}`,
       provider: 'soundcloud',
       externalId,
-      title,
-      artistName,
+      title: cleaned.title,
+      artistName: cleaned.artistName,
+      ...(rawUploader ? { uploaderName: rawUploader } : {}),
+      ...(cleaned.artists.length > 0 ? { artists: cleaned.artists } : {}),
       albumTitle: raw.album || undefined,
       durationMs,
       artworkUrl,
       sourceAttribution: 'SoundCloud',
-      isPlayable: !isSoundCloudPreview(raw),
+      isPlayable: !previewOnly,
       isAvailable: true,
+      isPreviewOnly: previewOnly,
+      metadataAvailable: true,
+      hasFullTrackPlayback: !previewOnly,
+      hasPreviewOnlyPlayback: previewOnly,
+      playbackVerified: false,
       playbackCapabilities: {
-        streamType: 'direct_url',
-        seekable: true,
+        streamType: previewOnly ? 'none' : 'direct_url',
+        seekable: !previewOnly,
       },
     };
   }

@@ -18,10 +18,13 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Repository } from 'typeorm';
-import { AudioService } from '../../audio/audio.service';
+import {
+  AudioService,
+} from '../../audio/audio.service';
 import { AudioSourceDescriptor } from '../../audio/interfaces/audio-stream.interface';
 import { CanonicalCatalogService } from '../../catalog/canonical-catalog.service';
 import { CatalogFullTrackResolverService } from '../../catalog/catalog-full-track-resolver.service';
+import { resolveConservativeArtistTitle } from '../../common/title-cleaner';
 import {
   JamPlaybackStatus,
   RecordingType,
@@ -40,9 +43,17 @@ import {
 } from '../../database/entities';
 import { DeezerProvider } from '../../providers/adapters/deezer.provider';
 import { SoundCloudProvider } from '../../providers/adapters/soundcloud.provider';
-import { ResolvedPlaybackSource } from '../../providers/interfaces/music-provider.interface';
+import {
+  NormalizedTrack,
+  ResolvedPlaybackSource,
+} from '../../providers/interfaces/music-provider.interface';
+import { ProviderHealthService } from '../../providers/provider-health.service';
 import { ProviderManagerService } from '../../providers/provider-manager.service';
-import { selectBestYouTubeMatch } from '../../providers/youtube/youtube-match.util';
+import {
+  extractVersionModifiers,
+  normalizeForMatch,
+  selectBestYouTubeMatch,
+} from '../../providers/youtube/youtube-match.util';
 import { YtdlpRunnerService } from '../../providers/youtube/ytdlp-runner.service';
 import {
   classifyUpstreamPlaybackError,
@@ -242,6 +253,8 @@ export class RoomsPlaybackService {
     private readonly fullTrackResolver?: CatalogFullTrackResolverService,
     @Optional()
     private readonly listeningHistoryService?: ListeningHistoryService,
+    @Optional()
+    private readonly providerHealth?: ProviderHealthService,
   ) {}
 
   private getSourceResolutionTimeoutMs(): number {
@@ -700,10 +713,26 @@ export class RoomsPlaybackService {
         throw new NotFoundException(`Track "${externalId}" not found on provider "${provider}"`);
       }
 
+      const isExternalUserUpload =
+        normalizedProvider === 'youtube' || normalizedProvider === 'soundcloud';
+      const cleanedMeta = isExternalUserUpload
+        ? resolveConservativeArtistTitle({
+            title: metadata.title,
+            artistName: metadata.artistName,
+            uploaderName: (metadata as any).uploaderName ?? metadata.artistName,
+            artists: (metadata as any).artists,
+            isOfficialArtist: Boolean((metadata as any).isOfficialArtist),
+            provider: normalizedProvider,
+          })
+        : null;
+
+      const canonicalTitle = cleanedMeta ? cleanedMeta.title : metadata.title;
+      const canonicalArtist = cleanedMeta ? cleanedMeta.artistName : metadata.artistName;
+
       const createdTrack = await this.trackRepository.save(
         this.trackRepository.create({
-          title: metadata.title,
-          artistName: metadata.artistName,
+          title: canonicalTitle,
+          artistName: canonicalArtist,
           albumTitle: metadata.albumTitle || null,
           durationMs: metadata.durationMs || 0,
           coverUrl: metadata.artworkUrl || null,
@@ -712,16 +741,18 @@ export class RoomsPlaybackService {
         }),
       );
 
-      await this.trackSourceRepository.save(
-        this.trackSourceRepository.create({
-          trackId: createdTrack.id,
-          sourceType: TrackSourceType.External,
-          provider: normalizedProvider,
-          externalId,
-          priority: 1,
-          status: TrackSourceStatus.Active,
-        }),
-      );
+      if (normalizedProvider !== 'deezer') {
+        await this.trackSourceRepository.save(
+          this.trackSourceRepository.create({
+            trackId: createdTrack.id,
+            sourceType: TrackSourceType.External,
+            provider: normalizedProvider,
+            externalId,
+            priority: 1,
+            status: TrackSourceStatus.Active,
+          }),
+        );
+      }
 
       if (this.canonicalCatalog) {
         const mapped = await this.canonicalCatalog
@@ -731,6 +762,9 @@ export class RoomsPlaybackService {
             legacyTrackId: createdTrack.id,
             title: createdTrack.title,
             artistName: createdTrack.artistName || 'Unknown Artist',
+            artists: cleanedMeta?.artists,
+            uploaderName: cleanedMeta?.uploaderName ?? null,
+            isOfficialArtist: Boolean((metadata as any).isOfficialArtist),
             albumTitle: createdTrack.albumTitle,
             durationMs: createdTrack.durationMs,
             artworkUrl: createdTrack.coverUrl,
@@ -1856,11 +1890,12 @@ export class RoomsPlaybackService {
         preResolvedSource,
       );
     } catch (downloadErr: unknown) {
-      // Controlled YouTube fallback ONLY when SoundCloud download fails AND youtubeMode !== 'off'
+      // Controlled bidirectional fallback (soundcloud <-> youtube); never falls back to deezer
       if (
         targetProvider === 'soundcloud' &&
         policy.youtubeMode !== 'off' &&
-        this.providerManager.getProvider('youtube')?.isEnabled()
+        this.providerManager.getProvider('youtube')?.isEnabled() &&
+        !this.providerHealth?.isCircuitOpen('youtube')
       ) {
         const fallbackYt = await this.resolveYouTubeFallbackForTrack(resolvedTrack).catch(() => null);
         if (fallbackYt) {
@@ -1878,6 +1913,37 @@ export class RoomsPlaybackService {
             throw classifyUpstreamPlaybackError(ytErr, {
               trackId: resolvedTrack.id,
               provider: 'youtube',
+            });
+          }
+        } else {
+          throw classifyUpstreamPlaybackError(downloadErr, {
+            trackId: resolvedTrack.id,
+            provider: activeDownloadProvider,
+          });
+        }
+      } else if (
+        targetProvider === 'youtube' &&
+        policy.soundcloudEnabled &&
+        this.providerManager.getProvider('soundcloud')?.isEnabled() &&
+        !this.soundcloudProvider?.isCircuitOpen?.() &&
+        !this.providerHealth?.isCircuitOpen('soundcloud')
+      ) {
+        const fallbackSc = await this.resolveSoundCloudFallbackForTrack(resolvedTrack).catch(() => null);
+        if (fallbackSc) {
+          this.logger.warn(
+            `[DirectPlayFallback] YouTube download failed for "${resolvedTrack.title}"; falling back to SoundCloud (${fallbackSc.externalId})`,
+          );
+          activeDownloadProvider = 'soundcloud';
+          try {
+            downloadedEntry = await executeDownloadAndPromote(
+              'soundcloud',
+              fallbackSc.externalId,
+              fallbackSc.resolvedSource,
+            );
+          } catch (scErr: unknown) {
+            throw classifyUpstreamPlaybackError(scErr, {
+              trackId: resolvedTrack.id,
+              provider: 'soundcloud',
             });
           }
         } else {
@@ -1974,6 +2040,86 @@ export class RoomsPlaybackService {
 
     return {
       externalId: matched.candidate.externalId,
+      resolvedSource: playback,
+    };
+  }
+
+  private async resolveSoundCloudFallbackForTrack(track: Track): Promise<{
+    externalId: string;
+    resolvedSource?: ResolvedPlaybackSource;
+  } | null> {
+    if (
+      this.soundcloudProvider?.isCircuitOpen?.() ||
+      this.providerHealth?.isCircuitOpen('soundcloud')
+    ) {
+      return null;
+    }
+
+    const existingSc = track.sources?.find(
+      (s) =>
+        s.provider === 'soundcloud' &&
+        s.status === TrackSourceStatus.Active &&
+        Boolean(s.externalId),
+    );
+    if (existingSc?.externalId) {
+      const resolved = await this.providerManager
+        .resolvePlayback('soundcloud', existingSc.externalId, { isFallback: true })
+        .catch(() => null);
+      if (resolved?.uri && !resolved.isPreviewOnly) {
+        return { externalId: existingSc.externalId, resolvedSource: resolved };
+      }
+    }
+
+    const scProvider = this.providerManager.getProvider('soundcloud');
+    if (!scProvider || !scProvider.isEnabled()) return null;
+
+    const artist = (track.artistName || '').trim();
+    const title = (track.title || '').trim();
+    const query = `${artist} ${title}`.trim();
+    if (!query || !artist || !title) return null;
+
+    const candidates: NormalizedTrack[] = await scProvider
+      .searchTracks(query, 6)
+      .catch((): NormalizedTrack[] => []);
+    const targetDurationMs = track.durationMs || 0;
+    const normTargetTitle = normalizeForMatch(title);
+    const normTargetArtist = normalizeForMatch(artist);
+    const targetMods = extractVersionModifiers(title);
+
+    const matched = candidates.find((c: NormalizedTrack) => {
+      if (!c || !c.externalId || !c.isPlayable || c.isPreviewOnly || c.hasPreviewOnlyPlayback) {
+        return false;
+      }
+      if (c.durationMs > 0 && c.durationMs < 32_000) return false;
+      if (
+        targetDurationMs > 31_000 &&
+        c.durationMs > 0 &&
+        Math.abs(c.durationMs - targetDurationMs) > 15_000
+      ) {
+        return false;
+      }
+      const candMods = extractVersionModifiers(c.title || '');
+      for (const m of candMods) {
+        if (m !== 'remastered' && !targetMods.has(m)) return false;
+      }
+      for (const m of targetMods) {
+        if (!candMods.has(m)) return false;
+      }
+      const combined = normalizeForMatch(`${c.artistName || ''} ${c.title || ''}`);
+      if (!combined.includes(normTargetArtist)) return false;
+      const candTitleNorm = normalizeForMatch(c.title || '');
+      return candTitleNorm.includes(normTargetTitle) || normTargetTitle.includes(candTitleNorm);
+    });
+
+    if (!matched) return null;
+
+    const playback = await this.providerManager
+      .resolvePlayback('soundcloud', matched.externalId, { isFallback: true })
+      .catch(() => null);
+    if (!playback?.uri || playback.isPreviewOnly) return null;
+
+    return {
+      externalId: matched.externalId,
       resolvedSource: playback,
     };
   }

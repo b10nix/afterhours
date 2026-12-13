@@ -3,6 +3,10 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { ILike, Repository } from 'typeorm';
 import { CanonicalCatalogService } from '../catalog/canonical-catalog.service';
 import {
+  DeezerEnrichmentService,
+  EnrichedCanonicalSnapshot,
+} from '../catalog/deezer-enrichment.service';
+import {
   CatalogAlbumSummaryDto,
   CatalogArtistSummaryDto,
   CatalogDiscoveryService,
@@ -11,6 +15,7 @@ import {
 import {
   Album,
   Artist,
+  CanonicalTrack,
   Playlist,
   Profile,
   Room,
@@ -78,6 +83,7 @@ export class SearchService {
     @Optional() private readonly canonicalCatalog?: CanonicalCatalogService,
     @Optional() private readonly catalogDiscovery?: CatalogDiscoveryService,
     @Optional() private readonly cache?: RedisCacheService,
+    @Optional() private readonly deezerEnrichment?: DeezerEnrichmentService,
   ) {}
 
   public async search(
@@ -126,7 +132,14 @@ export class SearchService {
     const normPattern = `%${normalized}%`;
     const searchMode: 'fast' | 'full' = mode === 'fast' ? 'fast' : 'full';
     const providerFilter: ExternalSearchProviderFilter = provider || 'all';
-    const cacheKey = `search:v1:${normalized}:${category}:${safePage}:${take}:${cleanCont || ''}:${searchMode}:${providerFilter}`;
+    const policy =
+      typeof this.providerManager.getSourcePolicy === 'function'
+        ? await this.providerManager.getSourcePolicy().catch(() => null)
+        : null;
+    const policyFingerprint = policy
+      ? `d${policy.deezerEnabled ? 1 : 0}s${policy.soundcloudEnabled ? 1 : 0}y${policy.youtubeMode}`
+      : 'default';
+    const cacheKey = `search:v1:${normalized}:${category}:${safePage}:${take}:${cleanCont || ''}:${searchMode}:${providerFilter}:${policyFingerprint}`;
 
     if (this.cache) {
       const cached = await this.cache.get<SearchResults>(cacheKey).catch(() => null);
@@ -183,11 +196,14 @@ export class SearchService {
                 take,
               });
 
-          // Exclude unimported/unverified Telegram Vault tracks from user-facing search
+          // Exclude unimported/unverified Telegram Vault tracks and metadata-only Deezer sources from user-facing search
           const localTracks = rawLocalTracks.filter((track) => {
             if (!track.sources || track.sources.length === 0) return true;
             const hasExternal = track.sources.some(
-              (s) => s.sourceType === 'external' && s.status === 'active',
+              (s) =>
+                s.sourceType === 'external' &&
+                s.status === 'active' &&
+                (s.provider || '').toLowerCase() !== 'deezer',
             );
             const hasVerifiedVault = track.sources.some(
               (s) =>
@@ -244,14 +260,35 @@ export class SearchService {
             results.externalTracks =
               !cleanCont && q ? rankSearchTracks(filteredExternal, q) : filteredExternal;
 
+            const normalizedCanonicals: CanonicalTrack[] = [];
             if (this.canonicalCatalog && results.externalTracks.length > 0) {
               await Promise.allSettled(
                 results.externalTracks.map(async (ext) => {
-                  const normalized = await this.canonicalCatalog!.normalizeProviderTrack(ext);
+                  const normalizedTrack = await this.canonicalCatalog!.normalizeProviderTrack(ext);
                   (ext as NormalizedTrack & { canonicalTrackId?: string }).canonicalTrackId =
-                    normalized.canonicalTrack.id;
+                    normalizedTrack.canonicalTrack.id;
+                  normalizedCanonicals.push(normalizedTrack.canonicalTrack);
+                  if (normalizedTrack.canonicalTrack.metadataSource === 'deezer') {
+                    ext.title = normalizedTrack.canonicalTrack.title;
+                    ext.artistName = normalizedTrack.canonicalTrack.primaryArtist;
+                    if (normalizedTrack.canonicalTrack.artists?.length) {
+                      ext.artists = normalizedTrack.canonicalTrack.artists;
+                    }
+                    if (normalizedTrack.canonicalTrack.albumTitle) {
+                      ext.albumTitle = normalizedTrack.canonicalTrack.albumTitle;
+                    }
+                    if (normalizedTrack.canonicalTrack.artworkUrl) {
+                      ext.artworkUrl = normalizedTrack.canonicalTrack.artworkUrl;
+                    }
+                    if (normalizedTrack.canonicalTrack.isrc) {
+                      ext.isrc = normalizedTrack.canonicalTrack.isrc;
+                    }
+                  }
                 }),
               );
+            }
+            if (this.deezerEnrichment && normalizedCanonicals.length > 0) {
+              this.deezerEnrichment.enqueueTracks(normalizedCanonicals);
             }
           } catch (err: unknown) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -413,5 +450,10 @@ export class SearchService {
     if (!cleanId) return [];
     if (typeof this.providerManager.getRelatedTracks !== 'function') return [];
     return this.providerManager.getRelatedTracks('youtube', cleanId, Math.min(Math.max(limit, 1), 25));
+  }
+
+  public async getEnrichmentSnapshots(ids: string[]): Promise<EnrichedCanonicalSnapshot[]> {
+    if (!this.deezerEnrichment) return [];
+    return this.deezerEnrichment.getEnrichedSnapshots(ids);
   }
 }

@@ -35,6 +35,7 @@ import { MusicBrainzProvider } from './adapters/musicbrainz.provider';
 import { SoundCloudProvider, SoundCloudRateLimitError } from './adapters/soundcloud.provider';
 import { YouTubeProvider } from './adapters/youtube.provider';
 import { RedisCacheService } from './cache/redis-cache.service';
+import { ProviderHealthService } from './provider-health.service';
 import {
   evaluateSearchTrackMatch,
   isPreviewOnlyTrack,
@@ -91,6 +92,7 @@ export class ProviderManagerService {
     @Optional() private readonly operationalSwitches?: OperationalSwitchesService,
     @Optional() private readonly musicSourceConfig?: MusicSourceConfigService,
     @Optional() private readonly deezerProvider?: DeezerProvider,
+    @Optional() private readonly providerHealth?: ProviderHealthService,
   ) {
     this.registerProvider(this.audiusProvider);
     this.registerProvider(this.musicBrainzProvider);
@@ -264,13 +266,34 @@ export class ProviderManagerService {
       return this.youtubeProvider.searchDiscovery(q, limit, continuation);
     }
 
-    const isFastMode = options?.mode === 'fast';
+    // Deezer is strictly background metadata enrichment — never returned as standalone search tracks.
+    if (providerFilter === 'deezer') {
+      return {
+        tracks: [],
+        playlists: [],
+        providerTelemetry: [
+          {
+            provider: 'deezer',
+            enabled: Boolean(
+              policy.deezerEnabled && this.deezerProvider && this.deezerProvider.isEnabled(),
+            ),
+            status: 'disabled',
+            durationMs: 0,
+            rawCount: 0,
+            normalizedCount: 0,
+            deduplicatedCount: 0,
+            finalCount: 0,
+            omittedReason: 'metadata_only_enrichment',
+          },
+        ],
+      };
+    }
+
+    // Fast & full discovery both run SoundCloud and YouTube concurrently; Deezer enriches in background.
     const shouldRunSc =
-      (providerFilter === 'all' && !isFastMode) || providerFilter === 'soundcloud';
-    const shouldRunDz =
-      providerFilter === 'all' || providerFilter === 'deezer';
+      providerFilter === 'all' || providerFilter === 'soundcloud';
     const shouldRunYt =
-      (providerFilter === 'all' && !isFastMode) || providerFilter === 'youtube';
+      providerFilter === 'all' || providerFilter === 'youtube';
 
     const sanitizeReason = (raw: unknown): string =>
       String(raw || 'unknown error')
@@ -353,6 +376,11 @@ export class ProviderManagerService {
         const normalizedCount = result.normalizedCount ?? result.tracks.length;
         const status: ProviderSearchStatus =
           result.status ?? (result.tracks.length > 0 ? 'ok' : 'zero_results');
+        if (status === 'ok' || status === 'zero_results') {
+          this.providerHealth?.recordSearchSuccess(providerName, durationMs);
+        } else {
+          this.providerHealth?.recordSearchFailure(providerName, durationMs, status);
+        }
         return {
           data: result,
           telemetry: {
@@ -371,6 +399,7 @@ export class ProviderManagerService {
         if (timer) clearTimeout(timer);
         const durationMs = Date.now() - startedAt;
         const { status, reason } = classifyError(err);
+        this.providerHealth?.recordSearchFailure(providerName, durationMs, status);
         return {
           data: emptyFallback,
           telemetry: {
@@ -394,12 +423,6 @@ export class ProviderManagerService {
         this.soundcloudProvider &&
         this.soundcloudProvider.isEnabled(),
     );
-    const dzEnabled = Boolean(
-      shouldRunDz &&
-        policy.deezerEnabled &&
-        this.deezerProvider &&
-        this.deezerProvider.isEnabled(),
-    );
     const ytEnabled = Boolean(
       shouldRunYt &&
         policy.youtubeMode === 'on' &&
@@ -411,10 +434,9 @@ export class ProviderManagerService {
       15000,
       Math.max(8000, this.soundcloudProvider?.getSearchTimeoutMs?.() ?? 12000),
     );
-    const dzLimit = Math.min(Math.max(1, limit), 15);
     const scLimit = Math.min(Math.max(1, limit), 15);
 
-    const [scOutcome, dzOutcome, ytOutcome] = await Promise.all([
+    const [scOutcome, ytOutcome] = await Promise.all([
       shouldRunSc
         ? runTimedSearch(
             'soundcloud',
@@ -426,19 +448,6 @@ export class ProviderManagerService {
                 return this.soundcloudProvider!.searchTracksWithTelemetry(q, scLimit);
               }
               const tracks = await this.soundcloudProvider!.searchTracks(q, scLimit);
-              return { tracks };
-            },
-            { tracks: [] },
-          )
-        : Promise.resolve(null),
-      shouldRunDz
-        ? runTimedSearch(
-            'deezer',
-            dzEnabled,
-            5000,
-            !policy.deezerEnabled ? 'disabled_by_policy' : 'provider_disabled',
-            async () => {
-              const tracks = await this.deezerProvider!.searchTracks(q, dzLimit);
               return { tracks };
             },
             { tracks: [] },
@@ -463,8 +472,6 @@ export class ProviderManagerService {
         ...t,
         sourceProviders: t.sourceProviders?.length ? t.sourceProviders : [t.provider],
       }));
-    const dzAll = dzOutcome?.data.tracks ?? [];
-    const dzTracksRaw = dzAll.filter((t) => !isPreviewOnlyTrack(t));
     const ytRaw = ytOutcome?.data ?? {
       tracks: [],
       playlists: [],
@@ -512,19 +519,17 @@ export class ProviderManagerService {
       return merged;
     };
 
-    const primaryPlusDz = mergeWithDedup(scTracks, dzTracksRaw);
-    const mergedAll = mergeWithDedup(primaryPlusDz, ytDiscovery.tracks);
+    const mergedAll = mergeWithDedup(scTracks, ytDiscovery.tracks);
     const rankedAll = q ? rankSearchTracks(mergedAll, q) : mergedAll;
     const finalTracks = rankedAll.slice(0, limit);
 
     const playableCountByProvider: Record<string, number> = {
       soundcloud: scTracks.length,
-      deezer: dzTracksRaw.length,
       youtube: ytDiscovery.tracks.length,
     };
 
     const providerTelemetry: ProviderSearchTelemetry[] = [];
-    for (const outcome of [scOutcome, dzOutcome, ytOutcome]) {
+    for (const outcome of [scOutcome, ytOutcome]) {
       if (!outcome) continue;
       const tel = { ...outcome.telemetry };
       const playableCount = playableCountByProvider[tel.provider] ?? tel.normalizedCount;
@@ -733,15 +738,31 @@ export class ProviderManagerService {
     }
 
     const resolutionPromise = (async () => {
+      const startedAt = Date.now();
       try {
         const resolved = await provider.resolvePlayback(externalId);
         if (!resolved || !resolved.uri) {
+          this.providerHealth?.recordPlaybackFailure(
+            cleanProviderId,
+            Date.now() - startedAt,
+            'no_playable_source',
+          );
           throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
             code: 'NO_PLAYABLE_SOURCE',
             message: `Failed to resolve playable media source for track "${externalId}" from provider "${provider.name}"`,
             retryable: true,
             provider: cleanProviderId,
           });
+        }
+
+        if (resolved.isPreviewOnly) {
+          this.providerHealth?.recordPlaybackFailure(
+            cleanProviderId,
+            Date.now() - startedAt,
+            'preview_only',
+          );
+        } else {
+          this.providerHealth?.recordPlaybackSuccess(cleanProviderId, Date.now() - startedAt);
         }
 
         // Cache full-track resolved stream URL with safe, bounded TTL (never cache preview-only results)
@@ -763,6 +784,15 @@ export class ProviderManagerService {
 
         return resolved;
       } catch (err: unknown) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const category = /429|rate.?limit/i.test(errMsg)
+          ? 'rate_limited'
+          : /preview/i.test(errMsg)
+            ? 'preview_only'
+            : /timeout/i.test(errMsg)
+              ? 'timeout'
+              : 'error';
+        this.providerHealth?.recordPlaybackFailure(cleanProviderId, Date.now() - startedAt, category);
         if (err instanceof HttpException) {
           throw err;
         }
@@ -777,8 +807,9 @@ export class ProviderManagerService {
   }
 
   /**
-   * Resolves playback for an external track, automatically falling back from SoundCloud
-   * to YouTube when SoundCloud is preview-only, unavailable, or extraction fails.
+   * Resolves playback for an external track with conservative bidirectional fallback:
+   * - soundcloud <-> youtube (only when target provider is enabled by policy & healthy)
+   * - Never falls back to Deezer (strictly metadata-only).
    */
   public async resolvePlaybackWithFallback(
     providerId: string,
@@ -801,73 +832,217 @@ export class ProviderManagerService {
       };
     } catch (err: unknown) {
       const policy = await this.getSourcePolicy();
-      if (cleanProvider === 'soundcloud' && !policy.soundcloudEnabled) {
-        throw err;
-      }
-      if (
-        cleanProvider !== 'soundcloud' ||
-        policy.youtubeMode === 'off' ||
-        !this.youtubeProvider ||
-        !this.youtubeProvider.isEnabled()
-      ) {
-        throw err;
-      }
 
-      const msg = err instanceof Error ? err.message : String(err);
-      this.logger.warn(
-        `SoundCloud resolution failed for "${externalId}" (${msg}); attempting YouTube fallback`,
-      );
+      if (cleanProvider === 'deezer') {
+        throw err;
+      }
 
       let title = (trackMeta?.title || '').trim();
       let artistName = (trackMeta?.artistName || '').trim();
       let durationMs = trackMeta?.durationMs || 0;
 
-      if (!title || !artistName) {
-        const details = await this.soundcloudProvider?.getTrackDetails(externalId).catch(() => null);
-        if (details) {
-          title = title || details.title;
-          artistName = artistName || details.artistName;
-          durationMs = durationMs || details.durationMs;
+      if (cleanProvider === 'soundcloud') {
+        if (!policy.soundcloudEnabled) {
+          throw err;
+        }
+        if (
+          policy.youtubeMode === 'off' ||
+          !this.youtubeProvider ||
+          !this.youtubeProvider.isEnabled() ||
+          this.providerHealth?.isCircuitOpen('youtube')
+        ) {
+          throw err;
+        }
+
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logger.warn(
+          `SoundCloud resolution failed for "${externalId}" (${msg}); attempting YouTube fallback`,
+        );
+
+        if (!title || !artistName) {
+          const details = await this.soundcloudProvider?.getTrackDetails(externalId).catch(() => null);
+          if (details) {
+            title = title || details.title;
+            artistName = artistName || details.artistName;
+            durationMs = durationMs || details.durationMs;
+          }
+        }
+
+        if (!title || !artistName) {
+          throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+            code: 'NO_PLAYABLE_SOURCE',
+            message:
+              'SoundCloud track is preview-only or unavailable, and insufficient metadata exists for YouTube fallback.',
+            retryable: false,
+            provider: cleanProvider,
+          });
+        }
+
+        const ytCandidates = await this.youtubeProvider.searchTracks(`${artistName} ${title}`, 8);
+        const filteredByDuration =
+          durationMs > 31_000
+            ? ytCandidates.filter(
+                (c) => !c.durationMs || Math.abs(c.durationMs - durationMs) <= 25_000,
+              )
+            : ytCandidates;
+
+        const match = selectBestYouTubeMatch(artistName, title, filteredByDuration);
+        if (!match) {
+          throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+            code: 'NO_PLAYABLE_SOURCE',
+            message: `SoundCloud track "${title}" is unavailable/preview-only and no reliable YouTube match was found.`,
+            retryable: false,
+            provider: cleanProvider,
+          });
+        }
+
+        const ytResolved = await this.resolvePlayback('youtube', match.candidate.externalId, {
+          isFallback: true,
+        });
+        if (ytResolved.isPreviewOnly === true) {
+          throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+            code: 'NO_PLAYABLE_SOURCE',
+            message: `Track "${title}" only resolved a preview snippet and has no full-length playable source.`,
+            retryable: false,
+            provider: cleanProvider,
+          });
+        }
+        return {
+          actualProvider: 'youtube',
+          actualExternalId: match.candidate.externalId,
+          resolved: ytResolved,
+          fellBack: true,
+        };
+      }
+
+      if (cleanProvider === 'youtube') {
+        if (policy.youtubeMode === 'off') {
+          throw err;
+        }
+        if (
+          !policy.soundcloudEnabled ||
+          !this.soundcloudProvider ||
+          !this.soundcloudProvider.isEnabled() ||
+          this.soundcloudProvider.isCircuitOpen?.() ||
+          this.providerHealth?.isCircuitOpen('soundcloud')
+        ) {
+          throw err;
+        }
+
+        const msg = err instanceof Error ? err.message : String(err);
+        this.logger.warn(
+          `YouTube resolution failed for "${externalId}" (${msg}); attempting SoundCloud fallback`,
+        );
+
+        if (!title || !artistName) {
+          const details = await this.youtubeProvider?.getTrackDetails(externalId).catch(() => null);
+          if (details) {
+            title = title || details.title;
+            artistName = artistName || details.artistName;
+            durationMs = durationMs || details.durationMs;
+          }
+        }
+
+        if (!title || !artistName) {
+          throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+            code: 'NO_PLAYABLE_SOURCE',
+            message:
+              'YouTube track is unavailable, and insufficient metadata exists for SoundCloud fallback.',
+            retryable: false,
+            provider: cleanProvider,
+          });
+        }
+
+        const scCandidates = await this.soundcloudProvider.searchTracks(`${artistName} ${title}`, 8);
+        const match = this.selectConservativeSoundCloudFallback(
+          artistName,
+          title,
+          durationMs,
+          scCandidates,
+        );
+        if (!match) {
+          throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+            code: 'NO_PLAYABLE_SOURCE',
+            message: `YouTube track "${title}" failed to resolve and no reliable SoundCloud match was found.`,
+            retryable: false,
+            provider: cleanProvider,
+          });
+        }
+
+        const scResolved = await this.resolvePlayback('soundcloud', match.externalId, {
+          isFallback: true,
+        });
+        if (scResolved.isPreviewOnly === true) {
+          throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+            code: 'NO_PLAYABLE_SOURCE',
+            message: `Track "${title}" only resolved a preview snippet on SoundCloud and has no full-length playable source.`,
+            retryable: false,
+            provider: cleanProvider,
+          });
+        }
+
+        return {
+          actualProvider: 'soundcloud',
+          actualExternalId: match.externalId,
+          resolved: scResolved,
+          fellBack: true,
+        };
+      }
+
+      throw err;
+    }
+  }
+
+  private selectConservativeSoundCloudFallback(
+    artistName: string,
+    title: string,
+    durationMs: number,
+    candidates: NormalizedTrack[],
+  ): NormalizedTrack | null {
+    if (!Array.isArray(candidates) || candidates.length === 0) return null;
+    const normTargetTitle = normalizeForMatch(title);
+    const normTargetArtist = normalizeForMatch(artistName);
+    if (!normTargetTitle || !normTargetArtist) return null;
+    const targetMods = extractVersionModifiers(title);
+
+    const eligible: NormalizedTrack[] = [];
+    for (const c of candidates) {
+      if (!c || !c.externalId || !c.isPlayable || isPreviewOnlyTrack(c)) continue;
+      if (c.durationMs > 0 && c.durationMs < 32_000) continue;
+      if (durationMs > 31_000 && c.durationMs > 0 && Math.abs(c.durationMs - durationMs) > 15_000) {
+        continue;
+      }
+
+      const candMods = extractVersionModifiers(c.title || '');
+      let modMismatch = false;
+      for (const m of candMods) {
+        if (m === 'remastered') continue;
+        if (!targetMods.has(m)) {
+          modMismatch = true;
+          break;
         }
       }
-
-      if (!title || !artistName) {
-        throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
-          code: 'NO_PLAYABLE_SOURCE',
-          message:
-            'SoundCloud track is preview-only or unavailable, and insufficient metadata exists for YouTube fallback.',
-          retryable: false,
-          provider: cleanProvider,
-        });
+      if (!modMismatch) {
+        for (const m of targetMods) {
+          if (!candMods.has(m)) {
+            modMismatch = true;
+            break;
+          }
+        }
       }
+      if (modMismatch) continue;
 
-      const ytCandidates = await this.youtubeProvider.searchTracks(`${artistName} ${title}`, 8);
-      const filteredByDuration =
-        durationMs > 31_000
-          ? ytCandidates.filter(
-              (c) => !c.durationMs || Math.abs(c.durationMs - durationMs) <= 25_000,
-            )
-          : ytCandidates;
-
-      const match = selectBestYouTubeMatch(artistName, title, filteredByDuration);
-      if (!match) {
-        throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
-          code: 'NO_PLAYABLE_SOURCE',
-          message: `SoundCloud track "${title}" is unavailable/preview-only and no reliable YouTube match was found.`,
-          retryable: false,
-          provider: cleanProvider,
-        });
+      const combinedNorm = normalizeForMatch(`${c.artistName || ''} ${c.title || ''}`);
+      if (!combinedNorm.includes(normTargetArtist)) continue;
+      const candTitleNorm = normalizeForMatch(c.title || '');
+      if (!candTitleNorm.includes(normTargetTitle) && !normTargetTitle.includes(candTitleNorm)) {
+        continue;
       }
-
-      const ytResolved = await this.resolvePlayback('youtube', match.candidate.externalId, {
-        isFallback: true,
-      });
-      return {
-        actualProvider: 'youtube',
-        actualExternalId: match.candidate.externalId,
-        resolved: ytResolved,
-        fellBack: true,
-      };
+      eligible.push(c);
     }
+
+    if (eligible.length === 0) return null;
+    const ranked = rankSearchTracks(eligible, `${artistName} ${title}`);
+    return ranked[0] ?? eligible[0];
   }
 }

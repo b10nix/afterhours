@@ -78,4 +78,27 @@ export class SearchController {
     );
     return { tracks };
   }
+
+  @Get('enrichment')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Retrieve background-enriched canonical metadata snapshots' })
+  @ApiQuery({
+    name: 'ids',
+    required: true,
+    type: String,
+    description: 'Comma-separated canonicalTrackId list',
+  })
+  @ApiResponse({ status: 200, description: 'Enriched canonical metadata snapshots' })
+  public async getEnrichment(@Query('ids') ids?: string) {
+    const parsedIds = String(ids || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 30);
+    if (parsedIds.length === 0) {
+      return { tracks: [] };
+    }
+    const tracks = await this.searchService.getEnrichmentSnapshots(parsedIds);
+    return { tracks };
+  }
 }

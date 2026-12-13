@@ -14,19 +14,21 @@ import {
   Music,
   Play,
   Pause,
-  Plus,
   Loader2,
   Sparkles,
   BadgeCheck,
   Info,
-  Check,
   MoreHorizontal,
   AlertTriangle,
 } from 'lucide-react';
-import { searchApi, SearchCategoryParam, SearchProviderFilter } from '../api/search.api';
+import {
+  EnrichedCanonicalSnapshotDto,
+  searchApi,
+  SearchCategoryParam,
+  SearchProviderFilter,
+} from '../api/search.api';
 import { catalogApi } from '../api/catalog.api';
 import { playbackService, PlayableTrack } from '../services/playback.service';
-import { useFavoritesStore } from '../stores/favorites.store';
 import { usePlayerStore } from '../stores/player.store';
 import {
   AlbumDto,
@@ -37,7 +39,7 @@ import {
   TrackDto,
 } from '../types/api.types';
 import { useUiStore } from '../stores/ui.store';
-import { normalizeTrackMetadata } from '../utils/title-cleaner';
+import { formatOptionalDuration, normalizeTrackMetadata } from '../utils/title-cleaner';
 import {
   evaluateClientTrackMatch,
   isPreviewOnlyClientTrack,
@@ -56,13 +58,6 @@ const SEARCH_TABS: Array<{ id: SearchTab; label: string }> = [
   { id: 'albums', label: 'Albums' },
   { id: 'artists', label: 'Artists' },
 ];
-
-function formatDuration(ms: number): string {
-  const totalSec = Math.floor(ms / 1000);
-  const min = Math.floor(totalSec / 60);
-  const sec = totalSec % 60;
-  return `${min}:${sec.toString().padStart(2, '0')}`;
-}
 
 function formatAlbumTypeLabel(albumType?: string | null): string | null {
   if (!albumType || albumType === 'unknown') return null;
@@ -206,6 +201,64 @@ function mergeProgressiveSearchResults(
   };
 }
 
+function mergeEnrichedSnapshotsInPlace(
+  prev: CatalogSearchResultDto,
+  snapshots: EnrichedCanonicalSnapshotDto[],
+): CatalogSearchResultDto {
+  if (!snapshots.length || !prev.externalTracks?.length) return prev;
+  const byCanonicalId = new Map(snapshots.map((s) => [s.canonicalTrackId, s] as const));
+  let changed = false;
+
+  const updatedExternal = prev.externalTracks.map((track) => {
+    if (!track.canonicalTrackId) return track;
+    const snap = byCanonicalId.get(track.canonicalTrackId);
+    if (!snap) return track;
+
+    const isVerifiedUpgrade = snap.metadataSource === 'deezer';
+    const nextTitle = isVerifiedUpgrade && snap.title ? snap.title : track.title;
+    const nextArtist = isVerifiedUpgrade && snap.artistName ? snap.artistName : track.artistName;
+    const nextAlbum =
+      (isVerifiedUpgrade ? snap.albumTitle : track.albumTitle || snap.albumTitle) ??
+      track.albumTitle;
+    const nextArtwork =
+      (isVerifiedUpgrade && snap.artworkUrl
+        ? snap.artworkUrl
+        : track.artworkUrl || snap.artworkUrl) ?? track.artworkUrl;
+    const nextRelease = snap.releaseDate || track.releaseDate;
+    const nextSource = snap.metadataSource ?? track.metadataSource;
+    const nextConfidence = snap.metadataConfidence ?? track.metadataConfidence;
+
+    if (
+      nextTitle === track.title &&
+      nextArtist === track.artistName &&
+      nextAlbum === track.albumTitle &&
+      nextArtwork === track.artworkUrl &&
+      nextRelease === track.releaseDate &&
+      nextSource === track.metadataSource
+    ) {
+      return track;
+    }
+
+    changed = true;
+    return {
+      ...track,
+      title: nextTitle,
+      artistName: nextArtist,
+      albumTitle: nextAlbum,
+      artworkUrl: nextArtwork,
+      releaseDate: nextRelease,
+      metadataSource: nextSource,
+      metadataConfidence: nextConfidence,
+    };
+  });
+
+  if (!changed) return prev;
+  return {
+    ...prev,
+    externalTracks: updatedExternal,
+  };
+}
+
 export const SearchPage: FC<SearchPageProps> = ({
   initialQuery,
   initialTab,
@@ -216,8 +269,6 @@ export const SearchPage: FC<SearchPageProps> = ({
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { addToast } = useUiStore();
-  const isFavorite = useFavoritesStore((s) => s.isFavorite);
-  const toggleFavorite = useFavoritesStore((s) => s.toggleFavorite);
   const [menuTrack, setMenuTrack] = useState<PlayableTrack | null>(null);
   const activeTrack = usePlayerStore((s) => s.currentTrack);
   const playbackState = usePlayerStore((s) => s.playbackState);
@@ -309,6 +360,7 @@ export const SearchPage: FC<SearchPageProps> = ({
     const requestId = ++searchSeqRef.current;
     const categoryParam: SearchCategoryParam = activeTab === 'songs' ? 'songs' : activeTab;
     const controller = new AbortController();
+    const hydrationTimers: Array<ReturnType<typeof setTimeout>> = [];
 
     const timer = setTimeout(() => {
       setIsLoading(true);
@@ -329,10 +381,43 @@ export const SearchPage: FC<SearchPageProps> = ({
           providerTelemetry: [],
         });
 
-        const slices: SearchProviderFilter[] = ['local', 'deezer', 'soundcloud', 'youtube'];
+        const slices: SearchProviderFilter[] = ['local', 'youtube', 'soundcloud'];
         let remaining = slices.length;
         let successCount = 0;
         let firstErrorMsg: string | null = null;
+        const pendingHydrationIds = new Set<string>();
+        let hydrationScheduled = false;
+
+        const scheduleEnrichmentHydration = (delayMs: number, pass: number) => {
+          if (typeof searchApi.getEnrichment !== 'function') return;
+          const hTimer = setTimeout(() => {
+            if (requestId !== searchSeqRef.current || controller.signal.aborted) return;
+            const targetIds = Array.from(pendingHydrationIds);
+            if (targetIds.length === 0) return;
+
+            searchApi
+              .getEnrichment(targetIds, controller.signal)
+              .then((res) => {
+                if (requestId !== searchSeqRef.current || controller.signal.aborted) return;
+                const snaps = res?.tracks || [];
+                if (snaps.length > 0) {
+                  setResults((prev) => mergeEnrichedSnapshotsInPlace(prev, snaps));
+                  for (const snap of snaps) {
+                    if (snap.metadataSource === 'deezer') {
+                      pendingHydrationIds.delete(snap.canonicalTrackId);
+                    }
+                  }
+                }
+                if (pass === 1 && pendingHydrationIds.size > 0) {
+                  scheduleEnrichmentHydration(1300, 2);
+                }
+              })
+              .catch(() => {
+                // Non-fatal background hydration miss
+              });
+          }, delayMs);
+          hydrationTimers.push(hTimer);
+        };
 
         slices.forEach((providerSlice) => {
           searchApi
@@ -343,13 +428,22 @@ export const SearchPage: FC<SearchPageProps> = ({
               categoryParam,
               1,
               controller.signal,
-              providerSlice === 'deezer' || providerSlice === 'local' ? 'fast' : 'full',
+              'fast',
               providerSlice,
             )
             .then((sliceRes) => {
               if (requestId !== searchSeqRef.current) return;
               successCount += 1;
               setResults((prev) => mergeProgressiveSearchResults(prev, sliceRes, trimmed));
+              for (const ext of sliceRes.externalTracks || []) {
+                if (ext.canonicalTrackId && ext.metadataSource !== 'deezer') {
+                  pendingHydrationIds.add(ext.canonicalTrackId);
+                }
+              }
+              if (pendingHydrationIds.size > 0 && !hydrationScheduled) {
+                hydrationScheduled = true;
+                scheduleEnrichmentHydration(900, 1);
+              }
               const hasSliceItems =
                 (sliceRes.tracks?.length || 0) +
                   (sliceRes.externalTracks?.length || 0) +
@@ -402,6 +496,7 @@ export const SearchPage: FC<SearchPageProps> = ({
 
     return () => {
       clearTimeout(timer);
+      hydrationTimers.forEach((id) => clearTimeout(id));
       controller.abort();
     };
   }, [query, activeTab, retryCounter]);
@@ -804,20 +899,21 @@ export const SearchPage: FC<SearchPageProps> = ({
             <span>{hasQuery ? 'Library Songs' : 'Featured Tracks'}</span>
           </h2>
 
-          <div className="divide-y" style={{ borderColor: 'var(--border-default)' }}>
+          <div className="min-w-0">
             {tracks.map((track) => {
               const isCurrent = activeTrack?.id === track.id || activeTrack?.trackId === track.id;
               const isLoadingThis = isCurrent && (playbackState === 'loading' || playbackState === 'buffering');
               const isPlayingThis = isCurrent && playbackState === 'playing';
+              const durationText = formatOptionalDuration(track.durationMs);
 
               return (
                 <div
                   key={track.id}
                   onClick={() => handlePlayTrack(track)}
-                  className="group flex items-center justify-between px-2 py-2.5 rounded-xl transition-colors gap-3 cursor-pointer"
+                  className="group flex items-center justify-between px-4 py-2.5 border-b transition-colors gap-3 cursor-pointer hover:bg-[var(--bg-elevated)]"
                   style={{
-                    backgroundColor: isCurrent ? 'var(--bg-active)' : 'transparent',
-                    borderColor: 'var(--border-default)',
+                    backgroundColor: isCurrent ? 'var(--bg-active)' : undefined,
+                    borderColor: 'var(--border-subtle)',
                   }}
                 >
                   <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -825,7 +921,6 @@ export const SearchPage: FC<SearchPageProps> = ({
                       className="relative w-11 h-11 aspect-square rounded-lg overflow-hidden shrink-0 flex items-center justify-center"
                       style={{
                         backgroundColor: 'var(--bg-elevated)',
-                        border: '1px solid var(--border-default)',
                       }}
                     >
                       {track.coverUrl ? (
@@ -855,12 +950,12 @@ export const SearchPage: FC<SearchPageProps> = ({
 
                     <div className="min-w-0 flex-1">
                       <h4
-                        className="text-sm font-semibold truncate"
+                        className="text-[14px] font-medium font-sans truncate leading-snug"
                         style={{ color: isCurrent ? 'var(--accent)' : 'var(--text-primary)' }}
                       >
                         {track.title}
                       </h4>
-                      <p className="text-xs truncate mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                      <p className="text-[12px] truncate leading-snug" style={{ color: 'var(--text-secondary)' }}>
                         {track.artistId ? (
                           <Link
                             to={`/artist/${track.artistId}`}
@@ -892,33 +987,13 @@ export const SearchPage: FC<SearchPageProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <LyricsAvailabilityBadge format={track.lyricsFormat} compact />
-                    <span className="text-xs font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                      {formatDuration(track.durationMs)}
-                    </span>
-                    <button
-                      type="button"
-                      data-testid="track-quick-save-btn"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        const saved = toggleFavorite(track.id);
-                        addToast({
-                          type: 'success',
-                          message: saved ? `Saved "${track.title}"` : `Removed "${track.title}" from Favorites`,
-                        });
-                      }}
-                      className="w-7 h-7 rounded-full flex items-center justify-center transition-all"
-                      style={
-                        isFavorite(track.id)
-                          ? { backgroundColor: 'var(--jam-indicator)', color: '#FFFFFF', border: '1.25px solid var(--jam-indicator)' }
-                          : { color: 'var(--text-secondary)', border: '1.25px solid var(--border-default)' }
-                      }
-                      title={isFavorite(track.id) ? 'Saved' : 'Quick Save'}
-                      aria-label={`Save ${track.title}`}
-                    >
-                      {isFavorite(track.id) ? <Check className="w-3.5 h-3.5 stroke-[2.5px]" /> : <Plus className="w-3.5 h-3.5" />}
-                    </button>
+                    {durationText && (
+                      <span className="text-[11px] font-mono tabular-nums shrink-0" style={{ color: 'var(--text-muted)' }}>
+                        {durationText}
+                      </span>
+                    )}
                     <button
                       type="button"
                       data-testid="track-menu-btn"
@@ -926,7 +1001,7 @@ export const SearchPage: FC<SearchPageProps> = ({
                         e.stopPropagation();
                         setMenuTrack(track);
                       }}
-                      className="w-7 h-7 rounded-full flex items-center justify-center transition-colors hover:bg-[var(--bg-active)]"
+                      className="min-w-[44px] min-h-[44px] -mr-2 rounded-full flex items-center justify-center transition-colors hover:bg-[var(--bg-active)]"
                       style={{ color: 'var(--text-secondary)' }}
                       title="Track options"
                       aria-label={`More actions for ${track.title}`}
@@ -951,7 +1026,7 @@ export const SearchPage: FC<SearchPageProps> = ({
             Songs
           </h2>
 
-          <div className="divide-y" style={{ borderColor: 'var(--border-default)' }}>
+          <div className="min-w-0">
             {externalTracks.map((ext) => {
               const normalized = normalizeTrackMetadata(ext.title, ext.artistName);
               const isCurrentExt =
@@ -961,17 +1036,18 @@ export const SearchPage: FC<SearchPageProps> = ({
                 (activeTrack?.title === ext.title && activeTrack?.artist === ext.artistName);
               const isLoadingExt = isCurrentExt && (playbackState === 'loading' || playbackState === 'buffering');
               const isPlayingExt = isCurrentExt && playbackState === 'playing';
+              const durationText = formatOptionalDuration(ext.durationMs);
 
               return (
                 <div
                   key={ext.id}
                   onClick={() => ext.isPlayable && handlePlayExternalTrack(ext)}
-                  className={`group flex items-center justify-between px-2 py-2.5 rounded-xl transition-colors gap-3 ${
-                    ext.isPlayable ? 'cursor-pointer' : 'opacity-60'
+                  className={`group flex items-center justify-between px-4 py-2.5 border-b transition-colors gap-3 ${
+                    ext.isPlayable ? 'cursor-pointer hover:bg-[var(--bg-elevated)]' : 'opacity-60'
                   }`}
                   style={{
-                    backgroundColor: isCurrentExt ? 'var(--bg-active)' : 'transparent',
-                    borderColor: 'var(--border-default)',
+                    backgroundColor: isCurrentExt ? 'var(--bg-active)' : undefined,
+                    borderColor: 'var(--border-subtle)',
                   }}
                 >
                   <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -979,7 +1055,6 @@ export const SearchPage: FC<SearchPageProps> = ({
                       className="relative w-11 h-11 aspect-square rounded-lg overflow-hidden shrink-0 flex items-center justify-center"
                       style={{
                         backgroundColor: 'var(--bg-elevated)',
-                        border: '1px solid var(--border-default)',
                       }}
                     >
                       {ext.artworkUrl ? (
@@ -1010,7 +1085,7 @@ export const SearchPage: FC<SearchPageProps> = ({
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <h4
-                          className="text-sm font-semibold truncate"
+                          className="text-[14px] font-medium font-sans truncate leading-snug"
                           style={{ color: isCurrentExt ? 'var(--accent)' : 'var(--text-primary)' }}
                         >
                           {normalized.title}
@@ -1044,34 +1119,14 @@ export const SearchPage: FC<SearchPageProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     {ext.isPlayable ? (
                       <>
-                        <span className="text-xs font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                          {formatDuration(ext.durationMs)}
-                        </span>
-                        <button
-                          type="button"
-                          data-testid="track-quick-save-btn"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            const saved = toggleFavorite(ext.id);
-                            addToast({
-                              type: 'success',
-                              message: saved ? `Saved "${normalized.title}"` : `Removed "${normalized.title}" from Favorites`,
-                            });
-                          }}
-                          className="w-7 h-7 rounded-full flex items-center justify-center transition-all"
-                          style={
-                            isFavorite(ext.id)
-                              ? { backgroundColor: 'var(--jam-indicator)', color: '#FFFFFF', border: '1.25px solid var(--jam-indicator)' }
-                              : { color: 'var(--text-secondary)', border: '1.25px solid var(--border-default)' }
-                          }
-                          title={isFavorite(ext.id) ? 'Saved' : 'Quick Save'}
-                          aria-label={`Save ${normalized.title}`}
-                        >
-                          {isFavorite(ext.id) ? <Check className="w-3.5 h-3.5 stroke-[2.5px]" /> : <Plus className="w-3.5 h-3.5" />}
-                        </button>
+                        {durationText && (
+                          <span className="text-[11px] font-mono tabular-nums shrink-0" style={{ color: 'var(--text-muted)' }}>
+                            {durationText}
+                          </span>
+                        )}
                         <button
                           type="button"
                           data-testid="track-menu-btn"
@@ -1089,7 +1144,7 @@ export const SearchPage: FC<SearchPageProps> = ({
                               isPlayable: ext.isPlayable,
                             });
                           }}
-                          className="w-7 h-7 rounded-full flex items-center justify-center transition-colors hover:bg-[var(--bg-active)]"
+                          className="min-w-[44px] min-h-[44px] -mr-2 rounded-full flex items-center justify-center transition-colors hover:bg-[var(--bg-active)]"
                           style={{ color: 'var(--text-secondary)' }}
                           title="Track options"
                           aria-label={`More actions for ${normalized.title}`}
@@ -1164,7 +1219,7 @@ export const SearchPage: FC<SearchPageProps> = ({
                   key={album.id}
                   to={`/album/${album.id}`}
                   data-testid={`album-card-${album.id}`}
-                  className="group theme-card-soft p-3 transition-transform hover:-translate-y-0.5 flex flex-col gap-2"
+                  className="group flex flex-col gap-2 min-w-0"
                 >
                   <CatalogArtwork
                     src={album.coverUrl}
@@ -1176,17 +1231,18 @@ export const SearchPage: FC<SearchPageProps> = ({
                     iconClassName="w-9 h-9"
                   />
 
-                  <div className="min-w-0">
-                    <h4 className="text-xs sm:text-sm font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                  <div className="min-w-0 space-y-0.5">
+                    <h4 className="text-sm font-medium font-sans truncate leading-snug" style={{ color: 'var(--text-primary)' }}>
                       {album.title}
                     </h4>
-                    <p className="text-[11px] truncate" style={{ color: 'var(--text-secondary)' }}>
-                      {album.artist?.name || 'Artist'}
-                    </p>
-                    <p className="text-[10px] truncate mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                      {[typeLabel, album.releaseYear ? String(album.releaseYear) : null]
+                    <p className="text-xs truncate leading-snug" style={{ color: 'var(--text-secondary)' }}>
+                      {[
+                        album.artist?.name || 'Artist',
+                        typeLabel,
+                        album.releaseYear ? String(album.releaseYear) : null,
+                      ]
                         .filter(Boolean)
-                        .join(' · ') || 'Catalog Release'}
+                        .join(' · ')}
                     </p>
                   </div>
                 </Link>
@@ -1239,7 +1295,7 @@ export const SearchPage: FC<SearchPageProps> = ({
                 key={artist.id}
                 to={`/artist/${artist.id}`}
                 data-testid={`artist-card-${artist.id}`}
-                className="group theme-card-soft p-3 transition-transform hover:-translate-y-0.5 flex flex-col items-center text-center gap-2.5"
+                className="group flex flex-col items-center text-center gap-2 min-w-0"
               >
                 <CatalogArtwork
                   src={artist.artworkUrl}
@@ -1304,29 +1360,31 @@ export const SearchPage: FC<SearchPageProps> = ({
             <span>Playlists</span>
           </h2>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
             {playlists.map((pl) => (
               <Link
                 key={pl.id}
                 to={`/playlist/${pl.id}`}
-                className="theme-card-soft p-3.5 flex flex-col gap-2 group"
+                className="flex flex-col gap-2 group min-w-0"
               >
                 <div
                   className="aspect-square w-full rounded-xl flex items-center justify-center"
                   style={{
                     backgroundColor: 'var(--bg-elevated)',
-                    border: '1px solid var(--border-default)',
+                    border: '1px solid var(--border-subtle)',
                     color: 'var(--accent)',
                   }}
                 >
                   <ListMusic className="w-8 h-8 opacity-75" />
                 </div>
-                <h4 className="text-xs sm:text-sm font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
-                  {pl.title}
-                </h4>
-                <p className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                  By {pl.user?.profile?.displayName || 'User'}
-                </p>
+                <div className="min-w-0 space-y-0.5">
+                  <h4 className="text-sm font-medium font-sans truncate leading-snug" style={{ color: 'var(--text-primary)' }}>
+                    {pl.title}
+                  </h4>
+                  <p className="text-xs truncate leading-snug" style={{ color: 'var(--text-secondary)' }}>
+                    By {pl.user?.profile?.displayName || 'User'}
+                  </p>
+                </div>
               </Link>
             ))}
             {externalPlaylists.map((pl) => (
@@ -1334,13 +1392,13 @@ export const SearchPage: FC<SearchPageProps> = ({
                 key={pl.id}
                 type="button"
                 onClick={() => setQuery(pl.title)}
-                className="text-left theme-card-soft p-3.5 flex flex-col gap-2 group"
+                className="text-left flex flex-col gap-2 group min-w-0"
               >
                 <div
                   className="aspect-square w-full rounded-xl overflow-hidden flex items-center justify-center"
                   style={{
                     backgroundColor: 'var(--bg-elevated)',
-                    border: '1px solid var(--border-default)',
+                    border: '1px solid var(--border-subtle)',
                     color: 'var(--accent)',
                   }}
                 >
@@ -1354,13 +1412,15 @@ export const SearchPage: FC<SearchPageProps> = ({
                     <ListMusic className="w-8 h-8 opacity-75" />
                   )}
                 </div>
-                <h4 className="text-xs sm:text-sm font-semibold truncate w-full" style={{ color: 'var(--text-primary)' }}>
-                  {pl.title}
-                </h4>
-                <p className="text-[10px] truncate w-full" style={{ color: 'var(--text-muted)' }}>
-                  {pl.channelName}
-                  {pl.trackCount ? ` • ${pl.trackCount} tracks` : ''}
-                </p>
+                <div className="min-w-0 space-y-0.5 w-full">
+                  <h4 className="text-sm font-medium font-sans truncate leading-snug w-full" style={{ color: 'var(--text-primary)' }}>
+                    {pl.title}
+                  </h4>
+                  <p className="text-xs truncate leading-snug w-full" style={{ color: 'var(--text-secondary)' }}>
+                    {pl.channelName}
+                    {pl.trackCount ? ` · ${pl.trackCount} tracks` : ''}
+                  </p>
+                </div>
               </button>
             ))}
           </div>

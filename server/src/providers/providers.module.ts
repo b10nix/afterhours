@@ -13,6 +13,7 @@ import { MusicBrainzProvider } from './adapters/musicbrainz.provider';
 import { SoundCloudProvider } from './adapters/soundcloud.provider';
 import { YouTubeProvider } from './adapters/youtube.provider';
 import { RedisCacheService } from './cache/redis-cache.service';
+import { ProviderHealthService } from './provider-health.service';
 import { ProviderManagerService } from './provider-manager.service';
 import { CookieManagerService } from './youtube/cookie-manager.service';
 import { PotProviderHealthService } from './youtube/pot-provider-health.service';
@@ -23,6 +24,7 @@ import { YtdlpRunnerService } from './youtube/ytdlp-runner.service';
   imports: [ConfigModule],
   providers: [
     RedisCacheService,
+    ProviderHealthService,
     CookieManagerService,
     PotProviderHealthService,
     YouTubeInnertubeService,
@@ -37,6 +39,7 @@ import { YtdlpRunnerService } from './youtube/ytdlp-runner.service';
   ],
   exports: [
     ProviderManagerService,
+    ProviderHealthService,
     AudiusProvider,
     DeezerProvider,
     MusicBrainzProvider,

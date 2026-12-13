@@ -20,6 +20,7 @@ import { CatalogController } from './catalog.controller';
 import { CatalogDiscoveryService } from './catalog-discovery.service';
 import { CatalogFullTrackResolverService } from './catalog-full-track-resolver.service';
 import { CatalogService } from './catalog.service';
+import { DeezerEnrichmentService } from './deezer-enrichment.service';
 import { TrackMatcherService } from './track-matcher.service';
 
 @Module({
@@ -47,6 +48,7 @@ import { TrackMatcherService } from './track-matcher.service';
     CanonicalCatalogService,
     CatalogDiscoveryService,
     CatalogFullTrackResolverService,
+    DeezerEnrichmentService,
   ],
   exports: [
     CatalogService,
@@ -54,6 +56,7 @@ import { TrackMatcherService } from './track-matcher.service';
     CanonicalCatalogService,
     CatalogDiscoveryService,
     CatalogFullTrackResolverService,
+    DeezerEnrichmentService,
   ],
 })
 export class CatalogModule {}
