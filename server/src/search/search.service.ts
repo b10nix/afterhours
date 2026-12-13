@@ -16,6 +16,7 @@ import {
   Room,
   RoomStatus,
   Track,
+  VisibilityLevel,
 } from '../database/entities';
 import {
   ExternalPlaylistResult,
@@ -347,8 +348,16 @@ export class SearchService {
         (async () => {
           results.people = await this.profileRepo.find({
             where: [
-              { displayName: ILike(likePattern), isPublic: true },
-              { username: ILike(likePattern), isPublic: true },
+              {
+                displayName: ILike(likePattern),
+                isPublic: true,
+                currentlyListeningVisibility: VisibilityLevel.Public,
+              },
+              {
+                username: ILike(likePattern),
+                isPublic: true,
+                currentlyListeningVisibility: VisibilityLevel.Public,
+              },
             ],
             relations: ['user'],
             take,

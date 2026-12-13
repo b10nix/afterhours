@@ -228,6 +228,11 @@ export class YouTubeProvider implements IMusicProvider {
     return this.innertube.getRelatedTracks(externalId, limit);
   }
 
+  public isRadioCircuitOpen(): boolean {
+    if (!this.innertube) return false;
+    return this.innertube.getRadioCircuitStatus().state === 'open';
+  }
+
   /**
    * Retrieves detailed metadata for a video ID.
    */

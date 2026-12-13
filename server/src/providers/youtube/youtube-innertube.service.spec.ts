@@ -341,3 +341,207 @@ describe('YouTubeInnertubeService', () => {
     expect(related[0].artistName).toBe('Rick Astley');
   });
 });
+
+describe('YouTubeInnertubeService — Smart Queue V2 Circuit Breaker, Cache & Single-Flight', () => {
+  let service: YouTubeInnertubeService;
+  let cache: jest.Mocked<RedisCacheService>;
+  let configService: jest.Mocked<ConfigService>;
+
+  const makeRadioPayload = (items: Array<{ videoId: string; title: string; artist: string }>) => ({
+    contents: {
+      singleColumnMusicWatchNextResultsRenderer: {
+        tabbedRenderer: {
+          watchNextTabbedResultsRenderer: {
+            tabs: [
+              {
+                tabRenderer: {
+                  content: {
+                    musicQueueRenderer: {
+                      content: {
+                        playlistPanelRenderer: {
+                          contents: items.map((i) => ({
+                            playlistPanelVideoRenderer: {
+                              videoId: i.videoId,
+                              title: { runs: [{ text: i.title }] },
+                              shortBylineText: { runs: [{ text: i.artist }] },
+                              lengthText: { simpleText: '3:55' },
+                            },
+                          })),
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  });
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-12-13T12:00:00Z'));
+
+    configService = {
+      get: jest.fn((_k: string, def?: any) => def),
+    } as unknown as jest.Mocked<ConfigService>;
+
+    cache = {
+      get: jest.fn().mockResolvedValue(null),
+      set: jest.fn().mockResolvedValue(undefined),
+      del: jest.fn().mockResolvedValue(undefined),
+    } as unknown as jest.Mocked<RedisCacheService>;
+
+    service = new YouTubeInnertubeService(configService, cache);
+    service.resetRadioCircuitState();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  it('caches up to 25 radio results under smartqueue:v2:ytm:radio:{videoId} and deduplicates alternate versions', async () => {
+    const fetchMock = jest
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () =>
+          makeRadioPayload([
+            { videoId: 'seedVid1111', title: 'Love Story', artist: 'Taylor Swift' },
+            { videoId: 'altLive1111', title: 'Speak Now (Live Acoustic)', artist: 'Taylor Swift' },
+            { videoId: 'speakNow111', title: 'Speak Now', artist: 'Taylor Swift' },
+            { videoId: 'dupSlow1111', title: 'Speak Now (Slowed + Reverb)', artist: 'Taylor Swift' },
+            { videoId: 'youBelong11', title: 'You Belong With Me', artist: 'Taylor Swift' },
+          ]),
+      } as any)
+      .mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({}),
+      } as any);
+    global.fetch = fetchMock as any;
+
+    const results = await service.getRelatedTracks('seedVid1111', 8);
+    expect(results.map((r) => r.externalId)).toEqual(['speakNow111', 'youBelong11']);
+    expect(cache.set).toHaveBeenCalledWith(
+      'smartqueue:v2:ytm:radio:seedVid1111',
+      expect.any(Array),
+      1800,
+    );
+  });
+
+  it('coalesces concurrent getRelatedTracks calls for the same seed via single-flight', async () => {
+    let resolveFetch!: (val: any) => void;
+    const fetchMock = jest
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFetch = resolve;
+          }),
+      )
+      .mockResolvedValue({ ok: true, status: 200, json: async () => ({}) } as any);
+    global.fetch = fetchMock as any;
+
+    const p1 = service.getRelatedTracks('dQw4w9WgXcQ', 8);
+    const p2 = service.getRelatedTracks('dQw4w9WgXcQ', 5);
+
+    for (let i = 0; i < 20 && !resolveFetch; i++) {
+      await Promise.resolve();
+    }
+    resolveFetch({
+      ok: true,
+      status: 200,
+      json: async () =>
+        makeRadioPayload([
+          { videoId: 'yPYZpwSpKmA', title: 'Together Forever', artist: 'Rick Astley' },
+          { videoId: 'djV11Xbc914', title: 'Take On Me', artist: 'a-ha' },
+        ]),
+    });
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    // 1 YTM Music call + 1 Watch Next fallback (because < 5 tracks in payload), NOT 2x YTM calls
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(r1).toHaveLength(2);
+    expect(r2).toHaveLength(2);
+  });
+
+  it('opens circuit immediately on HTTP 429, short-circuits during cooldown, and recovers on half-open probe', async () => {
+    const fetchMock = jest.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 429,
+      statusText: 'Too Many Requests',
+    } as any);
+    global.fetch = fetchMock as any;
+
+    expect(await service.getRelatedTracks('dQw4w9WgXcQ', 8)).toEqual([]);
+    const statusOpen = service.getRadioCircuitStatus();
+    expect(statusOpen.state).toBe('open');
+    expect(statusOpen.openCount).toBe(1);
+    expect(statusOpen.cooldownRemainingMs).toBeGreaterThan(0);
+
+    // Subsequent call during open window short-circuits without hitting fetch
+    expect(await service.getRelatedTracks('otherVid111', 8)).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Advance past 60s base cooldown -> half-open probe succeeds (mock both YTM + optional watch fallback cleanly)
+    jest.advanceTimersByTime(61_000);
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () =>
+          makeRadioPayload([
+            { videoId: 'speakNow001', title: 'Speak Now', artist: 'Taylor Swift' },
+          ]),
+      } as any)
+      .mockResolvedValue({ ok: true, status: 200, json: async () => ({}) } as any);
+
+    const recovered = await service.getRelatedTracks('otherVid111', 8);
+    expect(recovered.map((t) => t.externalId)).toEqual(['speakNow001']);
+    expect(service.getRadioCircuitStatus().state).toBe('closed');
+    expect(service.getRadioCircuitStatus().consecutiveFailures).toBe(0);
+  });
+
+  it('opens circuit after 2 consecutive 5xx/network failures, doubles backoff on failed probe, and does NOT trip on empty 200 OK', async () => {
+    // Empty 200 OK must NOT trip circuit (both YTM next and Watch Next return empty 200)
+    const fetchMock = jest.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({}) } as any);
+    global.fetch = fetchMock as any;
+
+    expect(await service.getRelatedTracks('emptySeed01', 8)).toEqual([]);
+    expect(await service.getRelatedTracks('emptySeed02', 8)).toEqual([]);
+    expect(await service.getRelatedTracks('emptySeed03', 8)).toEqual([]);
+    expect(service.getRadioCircuitStatus().state).toBe('closed');
+    expect(service.getRadioCircuitStatus().consecutiveFailures).toBe(0);
+
+    // 2 consecutive 5xx / timeout errors on music.youtube.com trip the breaker
+    let ytmCalls = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).includes('music.youtube.com')) {
+        ytmCalls += 1;
+        if (ytmCalls === 1) throw new Error('ETIMEDOUT');
+        if (ytmCalls === 2) return { ok: false, status: 503, statusText: 'Unavailable' } as any;
+        return { ok: false, status: 500, statusText: 'Err' } as any;
+      }
+      return { ok: true, status: 200, json: async () => ({}) } as any;
+    });
+
+    await service.getRelatedTracks('failSeed001', 8);
+    expect(service.getRadioCircuitStatus().state).toBe('closed');
+    await service.getRelatedTracks('failSeed002', 8);
+    expect(service.getRadioCircuitStatus().state).toBe('open');
+    expect(service.getRadioCircuitStatus().openCount).toBe(1);
+
+    // Advance past 60s, fail half-open probe -> re-opens with extended backoff (120s)
+    jest.advanceTimersByTime(61_000);
+    await service.getRelatedTracks('probeFail01', 8);
+    const reOpened = service.getRadioCircuitStatus();
+    expect(reOpened.state).toBe('open');
+    expect(reOpened.openCount).toBe(2);
+    expect(reOpened.cooldownRemainingMs).toBeGreaterThan(60_000);
+  });
+});

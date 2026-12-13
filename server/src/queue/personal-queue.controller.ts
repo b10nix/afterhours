@@ -50,6 +50,8 @@ export class PersonalSmartQueueDto {
 @UseGuards(JwtAuthGuard)
 @Controller('me/queue')
 export class PersonalQueueController {
+  private readonly inFlightRequests = new Map<string, Promise<{ candidates: Array<{ track: any; reason: string }> }>>();
+
   constructor(private readonly smartQueueService: SmartQueueService) {}
 
   @Post('smart')
@@ -59,21 +61,41 @@ export class PersonalQueueController {
     @Body() dto: PersonalSmartQueueDto,
     @CurrentUser() user: User,
   ) {
-    const candidates = await this.smartQueueService.generateCandidates({
-      seedTrackId: dto.currentTrackId ?? null,
-      seedArtist: dto.seedArtist,
-      seedTitle: dto.seedTitle,
-      excludeTrackIds: dto.excludeTrackIds ?? [],
-      recentlyPlayedTrackIds: dto.recentlyPlayedTrackIds ?? [],
-      userIds: [user.id],
-      limit: dto.limit ?? 5,
+    const limit = dto.limit ?? 8;
+    const seedKey =
+      dto.currentTrackId ||
+      `${(dto.seedArtist || '').toLowerCase()}|${(dto.seedTitle || '').toLowerCase()}`;
+    const flightKey = `${user.id}:${seedKey}:${limit}`;
+
+    const existing = this.inFlightRequests.get(flightKey);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = (async () => {
+      const candidates = await this.smartQueueService.generateCandidates({
+        seedTrackId: dto.currentTrackId ?? null,
+        seedArtist: dto.seedArtist,
+        seedTitle: dto.seedTitle,
+        excludeTrackIds: dto.excludeTrackIds ?? [],
+        recentlyPlayedTrackIds: dto.recentlyPlayedTrackIds ?? [],
+        userIds: [user.id],
+        limit,
+      });
+
+      return {
+        candidates: candidates.map((c) => ({
+          track: c.track,
+          reason: c.reason,
+        })),
+      };
+    })().finally(() => {
+      if (this.inFlightRequests.get(flightKey) === promise) {
+        this.inFlightRequests.delete(flightKey);
+      }
     });
 
-    return {
-      candidates: candidates.map((c) => ({
-        track: c.track,
-        reason: c.reason,
-      })),
-    };
+    this.inFlightRequests.set(flightKey, promise);
+    return promise;
   }
 }

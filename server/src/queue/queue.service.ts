@@ -11,6 +11,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Room, RoomMember, RoomQueueItem, RoomStatus, Track, TrackSourceStatus, TrackSourceType } from '../database/entities';
+import { extractBaseSongIdentity, isSameUnderlyingSong } from '../common/title-cleaner';
 import { isPreviewOnlyTrack } from '../providers/search-relevance.util';
 import { WsBroadcasterService } from '../rooms/gateway/ws-broadcaster.service';
 import {
@@ -37,10 +38,12 @@ export interface AddToQueueInput {
   isPreviewOnly?: boolean;
 }
 
-const SMART_QUEUE_TARGET_SIZE = 4;
+const SMART_QUEUE_TARGET_SIZE = 8;
 
 @Injectable()
 export class QueueService {
+  private readonly inFlightSmartSync = new Map<string, Promise<RoomQueueItem[]>>();
+
   constructor(
     @InjectRepository(RoomQueueItem)
     private readonly queueRepo: Repository<RoomQueueItem>,
@@ -179,6 +182,29 @@ export class QueueService {
       forceRefresh?: boolean;
     },
   ): Promise<RoomQueueItem[]> {
+    const flightKey = `${roomId}:${options?.forceRefresh ? 'force' : 'fill'}`;
+    const existing = this.inFlightSmartSync.get(flightKey);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = this.syncSmartQueueBufferInternal(roomId, options).finally(() => {
+      if (this.inFlightSmartSync.get(flightKey) === promise) {
+        this.inFlightSmartSync.delete(flightKey);
+      }
+    });
+    this.inFlightSmartSync.set(flightKey, promise);
+    return promise;
+  }
+
+  private async syncSmartQueueBufferInternal(
+    roomId: string,
+    options?: {
+      currentTrackId?: string | null;
+      recentlyPlayedTrackIds?: string[];
+      forceRefresh?: boolean;
+    },
+  ): Promise<RoomQueueItem[]> {
     const items = await this.getQueue(roomId);
     if (!this.smartQueueService) {
       return items;
@@ -244,12 +270,27 @@ export class QueueService {
       ...(options?.forceRefresh ? [] : smartItems.map((i) => i.trackId)),
     ];
 
+    const participantUserIds = new Set<string>(
+      [room.ownerId, room.hostId].filter((id): id is string => Boolean(id)),
+    );
+    if (this.memberRepo && typeof this.memberRepo.find === 'function') {
+      try {
+        const members = await this.memberRepo.find({ where: { roomId } });
+        for (const m of members || []) {
+          if (m.userId) participantUserIds.add(m.userId);
+        }
+      } catch {
+        // Non-fatal: keep owner/host exclusions
+      }
+    }
+
     // Execute external recommendation lookups outside the room coordinator lock
     // so Stage B playback start and manual queue mutations are never blocked.
     const candidates = await this.smartQueueService.generateCandidates({
       seedTrackId,
       excludeTrackIds,
       recentlyPlayedTrackIds: recentlyPlayed,
+      userIds: Array.from(participantUserIds),
       roomId,
       limit: needed,
     });
@@ -284,8 +325,28 @@ export class QueueService {
       }
 
       const existingIds = new Set(latestItems.map((i) => i.trackId).filter(Boolean));
+      const existingCanonicalIds = new Set(
+        latestItems.map((i) => i.track?.canonicalTrackId).filter((id): id is string => Boolean(id)),
+      );
+      const existingIdentities = latestItems
+        .filter((i) => Boolean(i.track?.title))
+        .map((i) => extractBaseSongIdentity(i.track!.title, i.track!.artistName || ''));
+
       const uniqueCandidates = candidates
-        .filter((c) => c.track?.id && !existingIds.has(c.track.id))
+        .filter((c) => {
+          if (!c.track?.id || existingIds.has(c.track.id)) return false;
+          if (c.track.canonicalTrackId && existingCanonicalIds.has(c.track.canonicalTrackId)) {
+            return false;
+          }
+          const candIdentity = extractBaseSongIdentity(c.track.title, c.track.artistName || '');
+          if (existingIdentities.some((ex) => isSameUnderlyingSong(ex, candIdentity))) {
+            return false;
+          }
+          existingIds.add(c.track.id);
+          if (c.track.canonicalTrackId) existingCanonicalIds.add(c.track.canonicalTrackId);
+          existingIdentities.push(candIdentity);
+          return true;
+        })
         .slice(0, stillNeeded);
 
       if (uniqueCandidates.length === 0) {

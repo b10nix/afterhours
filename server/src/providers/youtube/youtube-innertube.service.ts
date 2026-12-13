@@ -19,6 +19,11 @@ import {
   evaluateSearchTrackMatch,
   rankSearchTracks,
 } from '../search-relevance.util';
+import {
+  extractBaseSongIdentity,
+  isSameUnderlyingSong,
+  type BaseSongIdentity,
+} from '../../common/title-cleaner';
 
 const YOUTUBE_INNERTUBE_SEARCH_URL = 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false';
 const YOUTUBE_INNERTUBE_NEXT_URL = 'https://www.youtube.com/youtubei/v1/next?prettyPrint=false';
@@ -57,6 +62,20 @@ const RELATED_MAX_DURATION_SEC = 600;
 const INNERTUBE_TIMEOUT_MS = 8000;
 const ENRICHMENT_TIMEOUT_MS = 1800;
 const MUSICBRAINZ_MIN_INTERVAL_MS = 1100;
+const RADIO_CACHE_TTL_SEC = 1800;
+const RADIO_FAILURE_THRESHOLD = 2;
+const RADIO_BASE_COOLDOWN_MS = 60_000;
+const RADIO_MAX_COOLDOWN_MS = 300_000;
+
+export type InnerTubeCircuitState = 'closed' | 'open' | 'half_open';
+
+export interface InnerTubeCircuitStatus {
+  state: InnerTubeCircuitState;
+  consecutiveFailures: number;
+  openCount: number;
+  cooldownRemainingMs: number;
+  halfOpenInFlight: boolean;
+}
 
 export interface ParsedInnertubeVideo {
   videoId: string;
@@ -78,6 +97,12 @@ export class YouTubeInnertubeService {
   private readonly metadataCacheTtlSec: number;
   private mbLastRequestAt = 0;
   private mbQueue: Promise<void> = Promise.resolve();
+  private readonly inFlightRelated = new Map<string, Promise<NormalizedTrack[]>>();
+  private radioCircuitState: InnerTubeCircuitState = 'closed';
+  private radioConsecutiveFailures = 0;
+  private radioCooldownUntilMs = 0;
+  private radioHalfOpenInFlight = false;
+  private radioOpenCount = 0;
 
   constructor(
     private readonly configService: ConfigService,
@@ -85,6 +110,90 @@ export class YouTubeInnertubeService {
   ) {
     this.searchCacheTtlSec = this.configService.get<number>('youtube.searchCacheTtlSec', 300);
     this.metadataCacheTtlSec = this.configService.get<number>('youtube.metadataCacheTtlSec', 900);
+  }
+
+  public getRadioCircuitStatus(): InnerTubeCircuitStatus {
+    return {
+      state: this.radioCircuitState,
+      consecutiveFailures: this.radioConsecutiveFailures,
+      openCount: this.radioOpenCount,
+      cooldownRemainingMs: Math.max(0, this.radioCooldownUntilMs - Date.now()),
+      halfOpenInFlight: this.radioHalfOpenInFlight,
+    };
+  }
+
+  public resetRadioCircuitState(): void {
+    this.radioCircuitState = 'closed';
+    this.radioConsecutiveFailures = 0;
+    this.radioCooldownUntilMs = 0;
+    this.radioHalfOpenInFlight = false;
+    this.radioOpenCount = 0;
+  }
+
+  private tryEnterRadioCircuit(): { allowed: boolean; isProbe: boolean } {
+    const now = Date.now();
+    if (this.radioCircuitState === 'open') {
+      if (now < this.radioCooldownUntilMs) {
+        return { allowed: false, isProbe: false };
+      }
+      this.radioCircuitState = 'half_open';
+    }
+    if (this.radioCircuitState === 'half_open') {
+      if (this.radioHalfOpenInFlight) {
+        return { allowed: false, isProbe: false };
+      }
+      this.radioHalfOpenInFlight = true;
+      return { allowed: true, isProbe: true };
+    }
+    return { allowed: true, isProbe: false };
+  }
+
+  private recordRadioSuccess(isProbe: boolean): void {
+    if (isProbe) {
+      this.radioHalfOpenInFlight = false;
+    }
+    if (this.radioCircuitState !== 'closed') {
+      this.logger.log('[YTMusicRadio] Circuit breaker closed after successful recovery probe');
+    }
+    this.radioCircuitState = 'closed';
+    this.radioConsecutiveFailures = 0;
+    this.radioCooldownUntilMs = 0;
+    this.radioOpenCount = 0;
+  }
+
+  private recordRadioFailure(err: unknown, isProbe: boolean): void {
+    if (isProbe) {
+      this.radioHalfOpenInFlight = false;
+    }
+    const statusCode =
+      typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+        ? (err as { statusCode: number }).statusCode
+        : undefined;
+    const isRateLimited = statusCode === 429;
+    const isServerError = typeof statusCode === 'number' && statusCode >= 500;
+    const isAbortOrNetwork =
+      statusCode === undefined ||
+      (err instanceof Error && (err.name === 'AbortError' || /timeout|fetch|network|ECONN|ENOTFOUND|ETIMEDOUT/i.test(err.message)));
+
+    if (!isRateLimited && !isServerError && !isAbortOrNetwork && !isProbe) {
+      return;
+    }
+
+    this.radioConsecutiveFailures += 1;
+    if (isRateLimited || isProbe || this.radioConsecutiveFailures >= RADIO_FAILURE_THRESHOLD) {
+      this.radioOpenCount += 1;
+      const exponent = Math.min(Math.max(0, this.radioOpenCount - 1), 4);
+      const cooldownMs = Math.min(
+        RADIO_BASE_COOLDOWN_MS * Math.pow(2, exponent),
+        RADIO_MAX_COOLDOWN_MS,
+      );
+      this.radioCircuitState = 'open';
+      this.radioCooldownUntilMs = Date.now() + cooldownMs;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn(
+        `[YTMusicRadio] Circuit breaker opened for ${Math.round(cooldownMs / 1000)}s (status=${statusCode ?? 'network'}, failures=${this.radioConsecutiveFailures}): ${msg}`,
+      );
+    }
   }
 
   /**
@@ -179,7 +288,7 @@ export class YouTubeInnertubeService {
 
   /**
    * Discovers related tracks via YouTube Music InnerTube (`WEB_REMIX` Watch Next + Browse)
-   * with fallback to YouTube Watch Next secondary results.
+   * with single-flight coalescing, circuit breaker cooldown/recovery, and base-song deduplication.
    */
   public async getRelatedTracks(
     rawVideoId: string,
@@ -189,14 +298,44 @@ export class YouTubeInnertubeService {
     if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return [];
 
     const safeLimit = Math.min(Math.max(limit, 1), 25);
-    const cacheKey = `youtube:innertube:related:${videoId}:${safeLimit}`;
+    const cacheKey = `smartqueue:v2:ytm:radio:${videoId}`;
     const cached = await this.cache.get<NormalizedTrack[]>(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      return cached.slice(0, safeLimit);
+    }
+
+    const existingFlight = this.inFlightRelated.get(videoId);
+    if (existingFlight) {
+      const shared = await existingFlight;
+      return shared.slice(0, safeLimit);
+    }
+
+    const runPromise = this.fetchRelatedTracksInternal(videoId, cacheKey)
+      .finally(() => {
+        if (this.inFlightRelated.get(videoId) === runPromise) {
+          this.inFlightRelated.delete(videoId);
+        }
+      });
+
+    this.inFlightRelated.set(videoId, runPromise);
+    const results = await runPromise;
+    return results.slice(0, safeLimit);
+  }
+
+  private async fetchRelatedTracksInternal(
+    videoId: string,
+    cacheKey: string,
+  ): Promise<NormalizedTrack[]> {
+    const gate = this.tryEnterRadioCircuit();
+    if (!gate.allowed) {
+      return [];
+    }
 
     const collected: ParsedInnertubeVideo[] = [];
     let currentTitle = '';
     let currentArtist = '';
     let artistBrowseId: string | undefined;
+    let primarySucceeded = false;
 
     // 1. Primary: YouTube Music Watch Next (WEB_REMIX)
     try {
@@ -214,6 +353,7 @@ export class YouTubeInnertubeService {
         },
       );
 
+      primarySucceeded = true;
       const parsedYtm = this.parseYtmWatchNext(ytmNext, videoId);
       currentTitle = parsedYtm.currentTitle;
       currentArtist = parsedYtm.currentArtist;
@@ -221,7 +361,7 @@ export class YouTubeInnertubeService {
       collected.push(...parsedYtm.related);
 
       // 1b. If YouTube Music returned an automix radio endpoint (e.g. RDAMVM<videoId>), resolve its 50-track radio mix!
-      if (collected.length < safeLimit && parsedYtm.automixPlaylistId) {
+      if (collected.length < 25 && parsedYtm.automixPlaylistId) {
         const ytmRadio = await this.postJson(
           YTM_INNERTUBE_NEXT_URL,
           {
@@ -239,13 +379,19 @@ export class YouTubeInnertubeService {
         const parsedRadio = this.parseYtmWatchNext(ytmRadio, videoId);
         collected.push(...parsedRadio.related);
       }
+      this.recordRadioSuccess(gate.isProbe);
     } catch (err: unknown) {
+      this.recordRadioFailure(err, gate.isProbe);
       const msg = err instanceof Error ? err.message : String(err);
       this.logger.debug(`YT Music next failed for ${videoId}: ${msg}`);
     }
 
+    if (!primarySucceeded && this.radioCircuitState === 'open') {
+      return [];
+    }
+
     // 2. Secondary: YT Music Artist Browse ("Fans might also like" / "Top songs") when Watch Next is sparse
-    if (collected.length < safeLimit && artistBrowseId) {
+    if (collected.length < 15 && artistBrowseId) {
       try {
         const browse = await this.postJson(
           YTM_INNERTUBE_BROWSE_URL,
@@ -267,7 +413,7 @@ export class YouTubeInnertubeService {
     }
 
     // 3. Fallback: Standard YouTube Watch Next secondaryResults if still sparse
-    if (collected.length < Math.min(safeLimit, 5)) {
+    if (collected.length < 5) {
       try {
         const ytNext = await this.postJson(YOUTUBE_INNERTUBE_NEXT_URL, {
           context: WEB_CLIENT_CONTEXT,
@@ -280,15 +426,27 @@ export class YouTubeInnertubeService {
       }
     }
 
-    // Filter, deduplicate by videoId & normalized title+artist, exclude active videoId
+    // Filter, deduplicate by videoId & shared BaseSongIdentity (preferring studio over alternate versions),
+    // and exclude active videoId & seed versions.
     const seenIds = new Set<string>([videoId]);
-    const seenSigs = new Set<string>();
+    const seenIdentities: BaseSongIdentity[] = [];
     if (currentTitle) {
-      seenSigs.add(this.normalizeSignature(currentTitle, currentArtist));
+      seenIdentities.push(extractBaseSongIdentity(currentTitle, currentArtist));
     }
 
+    const withIdentities = collected.map((item) => ({
+      item,
+      identity: extractBaseSongIdentity(item.title, item.channelName),
+    }));
+    // Stable sort puts studio/clean recordings ahead of live/remix/slowed alternates
+    // before deduplicating shared base songs.
+    withIdentities.sort((a, b) => {
+      if (a.identity.isAlternateVersion === b.identity.isAlternateVersion) return 0;
+      return a.identity.isAlternateVersion ? 1 : -1;
+    });
+
     const unique: NormalizedTrack[] = [];
-    for (const item of collected) {
+    for (const { item, identity: itemIdentity } of withIdentities) {
       if (!item.videoId || seenIds.has(item.videoId)) continue;
       if (
         item.durationSec > 0 &&
@@ -297,18 +455,28 @@ export class YouTubeInnertubeService {
         continue;
       }
 
-      const sig = this.normalizeSignature(item.title, item.channelName);
-      if (sig && seenSigs.has(sig)) continue;
+      if (
+        itemIdentity.normalizedBaseTitle &&
+        seenIdentities.some((existing) => isSameUnderlyingSong(existing, itemIdentity))
+      ) {
+        continue;
+      }
 
       seenIds.add(item.videoId);
-      if (sig) seenSigs.add(sig);
+      if (itemIdentity.normalizedBaseTitle) {
+        seenIdentities.push(itemIdentity);
+      }
       unique.push(this.toNormalizedTrack(item));
 
-      if (unique.length >= safeLimit) break;
+      if (unique.length >= 25) break;
     }
 
     if (unique.length > 0) {
-      await this.cache.set(cacheKey, unique, this.searchCacheTtlSec);
+      await this.cache.set(
+        cacheKey,
+        unique,
+        Math.max(this.searchCacheTtlSec, RADIO_CACHE_TTL_SEC),
+      );
     }
     return unique;
   }
@@ -1048,7 +1216,9 @@ export class YouTubeInnertubeService {
         body: JSON.stringify(payload),
       });
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status} from ${url}`);
+        const err = new Error(`HTTP ${res.status} from ${url}`) as Error & { statusCode?: number };
+        err.statusCode = res.status;
+        throw err;
       }
       return await res.json();
     } finally {

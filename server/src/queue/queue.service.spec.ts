@@ -7,7 +7,9 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { Room, RoomMember, RoomQueueItem, Track } from '../database/entities';
 import { WsBroadcasterService } from '../rooms/gateway/ws-broadcaster.service';
+import { JamStateCoordinatorService } from '../rooms/services/jam-state-coordinator.service';
 import { RoomsPlaybackService } from '../rooms/services/rooms-playback.service';
+import { SmartQueueService } from './smart-queue.service';
 import { QueueService } from './queue.service';
 
 describe('QueueService', () => {
@@ -417,5 +419,208 @@ describe('QueueService', () => {
         isPreviewOnly: true,
       }),
     ).rejects.toThrow(BadRequestException);
+  });
+});
+
+describe('QueueService — Smart Queue V2 Twin Integration', () => {
+  let service: QueueService;
+  let stored: any[];
+  let queueRepo: any;
+  let roomRepo: any;
+  let trackRepo: any;
+  let memberRepo: any;
+  let smartQueueService: any;
+  let jamCoordinator: any;
+
+  const roomId = 'twin-room-1';
+
+  beforeEach(async () => {
+    stored = [
+      {
+        id: 'manual-1',
+        roomId,
+        trackId: 'track-manual-1',
+        position: 0,
+        origin: 'manual',
+        smartReason: null,
+        track: {
+          id: 'track-manual-1',
+          canonicalTrackId: 'ct-manual-1',
+          title: 'Cruel Summer',
+          artistName: 'Taylor Swift',
+        },
+      },
+    ];
+
+    queueRepo = {
+      find: jest.fn().mockImplementation(async () =>
+        [...stored].sort((a, b) => a.position - b.position),
+      ),
+      create: jest.fn().mockImplementation((d) => ({
+        id: `smart-${Math.random().toString(36).slice(2, 7)}`,
+        ...d,
+      })),
+      save: jest.fn().mockImplementation(async (rows: any) => {
+        const arr = Array.isArray(rows) ? rows : [rows];
+        for (const r of arr) {
+          const idx = stored.findIndex((s) => s.id === r.id);
+          if (idx >= 0) stored[idx] = r;
+          else stored.push(r);
+        }
+        return rows;
+      }),
+      remove: jest.fn().mockImplementation(async (rows: any) => {
+        const arr = Array.isArray(rows) ? rows : [rows];
+        const ids = new Set(arr.map((r) => r.id));
+        stored = stored.filter((s) => !ids.has(s.id));
+      }),
+    };
+
+    roomRepo = {
+      findOne: jest.fn().mockResolvedValue({
+        id: roomId,
+        ownerId: 'owner-u1',
+        hostId: 'host-u2',
+        status: 'active',
+        smartQueueEnabled: true,
+        playback: {
+          trackId: 'seed-love-story',
+          previousTrackIds: ['prev-1'],
+        },
+      }),
+    };
+
+    trackRepo = {
+      findOne: jest.fn(),
+    };
+
+    memberRepo = {
+      findOne: jest.fn(),
+      find: jest.fn().mockResolvedValue([
+        { roomId, userId: 'owner-u1' },
+        { roomId, userId: 'guest-u3' },
+      ]),
+    };
+
+    jamCoordinator = {
+      runExclusive: jest.fn(async (_id: string, fn: () => Promise<any>) => fn()),
+    };
+
+    smartQueueService = {
+      generateCandidates: jest.fn().mockResolvedValue([]),
+    };
+
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        QueueService,
+        { provide: getRepositoryToken(RoomQueueItem), useValue: queueRepo },
+        { provide: getRepositoryToken(Room), useValue: roomRepo },
+        { provide: getRepositoryToken(Track), useValue: trackRepo },
+        { provide: getRepositoryToken(RoomMember), useValue: memberRepo },
+        { provide: JamStateCoordinatorService, useValue: jamCoordinator },
+        { provide: SmartQueueService, useValue: smartQueueService },
+      ],
+    }).compile();
+
+    service = module.get<QueueService>(QueueService);
+  });
+
+  it('requests window size 8, forwards deduplicated Twin participant userIds, preserves manual items, and deduplicates canonicalTrackId & base-song alternates inside lock', async () => {
+    smartQueueService.generateCandidates.mockResolvedValueOnce([
+      // Duplicate canonicalTrackId of manual-1 (must be skipped)
+      {
+        track: {
+          id: 'track-dup-ct',
+          canonicalTrackId: 'ct-manual-1',
+          title: 'Different Label',
+          artistName: 'Taylor Swift',
+        },
+        reason: 'YT Music Radio',
+        score: 0.99,
+      },
+      // Alternate version of manual-1 (must be skipped)
+      {
+        track: {
+          id: 'track-alt-live',
+          canonicalTrackId: 'ct-alt-live',
+          title: 'Cruel Summer (Live from Paris)',
+          artistName: 'Taylor Swift',
+        },
+        reason: 'YT Music Radio',
+        score: 0.98,
+      },
+      // Valid smart items
+      {
+        track: {
+          id: 'track-speak-now',
+          canonicalTrackId: 'ct-speak-now',
+          title: 'Speak Now',
+          artistName: 'Taylor Swift',
+        },
+        reason: 'YT Music Radio · Artist mix',
+        score: 0.95,
+      },
+      {
+        track: {
+          id: 'track-you-belong',
+          canonicalTrackId: 'ct-you-belong',
+          title: 'You Belong With Me',
+          artistName: 'Taylor Swift',
+        },
+        reason: 'YT Music Radio · Artist mix',
+        score: 0.92,
+      },
+    ]);
+
+    const result = await service.syncSmartQueueBuffer(roomId, { currentTrackId: 'seed-love-story' });
+
+    expect(smartQueueService.generateCandidates).toHaveBeenCalledWith(
+      expect.objectContaining({
+        seedTrackId: 'track-manual-1', // last manual item seeds upcoming smart buffer
+        limit: 8,
+        userIds: expect.arrayContaining(['owner-u1', 'host-u2', 'guest-u3']),
+      }),
+    );
+    const callArgs = smartQueueService.generateCandidates.mock.calls[0][0];
+    expect(new Set(callArgs.userIds).size).toBe(3);
+
+    // Manual item stays at position 0, followed only by deduplicated valid smart items
+    expect(result.map((r) => [r.trackId, r.position, r.origin])).toEqual([
+      ['track-manual-1', 0, 'manual'],
+      ['track-speak-now', 1, 'smart'],
+      ['track-you-belong', 2, 'smart'],
+    ]);
+  });
+
+  it('coalesces concurrent syncSmartQueueBuffer calls per room via inFlightSmartSync', async () => {
+    let resolveCandidates!: (val: any) => void;
+    smartQueueService.generateCandidates.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveCandidates = resolve;
+        }),
+    );
+
+    const p1 = service.syncSmartQueueBuffer(roomId, { currentTrackId: 'seed-love-story' });
+    const p2 = service.syncSmartQueueBuffer(roomId, { currentTrackId: 'seed-love-story' });
+
+    await new Promise((r) => setImmediate(r));
+    resolveCandidates([
+      {
+        track: {
+          id: 'track-speak-now',
+          canonicalTrackId: 'ct-speak-now',
+          title: 'Speak Now',
+          artistName: 'Taylor Swift',
+        },
+        reason: 'YT Music Radio',
+        score: 0.95,
+      },
+    ]);
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(smartQueueService.generateCandidates).toHaveBeenCalledTimes(1);
+    expect(r1).toHaveLength(2);
+    expect(r2).toHaveLength(2);
   });
 });

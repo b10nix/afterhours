@@ -1,13 +1,16 @@
-import { forwardRef, Module } from '@nestjs/common';
+import { Module, forwardRef } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AuthModule } from '../auth/auth.module';
+import { CatalogModule } from '../catalog/catalog.module';
 import {
   Artist,
   CanonicalTrack,
+  ListeningHistory,
   Room,
   RoomMember,
   RoomQueueItem,
   Track,
+  TrackAsset,
   TrackSource,
   User,
 } from '../database/entities';
@@ -22,6 +25,7 @@ import { SmartQueueService } from './smart-queue.service';
   imports: [
     AuthModule,
     ProvidersModule,
+    CatalogModule,
     TypeOrmModule.forFeature([
       RoomQueueItem,
       RoomMember,
@@ -29,6 +33,8 @@ import { SmartQueueService } from './smart-queue.service';
       Track,
       TrackSource,
       CanonicalTrack,
+      TrackAsset,
+      ListeningHistory,
       Artist,
       User,
     ]),

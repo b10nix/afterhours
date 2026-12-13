@@ -9,6 +9,11 @@ import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import {
+  extractBaseSongIdentity,
+  isSameUnderlyingSong,
+  type BaseSongIdentity,
+} from '../../common/title-cleaner';
 import { createPlaybackHttpException } from '../../rooms/playback-error.util';
 import { RedisCacheService } from '../cache/redis-cache.service';
 import {
@@ -79,7 +84,8 @@ export interface DeezerSimilarRecommendation {
   trackName: string;
   deezerTrackId?: string;
   deezerArtistId?: string;
-  source: 'deezer_radio' | 'deezer_related';
+  durationMs?: number;
+  source: 'deezer_radio' | 'deezer_seed_top' | 'deezer_related';
 }
 
 export interface DeezerRecommendationOptions {
@@ -100,7 +106,7 @@ export const DEEZER_REC_CACHE_TTLS_SEC = {
 } as const;
 
 const DEEZER_REC_DEFAULTS = {
-  MAX_SEED_ARTIST_TRACKS: 1,
+  MAX_SEED_ARTIST_TRACKS: 3,
   MAX_PER_RELATED_ARTIST: 2,
   MIN_DISTINCT_ARTISTS: 3,
   MAX_RELATED_ARTISTS: 5,
@@ -181,6 +187,7 @@ export class DeezerProvider implements IMusicProvider {
   } | null = null;
   private publicRecommendCooldownUntilMs = 0;
   private readonly recommendErrorCooldowns = new Map<string, number>();
+  private readonly inFlightRecommend = new Map<string, Promise<DeezerSimilarRecommendation[]>>();
   private readonly memoryRecCache = new Map<
     string,
     { value: unknown; expiresAtMs: number }
@@ -730,6 +737,7 @@ export class DeezerProvider implements IMusicProvider {
   public async getArtistTopTracksForRecommendations(
     artistId: string,
     limit = 5,
+    sourceTag: 'deezer_seed_top' | 'deezer_related' = 'deezer_related',
   ): Promise<DeezerSimilarRecommendation[]> {
     const cleanId = (artistId || '').trim();
     if (!/^\d+$/.test(cleanId) || !this.isEnabled()) return [];
@@ -738,7 +746,7 @@ export class DeezerProvider implements IMusicProvider {
     const cacheKey = `deezer:rec:v1:top:${cleanId}`;
     const cached = await this.getRecCached<DeezerSimilarRecommendation[]>(cacheKey);
     if (cached !== null) {
-      return cached.slice(0, take);
+      return cached.slice(0, take).map((item) => ({ ...item, source: sourceTag }));
     }
 
     if (this.isRecommendationCoolingDown(`top:${cleanId}`)) return [];
@@ -750,7 +758,7 @@ export class DeezerProvider implements IMusicProvider {
       );
       if (!res.ok) return [];
       const rows = Array.isArray(res.data?.data) ? res.data.data : [];
-      const mapped = this.mapPublicRecommendTracks(rows, 'deezer_related');
+      const mapped = this.mapPublicRecommendTracks(rows, sourceTag);
       if (mapped.length > 0) {
         await this.setRecCached(
           cacheKey,
@@ -786,14 +794,11 @@ export class DeezerProvider implements IMusicProvider {
     }
 
     const take = Math.min(Math.max(1, limit), 25);
-    const normExcludeTitle = this.normalizeRecommendationKey(excludeTitle || '');
-    const normSeedArtist = this.normalizeRecommendationKey(cleanArtist);
-
-    const setCacheKey = `deezer:rec:v1:set:${artistId}:${normExcludeTitle || '_'}`;
-    const cachedSet = await this.getRecCached<DeezerSimilarRecommendation[]>(setCacheKey);
-    if (cachedSet !== null) {
-      return cachedSet.slice(0, take);
-    }
+    const seedIdentity = excludeTitle
+      ? extractBaseSongIdentity(excludeTitle, cleanArtist)
+      : null;
+    const normExcludeBase = seedIdentity?.normalizedBaseTitle || this.normalizeRecommendationKey(excludeTitle || '');
+    const normSeedArtist = seedIdentity?.normalizedPrimaryArtist || this.normalizeRecommendationKey(cleanArtist);
 
     const maxSeedArtistTracks = Math.max(
       0,
@@ -812,68 +817,108 @@ export class DeezerProvider implements IMusicProvider {
       8,
     );
 
-    const radioTracks = await this.getArtistRadio(artistId, Math.max(take * 2, 20));
-    const distinctNonSeedInRadio = new Set<string>();
-    let radioNonSeedCount = 0;
-    for (const item of radioTracks) {
-      const aNorm = this.normalizeRecommendationKey(item.artistName);
-      const tNorm = this.normalizeRecommendationKey(item.trackName);
-      if (!aNorm || !tNorm) continue;
-      if (normSeedArtist && normExcludeTitle && aNorm === normSeedArtist && tNorm === normExcludeTitle) {
-        continue;
-      }
-      if (!this.isSameArtistRecommendation(item, artistId, normSeedArtist)) {
-        distinctNonSeedInRadio.add(aNorm);
-        radioNonSeedCount += 1;
-      }
+    const setCacheKey = `smartqueue:v2:deezer:rec:${artistId}:${normExcludeBase || '_'}:s${maxSeedArtistTracks}:r${maxPerRelatedArtist}`;
+    const cachedSet = await this.getRecCached<DeezerSimilarRecommendation[]>(setCacheKey);
+    if (cachedSet !== null) {
+      return cachedSet.slice(0, take);
     }
 
-    const rawCandidates: DeezerSimilarRecommendation[] = [...radioTracks];
+    const inflight = this.inFlightRecommend.get(setCacheKey);
+    if (inflight) {
+      const shared = await inflight;
+      return shared.slice(0, take);
+    }
 
-    const needsRelatedSupplement =
-      radioTracks.length < take ||
-      distinctNonSeedInRadio.size < minDistinctArtists ||
-      radioNonSeedCount < Math.min(take, Math.max(3, minDistinctArtists));
+    const runPromise = (async (): Promise<DeezerSimilarRecommendation[]> => {
+      const radioTracks = await this.getArtistRadio(artistId, Math.max(take * 2, 20));
+      const distinctNonSeedInRadio = new Set<string>();
+      const distinctSeedTrackKeys = new Set<string>();
+      let radioNonSeedCount = 0;
 
-    if (needsRelatedSupplement && Date.now() >= this.publicRecommendCooldownUntilMs) {
-      const related = await this.getRelatedArtists(artistId, maxRelatedArtistsToFetch);
-      const targets = related.slice(0, maxRelatedArtistsToFetch);
-      const relatedTrackLists = await this.mapWithBoundedConcurrency(
-        targets,
-        DEEZER_REC_DEFAULTS.RELATED_CONCURRENCY,
-        async (rel) => {
-          if (Date.now() < this.publicRecommendCooldownUntilMs) return [];
-          return this.getArtistTopTracksForRecommendations(rel.id, 4);
-        },
+      for (const item of radioTracks) {
+        const candId = extractBaseSongIdentity(item.trackName, item.artistName);
+        if (!candId.normalizedPrimaryArtist || !candId.normalizedBaseTitle) continue;
+        if (seedIdentity && isSameUnderlyingSong(seedIdentity, candId)) {
+          continue;
+        }
+        if (this.isSameArtistRecommendation(item, artistId, normSeedArtist)) {
+          distinctSeedTrackKeys.add(candId.normalizedBaseTitle);
+        } else {
+          distinctNonSeedInRadio.add(candId.normalizedPrimaryArtist);
+          radioNonSeedCount += 1;
+        }
+      }
+
+      const rawCandidates: DeezerSimilarRecommendation[] = [...radioTracks];
+
+      const needsRelatedSupplement =
+        radioTracks.length < take ||
+        distinctNonSeedInRadio.size < minDistinctArtists ||
+        radioNonSeedCount < Math.min(take, Math.max(3, minDistinctArtists));
+
+      if (needsRelatedSupplement && Date.now() >= this.publicRecommendCooldownUntilMs) {
+        const related = await this.getRelatedArtists(artistId, maxRelatedArtistsToFetch);
+        const targets = related.slice(0, maxRelatedArtistsToFetch);
+        const relatedTrackLists = await this.mapWithBoundedConcurrency(
+          targets,
+          DEEZER_REC_DEFAULTS.RELATED_CONCURRENCY,
+          async (rel) => {
+            if (Date.now() < this.publicRecommendCooldownUntilMs) return [];
+            return this.getArtistTopTracksForRecommendations(rel.id, 4, 'deezer_related');
+          },
+        );
+        for (const tops of relatedTrackLists) {
+          rawCandidates.push(...tops);
+        }
+      }
+
+      // Also fetch seed artist's own top tracks when distinct seed tracks < maxSeedArtistTracks
+      if (
+        maxSeedArtistTracks > 0 &&
+        distinctSeedTrackKeys.size < maxSeedArtistTracks &&
+        Date.now() >= this.publicRecommendCooldownUntilMs
+      ) {
+        const seedTopTracks = await this.getArtistTopTracksForRecommendations(
+          artistId,
+          Math.max(maxSeedArtistTracks * 2, 6),
+          'deezer_seed_top',
+        );
+        rawCandidates.push(...seedTopTracks);
+      }
+
+      const deduped = this.deduplicateAndExcludeSeed(
+        rawCandidates,
+        seedIdentity,
+        normSeedArtist,
+        normExcludeBase,
       );
-      for (const tops of relatedTrackLists) {
-        rawCandidates.push(...tops);
-      }
-    }
-
-    const deduped = this.deduplicateAndExcludeSeed(
-      rawCandidates,
-      normSeedArtist,
-      normExcludeTitle,
-    );
-    const diversified = this.diversifyAndInterleaveRecommendations(
-      deduped,
-      artistId,
-      normSeedArtist,
-      take,
-      maxSeedArtistTracks,
-      maxPerRelatedArtist,
-    );
-
-    if (diversified.length > 0) {
-      await this.setRecCached(
-        setCacheKey,
-        diversified,
-        DEEZER_REC_CACHE_TTLS_SEC.FINAL_RECOMMENDATIONS,
+      const diversified = this.diversifyAndInterleaveRecommendations(
+        deduped,
+        artistId,
+        normSeedArtist,
+        Math.max(take, 20),
+        maxSeedArtistTracks,
+        maxPerRelatedArtist,
       );
-    }
 
-    return diversified.slice(0, take);
+      if (diversified.length > 0) {
+        await this.setRecCached(
+          setCacheKey,
+          diversified,
+          DEEZER_REC_CACHE_TTLS_SEC.FINAL_RECOMMENDATIONS,
+        );
+      }
+
+      return diversified;
+    })().finally(() => {
+      if (this.inFlightRecommend.get(setCacheKey) === runPromise) {
+        this.inFlightRecommend.delete(setCacheKey);
+      }
+    });
+
+    this.inFlightRecommend.set(setCacheKey, runPromise);
+    const result = await runPromise;
+    return result.slice(0, take);
   }
 
   private normalizeRecommendationKey(raw: string): string {
@@ -900,25 +945,32 @@ export class DeezerProvider implements IMusicProvider {
 
   private deduplicateAndExcludeSeed(
     candidates: DeezerSimilarRecommendation[],
+    seedIdentity: BaseSongIdentity | null,
     normSeedArtist: string,
     normExcludeTitle: string,
   ): DeezerSimilarRecommendation[] {
     const deduped: DeezerSimilarRecommendation[] = [];
     const seenTrackIds = new Set<string>();
-    const seenSignatures = new Set<string>();
+    const seenBaseIdentities: BaseSongIdentity[] = [];
 
     for (const item of candidates) {
-      const normA = this.normalizeRecommendationKey(item.artistName);
-      const normT = this.normalizeRecommendationKey(item.trackName);
+      const candIdentity = extractBaseSongIdentity(item.trackName, item.artistName);
+      const normA = candIdentity.normalizedPrimaryArtist || this.normalizeRecommendationKey(item.artistName);
+      const normT = candIdentity.normalizedBaseTitle || this.normalizeRecommendationKey(item.trackName);
       if (!normA || !normT) continue;
+
+      if (seedIdentity && isSameUnderlyingSong(seedIdentity, candIdentity)) {
+        continue;
+      }
       if (normExcludeTitle && normSeedArtist && normA === normSeedArtist && normT === normExcludeTitle) {
         continue;
       }
       if (item.deezerTrackId && seenTrackIds.has(item.deezerTrackId)) continue;
-      const sig = `${normA}|${normT}`;
-      if (seenSignatures.has(sig)) continue;
+      if (seenBaseIdentities.some((seen) => isSameUnderlyingSong(seen, candIdentity))) {
+        continue;
+      }
       if (item.deezerTrackId) seenTrackIds.add(item.deezerTrackId);
-      seenSignatures.add(sig);
+      seenBaseIdentities.push(candIdentity);
       deduped.push(item);
     }
 
@@ -938,9 +990,13 @@ export class DeezerProvider implements IMusicProvider {
 
     for (const item of candidates) {
       if (this.isSameArtistRecommendation(item, seedArtistId, normSeedArtist)) {
-        seedBucket.push(item);
+        if (!item.deezerTrackId || !seedBucket.some((s) => s.deezerTrackId === item.deezerTrackId)) {
+          seedBucket.push(item);
+        }
       } else {
-        const artistKey = this.normalizeRecommendationKey(item.artistName);
+        const artistKey =
+          extractBaseSongIdentity(item.trackName, item.artistName).normalizedPrimaryArtist ||
+          this.normalizeRecommendationKey(item.artistName);
         if (!relatedBuckets.has(artistKey)) {
           relatedBuckets.set(artistKey, []);
         }
@@ -948,11 +1004,20 @@ export class DeezerProvider implements IMusicProvider {
       }
     }
 
+    // Prefer studio (non-alternate) seed tracks ahead of remixes/live versions of distinct songs
+    seedBucket.sort((a, b) => {
+      const aAlt = extractBaseSongIdentity(a.trackName, a.artistName).isAlternateVersion ? 1 : 0;
+      const bAlt = extractBaseSongIdentity(b.trackName, b.artistName).isAlternateVersion ? 1 : 0;
+      return aAlt - bAlt;
+    });
+
+    const cappedSeed = seedBucket.slice(0, maxSeedArtistTracks);
     const picked: DeezerSimilarRecommendation[] = [];
     const pickedTrackKeys = new Set<string>();
     const addPicked = (item: DeezerSimilarRecommendation): boolean => {
       if (picked.length >= limit) return false;
-      const key = item.deezerTrackId || `${this.normalizeRecommendationKey(item.artistName)}|${this.normalizeRecommendationKey(item.trackName)}`;
+      const candId = extractBaseSongIdentity(item.trackName, item.artistName);
+      const key = item.deezerTrackId || candId.dedupeKey || `${item.artistName}|${item.trackName}`;
       if (pickedTrackKeys.has(key)) return false;
       pickedTrackKeys.add(key);
       picked.push(item);
@@ -960,34 +1025,28 @@ export class DeezerProvider implements IMusicProvider {
     };
 
     const artistKeys = Array.from(relatedBuckets.keys());
+    let seedIdx = 0;
+
     for (let round = 0; round < maxPerRelatedArtist && picked.length < limit; round++) {
-      for (const aKey of artistKeys) {
-        const bucket = relatedBuckets.get(aKey)!;
+      for (let i = 0; i < artistKeys.length && picked.length < limit; i++) {
+        const bucket = relatedBuckets.get(artistKeys[i])!;
         if (round < bucket.length) {
           addPicked(bucket[round]);
         }
-        if (picked.length >= limit) break;
-      }
-      // Place capped seed-artist discovery after first round of related artists
-      if (round === 0 && maxSeedArtistTracks > 0 && picked.length < limit) {
-        for (const sItem of seedBucket.slice(0, maxSeedArtistTracks)) {
-          addPicked(sItem);
+        // Interleave seed-artist tracks periodically alongside related artists
+        if (seedIdx < cappedSeed.length && (round === 0 || i % 2 === 1) && picked.length < limit) {
+          if (i % 2 === 0 || artistKeys.length <= 2) {
+            addPicked(cappedSeed[seedIdx++]);
+          }
         }
       }
-    }
-
-    if (artistKeys.length === 0 && maxSeedArtistTracks > 0) {
-      for (const sItem of seedBucket.slice(0, maxSeedArtistTracks)) {
-        addPicked(sItem);
+      if (seedIdx < cappedSeed.length && picked.length < limit) {
+        addPicked(cappedSeed[seedIdx++]);
       }
     }
 
-    // Graceful backfill if diversity caps leave fewer than limit tracks
-    if (picked.length < limit) {
-      for (const item of candidates) {
-        addPicked(item);
-        if (picked.length >= limit) break;
-      }
+    while (seedIdx < cappedSeed.length && picked.length < limit) {
+      addPicked(cappedSeed[seedIdx++]);
     }
 
     return picked;
@@ -1078,7 +1137,7 @@ export class DeezerProvider implements IMusicProvider {
 
   private mapPublicRecommendTracks(
     rows: DeezerApiTrack[],
-    source: 'deezer_radio' | 'deezer_related',
+    source: 'deezer_radio' | 'deezer_seed_top' | 'deezer_related',
   ): DeezerSimilarRecommendation[] {
     const mapped: DeezerSimilarRecommendation[] = [];
     for (const t of rows) {
@@ -1091,6 +1150,9 @@ export class DeezerProvider implements IMusicProvider {
         trackName,
         ...(t.id ? { deezerTrackId: String(t.id) } : {}),
         ...(t.artist?.id ? { deezerArtistId: String(t.artist.id) } : {}),
+        ...(typeof t.duration === 'number' && t.duration > 0
+          ? { durationMs: Math.round(t.duration * 1000) }
+          : {}),
         source,
       });
     }

@@ -2682,7 +2682,7 @@ export const playbackService = {
     const upcoming = queueState.items.slice(queueState.currentIndex + 1);
     const manualUpcoming = upcoming.filter((i) => i.origin !== 'smart');
     const smartUpcoming = upcoming.filter((i) => i.origin === 'smart');
-    if (!options?.force && smartUpcoming.length >= 3) return;
+    if (!options?.force && smartUpcoming.length >= 4) return;
 
     const epochAtStart = queueState.mutationEpoch;
     queueState.setSmartLoading(true);
@@ -2711,11 +2711,12 @@ export const playbackService = {
           ...(!options?.force ? smartUpcoming.map((i) => i.id) : []),
         ].filter(isCanonicalUuid),
         recentlyPlayedTrackIds: queueState.recentlyPlayedIds.filter(isCanonicalUuid),
-        limit: 4,
+        limit: 8,
       });
 
       const mapped: QueueItem[] = (res.candidates || []).map((c) => ({
         id: c.track.id,
+        canonicalTrackId: c.track.canonicalTrackId,
         title: c.track.title,
         artist: c.track.artistName || c.track.artist?.name || 'Unknown Artist',
         album: c.track.albumTitle || c.track.album?.title || undefined,

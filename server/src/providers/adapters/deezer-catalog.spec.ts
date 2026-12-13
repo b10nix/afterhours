@@ -329,17 +329,32 @@ describe('DeezerProvider — M8.1 Album & Artist Catalog', () => {
           json: async () => ({
             data: [{ id: 1001, title: 'D.A.N.C.E.', readable: true, artist: { id: 6404, name: 'Justice' } }],
           }),
+        })
+        // 5. /artist/27/top (seed-artist top-up since radio only had 2 distinct seed tracks)
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [
+              { id: 3135569, title: 'Instant Crush', readable: true, artist: { id: 27, name: 'Daft Punk' } },
+              { id: 3135570, title: 'Digital Love (Live)', readable: true, artist: { id: 27, name: 'Daft Punk' } },
+            ],
+          }),
         });
       global.fetch = mockFetch as any;
 
-      const first = await cachedProvider.getSimilarTrackRecommendations('Daft Punk', 'Digital Love', 6);
-      expect(first.some((t) => t.trackName === 'Digital Love')).toBe(false);
-      // Distinct artists present and interleaved (Kavinsky, M83, Justice, max 1-2 from seed/related)
-      expect(first[0].artistName).toBe('Kavinsky');
-      expect(first[1].artistName).toBe('M83');
-      expect(first[2].artistName).toBe('Justice');
+      const first = await cachedProvider.getSimilarTrackRecommendations('Daft Punk', 'Digital Love', 8);
+      expect(first.some((t) => t.trackName.toLowerCase().includes('digital love'))).toBe(false);
+      // Distinct artists interleaved alongside distinct seed-artist tracks (up to 3)
+      const artists = new Set(first.map((t) => t.artistName));
+      expect(artists.has('Kavinsky')).toBe(true);
+      expect(artists.has('M83')).toBe(true);
+      expect(artists.has('Justice')).toBe(true);
+      expect(artists.has('Daft Punk')).toBe(true);
       const kavinskyCount = first.filter((t) => t.artistName === 'Kavinsky').length;
+      const daftPunkCount = first.filter((t) => t.artistName === 'Daft Punk').length;
       expect(kavinskyCount).toBeLessThanOrEqual(2);
+      expect(daftPunkCount).toBeLessThanOrEqual(3);
       expect(redisMock.set).toHaveBeenCalledWith(
         'deezer:rec:v1:artist-id:daft punk',
         { artistId: '27' },
@@ -361,14 +376,14 @@ describe('DeezerProvider — M8.1 Album & Artist Catalog', () => {
         43200,
       );
       expect(redisMock.set).toHaveBeenCalledWith(
-        'deezer:rec:v1:set:27:digital love',
+        'smartqueue:v2:deezer:rec:27:digital love:s3:r2',
         expect.any(Array),
         21600,
       );
 
       // Cached on repeated call
       const callsBefore = mockFetch.mock.calls.length;
-      const second = await cachedProvider.getSimilarTrackRecommendations('Daft Punk', 'Digital Love', 6);
+      const second = await cachedProvider.getSimilarTrackRecommendations('Daft Punk', 'Digital Love', 8);
       expect(second).toHaveLength(first.length);
       expect(mockFetch).toHaveBeenCalledTimes(callsBefore);
     });
@@ -475,6 +490,78 @@ describe('DeezerProvider — M8.1 Album & Artist Catalog', () => {
       expect(await provider.getArtistRadio('30', 5)).toEqual([]);
       expect(await provider.getRelatedArtists('31', 5)).toEqual([]);
       expect(rateLimitFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('V2 excludes alternate versions, fetches seed top-up up to 3 distinct tracks, avoids overflow padding, and single-flights', async () => {
+      let resolveRadio!: (val: any) => void;
+      const slowFetch = jest
+        .fn()
+        // 1. /artist/12246/radio (deferred to test concurrent single-flight)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveRadio = resolve;
+            }),
+        )
+        // 2. /artist/12246/related -> []
+        .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ data: [] }) })
+        // 3. /artist/12246/top -> adds You Belong With Me & White Horse & Fifteen
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [
+              { id: 20, title: 'Love Story', readable: true, artist: { id: 12246, name: 'Taylor Swift' } },
+              { id: 21, title: 'You Belong With Me', readable: true, artist: { id: 12246, name: 'Taylor Swift' } },
+              { id: 22, title: 'White Horse', readable: true, artist: { id: 12246, name: 'Taylor Swift' } },
+              { id: 23, title: 'Fifteen', readable: true, artist: { id: 12246, name: 'Taylor Swift' } },
+            ],
+          }),
+        });
+      global.fetch = slowFetch as any;
+
+      const p1 = provider.getSimilarTrackRecommendations('Taylor Swift', 'Love Story', 8, {
+        artistId: '12246',
+      });
+      const p2 = provider.getSimilarTrackRecommendations('Taylor Swift', 'Love Story', 8, {
+        artistId: '12246',
+      });
+
+      // Wait microtasks for p1 & p2 to enter /radio fetch
+      for (let i = 0; i < 10 && !resolveRadio; i++) {
+        await Promise.resolve();
+      }
+      resolveRadio({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [
+            { id: 1, title: "Love Story (Taylor's Version)", readable: true, artist: { id: 12246, name: 'Taylor Swift' } },
+            { id: 2, title: 'Love Story (Live)', readable: true, artist: { id: 12246, name: 'Taylor Swift' } },
+            { id: 3, title: 'Speak Now', readable: true, artist: { id: 12246, name: 'Taylor Swift' } },
+            { id: 4, title: 'Speak Now (Acoustic)', readable: true, artist: { id: 12246, name: 'Taylor Swift' } },
+            { id: 10, title: 'Rel Track 1', readable: true, artist: { id: 500, name: 'Kacey Musgraves' } },
+            { id: 11, title: 'Rel Track 2', readable: true, artist: { id: 500, name: 'Kacey Musgraves' } },
+            { id: 12, title: 'Rel Track 3', readable: true, artist: { id: 500, name: 'Kacey Musgraves' } },
+            { id: 13, title: 'Rel Track 4', readable: true, artist: { id: 500, name: 'Kacey Musgraves' } },
+          ],
+        }),
+      });
+
+      // Wait for microtasks to trigger remaining fetches cleanly
+      const [recs1, recs2] = await Promise.all([p1, p2]);
+      expect(recs1).toEqual(recs2);
+      expect(slowFetch).toHaveBeenCalledTimes(3); // /radio, /related, /top (no duplicate concurrent fetch)
+
+      const titles = recs1.map((r) => r.trackName.toLowerCase());
+      expect(titles.some((t) => t.includes('love story'))).toBe(false);
+      expect(titles.filter((t) => t.includes('speak now'))).toHaveLength(1);
+      // Enforces max 2 per related artist (Rel Track 3 & 4 must NOT overflow pad into the list!)
+      const kaceyCount = recs1.filter((r) => r.artistName === 'Kacey Musgraves').length;
+      expect(kaceyCount).toBeLessThanOrEqual(2);
+      // Up to 3 distinct Taylor Swift tracks
+      const taylorCount = recs1.filter((r) => r.artistName === 'Taylor Swift').length;
+      expect(taylorCount).toBeLessThanOrEqual(3);
     });
   });
 });

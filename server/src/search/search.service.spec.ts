@@ -7,6 +7,7 @@ import {
   Profile,
   Room,
   Track,
+  VisibilityLevel,
 } from '../database/entities';
 import { ProviderManagerService } from '../providers/provider-manager.service';
 import { SearchService } from './search.service';
@@ -183,5 +184,24 @@ describe('SearchService', () => {
     const artistRes = await wiredService.search('daft', 'artists', 10, undefined, 1);
     expect(mockDiscovery.searchArtists).toHaveBeenCalledWith('daft', 1, 10);
     expect(artistRes.artistsMeta).toMatchObject({ providerStatus: 'unavailable', availabilityReason: 'region_restricted' });
+  });
+
+  it('filters people search by both isPublic: true and currentlyListeningVisibility: public', async () => {
+    mockProfileRepo.find.mockClear();
+    await service.search('Alice', 'people', 10);
+    expect(mockProfileRepo.find).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: [
+          expect.objectContaining({
+            isPublic: true,
+            currentlyListeningVisibility: VisibilityLevel.Public,
+          }),
+          expect.objectContaining({
+            isPublic: true,
+            currentlyListeningVisibility: VisibilityLevel.Public,
+          }),
+        ],
+      }),
+    );
   });
 });
