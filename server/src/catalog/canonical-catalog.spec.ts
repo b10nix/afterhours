@@ -616,4 +616,153 @@ describe('M8.0 CanonicalTrack Identity, Matching, TrackAsset & Compatibility', (
       expect(recovered.canonicalTrack.id).toBe(existingCanon.id);
     });
   });
+
+  describe('Batch 1 Stage 1 & 2 — Canonical Uploader Cleanup & Deezer Metadata-Only Isolation', () => {
+    it('prevents YouTube/SoundCloud uploader channels from polluting CanonicalTrack across original, remix, live, acoustic, slowed, sped up, feat, and hyphenated titles', async () => {
+      // 1. YouTube lyrics channel + Artist - Song Title
+      const ytLyric = await catalog.normalizeProviderTrack({
+        id: 'youtube:yt-cruel-1',
+        provider: 'youtube',
+        externalId: 'yt-cruel-1',
+        title: 'Taylor Swift - Cruel Summer (Lyrics)',
+        artistName: 'Lyrics4U',
+        uploaderName: 'Lyrics4U',
+        durationMs: 178000,
+        sourceAttribution: 'YouTube',
+        isPlayable: true,
+        isAvailable: true,
+        playbackCapabilities: { streamType: 'direct_url', seekable: true },
+      });
+      expect(ytLyric.canonicalTrack.primaryArtist).toBe('Taylor Swift');
+      expect(ytLyric.canonicalTrack.title).toBe('Cruel Summer');
+      expect(ytLyric.canonicalTrack.versionType).toBe(CanonicalVersionType.Original);
+      expect((ytLyric.asset.originalMetadata as any)?.uploaderName).toBe('Lyrics4U');
+
+      // 2. SoundCloud uploader + Artist - Song Title merges into same CanonicalTrack
+      const scUpload = await catalog.normalizeProviderTrack({
+        id: 'soundcloud:hyuraa/cruel-summer',
+        provider: 'soundcloud',
+        externalId: 'hyuraa/cruel-summer',
+        title: 'Taylor Swift - Cruel Summer [Official Audio]',
+        artistName: 'hyuraa_',
+        uploaderName: 'hyuraa_',
+        durationMs: 178500,
+        sourceAttribution: 'SoundCloud',
+        isPlayable: true,
+        isAvailable: true,
+        playbackCapabilities: { streamType: 'direct_url', seekable: true },
+      });
+      expect(scUpload.canonicalTrack.id).toBe(ytLyric.canonicalTrack.id);
+
+      // 3. Featuring/collaboration title preserves both primary and featured artists
+      const featTrack = await catalog.normalizeProviderTrack({
+        id: 'youtube:yt-fortnight',
+        provider: 'youtube',
+        externalId: 'yt-fortnight',
+        title: 'Taylor Swift - Fortnight (feat. Post Malone) (Lyrics)',
+        artistName: '7clouds',
+        uploaderName: '7clouds',
+        durationMs: 228000,
+        sourceAttribution: 'YouTube',
+        isPlayable: true,
+        isAvailable: true,
+        playbackCapabilities: { streamType: 'direct_url', seekable: true },
+      });
+      expect(featTrack.canonicalTrack.primaryArtist).toBe('Taylor Swift');
+      expect(featTrack.canonicalTrack.artists).toEqual(
+        expect.arrayContaining(['Taylor Swift', 'Post Malone']),
+      );
+
+      // 4. Hyphenated title without spaced Artist - Title stays intact
+      const hyphenTrack = await catalog.normalizeProviderTrack({
+        id: 'youtube:yt-antihero',
+        provider: 'youtube',
+        externalId: 'yt-antihero',
+        title: 'Anti-Hero (Official Music Video)',
+        artistName: 'Taylor Swift',
+        isOfficialArtist: true,
+        durationMs: 200000,
+        sourceAttribution: 'YouTube',
+        isPlayable: true,
+        isAvailable: true,
+        playbackCapabilities: { streamType: 'direct_url', seekable: true },
+      });
+      expect(hyphenTrack.canonicalTrack.primaryArtist).toBe('Taylor Swift');
+      expect(hyphenTrack.canonicalTrack.title).toBe('Anti-Hero');
+
+      // 5 & 6. Remix, Live, Acoustic, Slowed, Sped Up stay separate CanonicalTrack versions
+      const versionCases: Array<[string, CanonicalVersionType]> = [
+        ['Taylor Swift - Cruel Summer (LP Giobbi Remix)', CanonicalVersionType.Remix],
+        ['Taylor Swift - Cruel Summer (Live at The Eras Tour)', CanonicalVersionType.Live],
+        ['Taylor Swift - Cruel Summer (Acoustic)', CanonicalVersionType.Acoustic],
+        ['Taylor Swift - Cruel Summer (Slowed + Reverb)', CanonicalVersionType.Slowed],
+        ['Taylor Swift - Cruel Summer (Sped Up)', CanonicalVersionType.SpedUp],
+      ];
+      for (let i = 0; i < versionCases.length; i++) {
+        const [vTitle, expectedVersion] = versionCases[i];
+        const vRes = await catalog.normalizeProviderTrack({
+          id: `youtube:yt-ver-${i}`,
+          provider: 'youtube',
+          externalId: `yt-ver-${i}`,
+          title: vTitle,
+          artistName: '7clouds',
+          durationMs: 178000,
+          sourceAttribution: 'YouTube',
+          isPlayable: true,
+          isAvailable: true,
+          playbackCapabilities: { streamType: 'direct_url', seekable: true },
+        });
+        expect(vRes.canonicalTrack.id).not.toBe(ytLyric.canonicalTrack.id);
+        expect(vRes.canonicalTrack.primaryArtist).toBe('Taylor Swift');
+        expect(vRes.canonicalTrack.versionType).toBe(expectedVersion);
+      }
+
+      // 7. Missing/ambiguous artist preserves Unknown Artist cleanly
+      const unknownTrack = await catalog.normalizeProviderTrack({
+        id: 'youtube:yt-ambig',
+        provider: 'youtube',
+        externalId: 'yt-ambig',
+        title: 'Untitled Late Night Sketch',
+        artistName: '',
+        durationMs: 190000,
+        sourceAttribution: 'YouTube',
+        isPlayable: true,
+        isAvailable: true,
+        playbackCapabilities: { streamType: 'direct_url', seekable: true },
+      });
+      expect(unknownTrack.canonicalTrack.primaryArtist).toBe('Unknown Artist');
+
+      // 8. Repeated normalization is idempotent without identity corruption or duplicate asset
+      const repeated = await catalog.normalizeProviderTrack({
+        id: 'youtube:yt-cruel-1',
+        provider: 'youtube',
+        externalId: 'yt-cruel-1',
+        title: 'Taylor Swift - Cruel Summer (Lyrics)',
+        artistName: 'Lyrics4U',
+        uploaderName: 'Lyrics4U',
+        durationMs: 178000,
+        sourceAttribution: 'YouTube',
+        isPlayable: true,
+        isAvailable: true,
+        playbackCapabilities: { streamType: 'direct_url', seekable: true },
+      });
+      expect(repeated.canonicalTrack.id).toBe(ytLyric.canonicalTrack.id);
+      expect(repeated.asset.id).toBe(ytLyric.asset.id);
+      expect(repeated.canonicalTrack.primaryArtist).toBe('Taylor Swift');
+    });
+
+    it('never classifies Deezer metadata/previews as full-track PlayableAsset even on direct upsert without explicit verified stream', async () => {
+      const dzUpsert = await catalog.upsertProviderTrackAsset({
+        provider: 'deezer',
+        providerTrackId: 'dz-preview-coerce',
+        title: 'Midnight City',
+        artistName: 'M83',
+        durationMs: 243000,
+      });
+
+      expect(dzUpsert.asset.sourceKind).toBe(TrackAssetSourceKind.CatalogMetadata);
+      expect(dzUpsert.asset.availabilityState).toBe(TrackAssetAvailabilityState.PreviewOnly);
+      expect(dzUpsert.asset.playbackCapability).not.toBe(TrackAssetPlaybackCapability.Stream);
+    });
+  });
 });

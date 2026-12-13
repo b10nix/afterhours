@@ -36,6 +36,21 @@ describe('Client Search Relevance, Preview Exclusion & Backend Parity', () => {
           durationMs: 30_000,
           isPreviewOnly: true,
           isPlayable: false,
+          hasFullTrackPlayback: false,
+          hasPreviewOnlyPlayback: true,
+        }),
+      ),
+    ).toBe(true);
+
+    expect(
+      isPreviewOnlyClientTrack(
+        makeExternalTrack({
+          provider: 'deezer',
+          externalId: 'dz-meta-only',
+          durationMs: 210_000,
+          isPreviewOnly: false,
+          isPlayable: true,
+          hasFullTrackPlayback: false,
         }),
       ),
     ).toBe(true);

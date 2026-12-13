@@ -1736,11 +1736,6 @@ export const playbackService = {
           pendingTrackSelection.inFlight = false;
         }
 
-        addToast({
-          type: 'success',
-          message: `Playing "${track.title}" in ${roomCtx.room.title}`,
-        });
-
         return true;
       } catch (err: any) {
         if (
@@ -1887,10 +1882,6 @@ export const playbackService = {
       }
 
       console.log(`[PlaybackService] Personal playback connected at +${Math.round(performance.now() - t0)}ms`);
-      addToast({
-        type: 'success',
-        message: `Playing "${track.title}" in Personal Listening`,
-      });
 
       void this.refreshPersonalSmartQueue();
 

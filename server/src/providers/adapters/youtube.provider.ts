@@ -20,6 +20,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { resolveConservativeArtistTitle } from '../../common/title-cleaner';
 import { RedisCacheService } from '../cache/redis-cache.service';
 import {
   ExternalDiscoveryResponse,
@@ -165,15 +166,24 @@ export class YouTubeProvider implements IMusicProvider {
             continue;
           }
 
-          const artistName = entry.uploader || entry.channel || 'YouTube Creator';
+          const rawChannel = entry.uploader || entry.channel || 'YouTube Creator';
+          const cleaned = resolveConservativeArtistTitle({
+            title,
+            artistName: rawChannel,
+            uploaderName: rawChannel,
+            provider: this.id,
+          });
           const artworkUrl = `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
 
           tracks.push({
             id: `youtube:${id}`,
             provider: this.id,
             externalId: id,
-            title,
-            artistName,
+            title: cleaned.title,
+            artistName: cleaned.artistName,
+            ...(rawChannel !== cleaned.artistName
+              ? { uploaderName: rawChannel, artists: cleaned.artists }
+              : {}),
             durationMs: Math.round(durationSec * 1000),
             artworkUrl,
             sourceAttribution: 'YouTube',
@@ -286,12 +296,22 @@ export class YouTubeProvider implements IMusicProvider {
       const entry = JSON.parse(stdout) as YtdlpJsonDump;
 
       const durationSec = entry.duration || 0;
+      const rawChannel = entry.uploader || entry.channel || 'YouTube Creator';
+      const cleaned = resolveConservativeArtistTitle({
+        title: entry.title || 'Untitled Track',
+        artistName: rawChannel,
+        uploaderName: rawChannel,
+        provider: this.id,
+      });
       const track: NormalizedTrack = {
         id: `youtube:${cleanId}`,
         provider: this.id,
         externalId: cleanId,
-        title: entry.title || 'Untitled Track',
-        artistName: entry.uploader || entry.channel || 'YouTube Creator',
+        title: cleaned.title,
+        artistName: cleaned.artistName,
+        ...(rawChannel !== cleaned.artistName
+          ? { uploaderName: rawChannel, artists: cleaned.artists }
+          : {}),
         durationMs: Math.round(durationSec * 1000),
         artworkUrl: entry.thumbnail || `https://i.ytimg.com/vi/${cleanId}/hqdefault.jpg`,
         sourceAttribution: 'YouTube',

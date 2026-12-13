@@ -107,6 +107,10 @@ export function isPreviewOnlyTrack(
     | (Partial<NormalizedTrack> & {
         isPreviewOnly?: boolean;
         isPlayable?: boolean;
+        metadataAvailable?: boolean;
+        hasFullTrackPlayback?: boolean;
+        hasPreviewOnlyPlayback?: boolean;
+        playbackVerified?: boolean;
         provider?: string;
         preferredProvider?: string | null;
         playbackCapabilities?: { streamType?: string };
@@ -117,6 +121,8 @@ export function isPreviewOnlyTrack(
   if (!track) return true;
   if (track.isPreviewOnly === true) return true;
   if (track.isPlayable === false) return true;
+  if (track.hasFullTrackPlayback === false) return true;
+  if (track.hasPreviewOnlyPlayback === true && track.hasFullTrackPlayback !== true) return true;
   if (track.playbackCapabilities?.streamType === 'none') return true;
 
   const effectiveProvider = (track.preferredProvider || track.provider || '')

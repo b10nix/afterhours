@@ -29,6 +29,8 @@ export function isPreviewOnlyClientTrack(
         preferredProvider?: string | null;
         isPreviewOnly?: boolean | null;
         isPlayable?: boolean | null;
+        hasFullTrackPlayback?: boolean | null;
+        hasPreviewOnlyPlayback?: boolean | null;
         playbackCapabilities?: { streamType?: string } | null;
         streamType?: string | null;
       }
@@ -37,6 +39,8 @@ export function isPreviewOnlyClientTrack(
 ): boolean {
   if (!track) return true;
   if (track.isPreviewOnly === true) return true;
+  if (track.hasFullTrackPlayback === false) return true;
+  if (track.hasPreviewOnlyPlayback === true && track.hasFullTrackPlayback !== true) return true;
   if (track.playbackCapabilities?.streamType === 'none') return true;
   const provider = (track.preferredProvider || track.provider || '').toLowerCase().trim();
   if (track.isPlayable === false && !track.preferredProvider) {

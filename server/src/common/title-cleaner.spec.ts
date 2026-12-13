@@ -4,6 +4,7 @@ import {
   normalizeForRecommendationSeed,
   extractBaseSongIdentity,
   isSameUnderlyingSong,
+  resolveConservativeArtistTitle,
 } from './title-cleaner';
 
 describe('normalizeTrackMetadata', () => {
@@ -196,5 +197,92 @@ describe('extractBaseSongIdentity & isSameUnderlyingSong (Smart Queue V2)', () =
     const cjkB = extractBaseSongIdentity('アイドル (Official Music Video)', 'YOASOBI');
     expect(cjkA.normalizedBaseTitle).toBe('アイドル');
     expect(isSameUnderlyingSong(cjkA, cjkB)).toBe(true);
+  });
+});
+
+describe('resolveConservativeArtistTitle (Batch 1 Stage 1)', () => {
+  it('separates actual Artist - Title on lyrics/fan uploaders while preserving uploaderName', () => {
+    const ytLyric = resolveConservativeArtistTitle({
+      title: 'Taylor Swift - Cruel Summer (Lyrics)',
+      artistName: 'Lyrics4U',
+      uploaderName: 'Lyrics4U',
+      provider: 'youtube',
+    });
+    expect(ytLyric.artistName).toBe('Taylor Swift');
+    expect(ytLyric.title).toBe('Cruel Summer');
+    expect(ytLyric.uploaderName).toBe('Lyrics4U');
+
+    const scFan = resolveConservativeArtistTitle({
+      title: 'M83 - Midnight City [Official Audio]',
+      artistName: 'hyuraa_',
+      uploaderName: 'hyuraa_',
+      provider: 'soundcloud',
+    });
+    expect(scFan.artistName).toBe('M83');
+    expect(scFan.title).toBe('Midnight City');
+    expect(scFan.uploaderName).toBe('hyuraa_');
+  });
+
+  it('prefers legitimate explicit artist over uploader and avoids splitting hyphenated or version-suffixed titles', () => {
+    const explicit = resolveConservativeArtistTitle({
+      title: 'Passionfruit',
+      artistName: 'Drake',
+      explicitArtist: 'Drake',
+      uploaderName: 'Music Hunter',
+      provider: 'soundcloud',
+    });
+    expect(explicit.artistName).toBe('Drake');
+    expect(explicit.title).toBe('Passionfruit');
+    expect(explicit.uploaderName).toBe('Music Hunter');
+
+    const hyphenated = resolveConservativeArtistTitle({
+      title: 'Anti-Hero',
+      artistName: 'Taylor Swift',
+      isOfficialArtist: true,
+      provider: 'youtube',
+    });
+    expect(hyphenated.artistName).toBe('Taylor Swift');
+    expect(hyphenated.title).toBe('Anti-Hero');
+    expect(hyphenated.splitApplied).toBe(false);
+
+    const remaster = resolveConservativeArtistTitle({
+      title: 'Bohemian Rhapsody - Remastered 2011',
+      artistName: 'Queen',
+      isOfficialArtist: true,
+      provider: 'youtube',
+    });
+    expect(remaster.artistName).toBe('Queen');
+    expect(remaster.title).toBe('Bohemian Rhapsody - Remastered 2011');
+    expect(remaster.splitApplied).toBe(false);
+
+    const partTitle = resolveConservativeArtistTitle({
+      title: 'Part I - The Awakening',
+      artistName: 'Chamber Orchestra',
+      provider: 'youtube',
+    });
+    expect(partTitle.artistName).toBe('Chamber Orchestra');
+    expect(partTitle.title).toBe('Part I - The Awakening');
+    expect(partTitle.splitApplied).toBe(false);
+  });
+
+  it('preserves featuring artists, distinct versions, and ambiguous/missing artist safely', () => {
+    const feat = resolveConservativeArtistTitle({
+      title: 'Taylor Swift - Fortnight (feat. Post Malone) [Slowed + Reverb] (Lyrics)',
+      artistName: '7clouds',
+      uploaderName: '7clouds',
+      provider: 'youtube',
+    });
+    expect(feat.primaryArtist).toBe('Taylor Swift');
+    expect(feat.artists).toEqual(['Taylor Swift', 'Post Malone']);
+    expect(feat.title).toContain('Slowed + Reverb');
+
+    const ambiguous = resolveConservativeArtistTitle({
+      title: 'Midnight Echo',
+      artistName: '',
+      provider: 'youtube',
+    });
+    expect(ambiguous.artistName).toBe('Unknown Artist');
+    expect(ambiguous.title).toBe('Midnight Echo');
+    expect(ambiguous.confidence).toBe('low');
   });
 });

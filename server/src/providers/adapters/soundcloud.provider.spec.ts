@@ -94,7 +94,7 @@ describe('SoundCloudProvider & Preview Detection', () => {
 
       jest.spyOn(provider, 'runYtdlp').mockResolvedValueOnce(ndjson);
 
-      const results = await provider.searchTracks('test query', 5);
+      const results = await provider.searchTracks('Full Track', 5);
       expect(results).toHaveLength(1);
       expect(results[0]).toMatchObject({
         id: 'soundcloud:artist-a/full-track',
@@ -424,6 +424,145 @@ describe('SoundCloudProvider & Preview Detection', () => {
       expect(spawnCalls[1].args).not.toContain('aac_adtstoasc');
 
       await fs.promises.rm(tempDir, { recursive: true, force: true });
+    });
+  });
+
+  describe('Batch 1 Stage 1 — SoundCloud Uploader Normalization & Search Quality Filtering', () => {
+    it('extracts actual Artist - Title when SoundCloud uploader is a fan/lyric account while preferring explicit raw.artist', () => {
+      const provider = new SoundCloudProvider();
+      const fromFanUploader = provider.normalizeTrack({
+        id: '501',
+        title: 'Taylor Swift - Cruel Summer (Lyrics)',
+        uploader: 'hyuraa_',
+        duration: 178,
+        webpage_url: 'https://soundcloud.com/hyuraa/taylor-swift-cruel-summer',
+      });
+      expect(fromFanUploader?.artistName).toBe('Taylor Swift');
+      expect(fromFanUploader?.title).toBe('Cruel Summer');
+      expect(fromFanUploader?.uploaderName).toBe('hyuraa_');
+
+      const withExplicitArtist = provider.normalizeTrack({
+        id: '502',
+        title: 'Passionfruit',
+        artist: 'Drake',
+        uploader: 'Music Hunter',
+        duration: 298,
+        webpage_url: 'https://soundcloud.com/music-hunter/passionfruit',
+      });
+      expect(withExplicitArtist?.artistName).toBe('Drake');
+      expect(withExplicitArtist?.title).toBe('Passionfruit');
+      expect(withExplicitArtist?.uploaderName).toBe('Music Hunter');
+    });
+
+    it('keeps exact, partial valid, missing-duration, and short ALLOW tracks while rejecting wrong artist, 1-token noise, podcasts, unrelated mixes, and wrong versions', async () => {
+      const provider = new SoundCloudProvider();
+      const ndjson = [
+        // Exact match
+        JSON.stringify({
+          id: 1,
+          title: 'Taylor Swift - Cruel Summer',
+          uploader: 'TaylorSwiftOfficial',
+          duration: 178,
+          webpage_url: 'https://soundcloud.com/taylor/cruel-summer',
+        }),
+        // Partial but valid title match by right artist
+        JSON.stringify({
+          id: 2,
+          title: 'Cruel',
+          artist: 'Taylor Swift',
+          uploader: 'taylorswift',
+          duration: 175,
+          webpage_url: 'https://soundcloud.com/taylor/cruel',
+        }),
+        // Missing duration (0 / omitted)
+        JSON.stringify({
+          id: 3,
+          title: 'Taylor Swift - Cruel Summer',
+          uploader: 'fan_upload',
+          webpage_url: 'https://soundcloud.com/fan/cruel-summer-nodur',
+        }),
+        // Short legitimate ALLOW track (<31s with policy ALLOW)
+        JSON.stringify({
+          id: 4,
+          title: 'Taylor Swift - Cruel Summer (Intro)',
+          artist: 'Taylor Swift',
+          duration: 22,
+          policy: 'ALLOW',
+          webpage_url: 'https://soundcloud.com/taylor/intro',
+        }),
+        // Wrong artist with identical title
+        JSON.stringify({
+          id: 5,
+          title: 'Cruel Summer',
+          artist: 'Bananarama',
+          uploader: 'Bananarama',
+          duration: 215,
+          webpage_url: 'https://soundcloud.com/bananarama/cruel-summer',
+        }),
+        // One-token accidental match
+        JSON.stringify({
+          id: 6,
+          title: 'Summer Vibes Pool Party',
+          uploader: 'DJ Random',
+          duration: 195,
+          webpage_url: 'https://soundcloud.com/dj/summer-vibes',
+        }),
+        // Podcast / non-music item
+        JSON.stringify({
+          id: 7,
+          title: 'Taylor Swift Cruel Summer Breakdown Podcast Episode 12',
+          uploader: 'MusicTalk',
+          duration: 2700,
+          webpage_url: 'https://soundcloud.com/talk/ep12',
+        }),
+        // Unrelated mix / compilation
+        JSON.stringify({
+          id: 8,
+          title: 'Cruel Summer Pop Megamix Compilation 2026',
+          uploader: 'ClubMixes',
+          duration: 1800,
+          webpage_url: 'https://soundcloud.com/mixes/megamix',
+        }),
+        // Different-version mismatches (Nightcore / Acoustic / Remix / Slowed)
+        JSON.stringify({
+          id: 9,
+          title: 'Taylor Swift - Cruel Summer (Nightcore)',
+          uploader: 'NightcoreFan',
+          duration: 150,
+          webpage_url: 'https://soundcloud.com/nc/cruel-summer',
+        }),
+        JSON.stringify({
+          id: 10,
+          title: 'Taylor Swift - Cruel Summer (Acoustic)',
+          uploader: 'Taylor Swift',
+          duration: 180,
+          webpage_url: 'https://soundcloud.com/taylor/cruel-acoustic',
+        }),
+      ].join('\n');
+
+      jest.spyOn(provider, 'runYtdlp').mockResolvedValueOnce(ndjson);
+
+      const res = await provider.searchTracks('Taylor Swift Cruel Summer', 10);
+      const ids = res.map((t) => t.externalId);
+
+      // Keeps exact, valid partial, missing-duration, and legitimate short ALLOW track; exact #1 first
+      expect(ids[0]).toBe('taylor/cruel-summer');
+      expect(ids).toContain('taylor/cruel');
+      expect(ids).toContain('fan/cruel-summer-nodur');
+      expect(ids).toContain('taylor/intro');
+
+      // Filters out wrong artist, 1-token noise, podcast, compilation, Nightcore, Acoustic
+      expect(ids).not.toContain('bananarama/cruel-summer');
+      expect(ids).not.toContain('dj/summer-vibes');
+      expect(ids).not.toContain('talk/ep12');
+      expect(ids).not.toContain('mixes/megamix');
+      expect(ids).not.toContain('nc/cruel-summer');
+      expect(ids).not.toContain('taylor/cruel-acoustic');
+
+      // Explicit Acoustic search keeps Acoustic and rejects Original studio
+      jest.spyOn(provider, 'runYtdlp').mockResolvedValueOnce(ndjson);
+      const acousticRes = await provider.searchTracks('Taylor Swift Cruel Summer Acoustic', 10);
+      expect(acousticRes.map((t) => t.externalId)).toEqual(['taylor/cruel-acoustic']);
     });
   });
 });

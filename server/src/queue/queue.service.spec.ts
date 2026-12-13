@@ -623,4 +623,33 @@ describe('QueueService — Smart Queue V2 Twin Integration', () => {
     expect(r1).toHaveLength(2);
     expect(r2).toHaveLength(2);
   });
+
+  it('rejects Deezer metadata-only/preview tracks from entering the room queue', async () => {
+    const actorUserId = 'owner-u1';
+    roomRepo.findOne.mockResolvedValue({
+      id: roomId,
+      ownerId: actorUserId,
+      hostId: actorUserId,
+      isPrivate: true,
+      status: 'active',
+    });
+
+    await expect(
+      service.addToQueue(roomId, actorUserId, {
+        provider: 'deezer',
+        externalId: '3135556',
+        title: 'Harder, Better, Faster, Stronger',
+        artistName: 'Daft Punk',
+      }),
+    ).rejects.toThrow(/Preview-only tracks cannot be added/i);
+
+    await expect(
+      service.addToQueue(roomId, actorUserId, {
+        provider: 'soundcloud',
+        externalId: 'sc-snip',
+        title: 'Clip',
+        isPreviewOnly: true,
+      }),
+    ).rejects.toThrow(/Preview-only tracks cannot be added/i);
+  });
 });

@@ -79,7 +79,7 @@ export function toComparableText(value: string): string {
 
 function extractFeaturedArtists(text: string): string[] {
   const featured: string[] = [];
-  const featRe = /\(?(?:feat\.?|ft\.?|featuring)\s+([^()[\]]+)\)?/gi;
+  const featRe = /(?:^|[\s(\[])(?:feat\.|ft\.|featuring\b|feat\b|ft\b)\s+([^()[\]]+)\)?/gi;
   let match: RegExpExecArray | null;
   while ((match = featRe.exec(text)) !== null) {
     const rawList = match[1]
@@ -133,10 +133,263 @@ export function cleanArtistName(rawArtist: string): string {
 export function extractPrimaryArtist(cleanArtist: string): string {
   if (!cleanArtist || cleanArtist === 'Unknown Artist') return 'Unknown Artist';
   const strippedFeat = cleanArtist
-    .replace(/\s*\(?(?:feat\.?|ft\.?|featuring)\s+.*$/i, '')
+    .replace(/\s*(?:\(|\[|\b)(?:feat\.|ft\.|featuring\b|feat\b|ft\b).*$/i, '')
     .trim();
   const split = strippedFeat.split(/\s*(?:,|&|\bx\b)\s*/i)[0]?.trim();
   return split || strippedFeat || cleanArtist;
+}
+
+export interface ConservativeMetadataInput {
+  title: string;
+  artistName?: string | null;
+  explicitArtist?: string | null;
+  uploaderName?: string | null;
+  artists?: string[];
+  isOfficialArtist?: boolean;
+  isTopicChannel?: boolean;
+  provider?: string | null;
+}
+
+export interface ConservativeMetadataResult {
+  title: string;
+  artistName: string;
+  primaryArtist: string;
+  featuredArtists: string[];
+  artists: string[];
+  uploaderName?: string;
+  confidence: 'high' | 'medium' | 'low';
+  splitApplied: boolean;
+}
+
+const PURE_VERSION_OR_PART_RE =
+  /^(?:taylor'?s\s*version|\d+\s*minute\s*version|from\s+the\s+vault|re[\s-]*record(?:ed|ing)|remaster(?:ed)?(?:\s*\d{4})?|live(?:\s+(?:at|from|in|on)\b.*)?|unplugged|acoustic(?:\s+version)?|stripped(?:\s+version)?|remix|rework|vip(?:\s+mix)?|bootleg|mashup|slowed(?:\s*(?:\+|and|&)\s*reverb)?|sped\s*up|speed\s*up|nightcore|instrumental|off\s+vocal|karaoke(?:\s+version)?|radio\s+edit|extended(?:\s+(?:mix|version))?|demo(?:\s+version)?|deluxe(?:\s+edition)?|clean(?:\s+version)?|explicit(?:\s+version)?|pt\.?\s*\d+|parts?\s+[ivx0-9-]+|vol\.?\s*\d+|original\s*mix|orchestral(?:\s+version)?|ost|theme)$/i;
+
+const NON_ARTIST_LEFT_PREFIX_RE =
+  /^(?:(?:part|pt|act|chapter|disc|track|vol|episode|ep)\.?\s*[ivx0-9]+|official\s*(?:music\s*)?(?:video|audio|lyrics?)|lyric\s*video|lyrics?|audio|full\s*album|playlist|mixtape|intro|outro|interlude)$/i;
+
+const UPLOADER_CHANNEL_HINT_RE =
+  /\b(?:lyrics?|lyric\s*video|lyrics?\d*\w*|4u|clouds?|music\s*hunter|nightcore|slowed|reverb|bass\s*boost(?:ed)?|syrebral|suicidesheep|trap\s*nation|majestic\s*casual|reupload(?:s|er)?|uploads?|archive|promotion|promo|editions?|chilled|vibes|aesthetic|beats?\s*channel|fm|tv|station)\b|^[a-z0-9._-]*[a-z][a-z0-9._-]*_\s*$|^7clouds$/i;
+
+function isPureVersionOrPartSuffix(segment: string): boolean {
+  const withoutParens = segment
+    .replace(BRACKET_RE, ' ')
+    .replace(PRESENTATION_NOISE_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!withoutParens) {
+    // Only brackets existed (e.g. "(Acoustic Version)" or "(Lyrics)")
+    const innerOnly = segment.replace(/^[【\[（(「『《]|[】\]）)」』》]$/g, '').trim();
+    return Boolean(innerOnly) && (PURE_VERSION_OR_PART_RE.test(innerOnly) || PRESERVE_VERSION_RE.test(innerOnly));
+  }
+  return PURE_VERSION_OR_PART_RE.test(withoutParens);
+}
+
+function isGenericOrMissingArtist(raw?: string | null): boolean {
+  const cleaned = toComparableText(raw || '');
+  return (
+    !cleaned ||
+    cleaned === 'unknown artist' ||
+    cleaned === 'unknown' ||
+    cleaned === 'youtube' ||
+    cleaned === 'youtube creator' ||
+    cleaned === 'youtube music' ||
+    cleaned === 'soundcloud' ||
+    cleaned === 'various artists'
+  );
+}
+
+export function isLikelyUploaderChannel(
+  rawArtist?: string | null,
+  options?: { isOfficialArtist?: boolean; isTopicChannel?: boolean },
+): boolean {
+  if (options?.isOfficialArtist || options?.isTopicChannel) {
+    return false;
+  }
+  const trimmed = (rawArtist || '').trim();
+  if (!trimmed || isGenericOrMissingArtist(trimmed)) {
+    return true;
+  }
+  if (UPLOADER_CHANNEL_HINT_RE.test(trimmed)) {
+    return true;
+  }
+  // Underscore-containing handles without spaces (e.g. "hyuraa_", "user_uploads")
+  if (!/\s/.test(trimmed) && trimmed.includes('_')) {
+    return true;
+  }
+  return false;
+}
+
+function isPlausibleArtistPrefix(left: string): boolean {
+  const trimmed = left.trim();
+  if (!trimmed || trimmed.length > 65) return false;
+  if (/^\d+$/.test(trimmed)) return false;
+  if (NON_ARTIST_LEFT_PREFIX_RE.test(trimmed)) return false;
+  if (/\b(?:reacts?|reaction|review|explained|breakdown|tutorial|lesson|how\s+to\s+play|podcast)\b/i.test(trimmed)) {
+    return false;
+  }
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length > 8) return false;
+  return true;
+}
+
+const CANONICAL_BRACKET_VERSION_RE =
+  /\b(taylor'?s\s*version|10\s*minute\s*version|from\s+the\s+vault|re[\s-]*record(?:ed|ing)|(?:\d{4}\s+)?remaster(?:ed)?(?:\s*\d{4})?|remix|rework|vip|bootleg|mashup|acoustic(?:\s*version)?|unplugged|stripped(?:\s*version)?|live(?:\s+(?:at|from|in|on|version|session)\b[^()[\]]*)?|extended(?:\s*(?:mix|version))?|radio\s*edit|instrumental|off\s*vocal|orchestral(?:\s*version)?|original\s*mix|deluxe(?:\s*edition)?|slowed(?:\s*(?:\+|and|&)\s*reverb)?|sped[\s-]*up|speed[\s-]*up|nightcore|karaoke(?:\s*version)?|demo(?:\s*version)?|clean(?:\s*version)?|explicit(?:\s*version)?|cover(?:\s*version)?)\b/i;
+
+function cleanDisplayTitlePreservingVersions(rawSegment: string): string {
+  const withoutPipeNoise = rawSegment
+    .replace(/\s*\|\s*(?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video)|lyrics?|4k|hd|hq|mv|glastonbury\s*\d{4}|vevo)\s*$/gi, '')
+    .trim();
+
+  let cleaned = withoutPipeNoise.replace(BRACKET_RE, (match) => {
+    const inner = match.replace(/^[【\[（(「『《]|[】\]）)」』》]$/g, '').trim();
+    if (PRESERVE_VERSION_RE.test(inner) || CANONICAL_BRACKET_VERSION_RE.test(inner)) {
+      return `(${inner})`;
+    }
+    if (/\b(?:feat\.?|ft\.?|featuring)\b/i.test(inner)) {
+      return `(${inner})`;
+    }
+    if (/\b(?:prod\.?|from\s+)/i.test(inner) && !PRESENTATION_NOISE_RE.test(inner)) {
+      PRESENTATION_NOISE_RE.lastIndex = 0;
+      return match;
+    }
+    PRESENTATION_NOISE_RE.lastIndex = 0;
+    return '';
+  });
+
+  cleaned = cleaned
+    .replace(/(?:\s+[-–—|])?\s*\bofficial\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer|mv)\b\s*$/gi, '')
+    .replace(/(?:\s+[-–—|])?\s*\b(?:lyric\s*video|lyrics?)\b\s*$/gi, '')
+    .replace(/\s*[-–—|~/]\s*$/, '')
+    .replace(/^\s*[-–—|~/]\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return cleaned || rawSegment.trim();
+}
+
+function artistsOverlap(a: string, b: string): boolean {
+  const na = toComparableText(cleanArtistName(a));
+  const nb = toComparableText(cleanArtistName(b));
+  if (!na || !nb || na === 'unknown artist' || nb === 'unknown artist') {
+    return false;
+  }
+  const ca = na.replace(/\s+/g, '');
+  const cb = nb.replace(/\s+/g, '');
+  return na === nb || ca === cb || (ca.length >= 4 && cb.includes(ca)) || (cb.length >= 4 && ca.includes(cb));
+}
+
+/**
+ * Conservatively separates "Artist - Song Title" from YouTube / SoundCloud titles without
+ * persisting fan/lyric uploader handles as canonical artist names or corrupting hyphenated titles.
+ */
+export function resolveConservativeArtistTitle(
+  input: ConservativeMetadataInput,
+): ConservativeMetadataResult {
+  const originalTitle = (input.title || '').normalize('NFC').trim();
+  const explicitRaw = (input.explicitArtist || '').normalize('NFC').trim();
+  const channelOrArtistRaw = (input.artistName || '').normalize('NFC').trim();
+  const uploaderRaw = (input.uploaderName ?? channelOrArtistRaw).normalize('NFC').trim() || undefined;
+
+  const preferArtistRaw = explicitRaw || channelOrArtistRaw;
+  const cleanedRawArtist = cleanArtistName(preferArtistRaw);
+  const uploaderSuspected = isLikelyUploaderChannel(channelOrArtistRaw, {
+    isOfficialArtist: input.isOfficialArtist,
+    isTopicChannel: input.isTopicChannel,
+  });
+
+  let finalArtist = isGenericOrMissingArtist(cleanedRawArtist) ? 'Unknown Artist' : cleanedRawArtist;
+  let finalTitle = cleanDisplayTitlePreservingVersions(originalTitle);
+  let confidence: 'high' | 'medium' | 'low' =
+    finalArtist !== 'Unknown Artist' && !uploaderSuspected ? 'high' : 'low';
+  let splitApplied = false;
+
+  // Split ONLY on spaced separator (preserves "Anti-Hero", "a-ha", "Ob-La-Di", etc.)
+  const sepMatch = originalTitle.match(/^(.*?)\s+[-–—]\s+(.*)$/);
+  if (sepMatch) {
+    const left = sepMatch[1].trim();
+    const right = sepMatch[2].trim();
+
+    if (left.length > 0 && right.length > 0 && !isPureVersionOrPartSuffix(right)) {
+      const cleanedLeft = cleanArtistName(left);
+      const cleanedRight = cleanArtistName(right);
+      const rightOverlap = !isGenericOrMissingArtist(cleanedRawArtist) && artistsOverlap(right, cleanedRawArtist);
+      const leftOverlap = !isGenericOrMissingArtist(cleanedRawArtist) && artistsOverlap(left, cleanedRawArtist);
+
+      const leftHasNoise = PRESENTATION_NOISE_RE.test(left);
+      PRESENTATION_NOISE_RE.lastIndex = 0;
+
+      if (rightOverlap && !leftOverlap) {
+        // Reversed format: "Title (Lyrics) - Artist"
+        finalArtist = isGenericOrMissingArtist(cleanedRight) ? cleanedRawArtist : cleanedRight;
+        finalTitle = cleanDisplayTitlePreservingVersions(left);
+        confidence = 'high';
+        splitApplied = true;
+      } else if (leftOverlap && !leftHasNoise && !isGenericOrMissingArtist(cleanedLeft)) {
+        // Channel/explicit artist matches left prefix -> strip redundant "Artist - " prefix cleanly
+        finalArtist = cleanedLeft.length >= cleanedRawArtist.length ? cleanedLeft : cleanedRawArtist;
+        finalTitle = cleanDisplayTitlePreservingVersions(right);
+        confidence = 'high';
+        splitApplied = true;
+      } else if (
+        !explicitRaw &&
+        !input.isOfficialArtist &&
+        !input.isTopicChannel &&
+        !leftHasNoise &&
+        isPlausibleArtistPrefix(left) &&
+        !isGenericOrMissingArtist(cleanedLeft)
+      ) {
+        // External YouTube/SoundCloud upload whose title uses "Actual Artist - Song Title"
+        // while channel/uploader differs (e.g. Lyrics4U, 7clouds, hyuraa_, AlexFan2024)
+        const rightCleaned = cleanDisplayTitlePreservingVersions(right);
+        if (rightCleaned.length > 0) {
+          finalArtist = cleanedLeft;
+          finalTitle = rightCleaned;
+          confidence = uploaderSuspected ? 'high' : 'medium';
+          splitApplied = true;
+        }
+      }
+    }
+  }
+
+  const featuredArtists = [
+    ...extractFeaturedArtists(originalTitle),
+    ...extractFeaturedArtists(preferArtistRaw),
+  ].filter((name, idx, arr) => arr.findIndex((x) => x.toLowerCase() === name.toLowerCase()) === idx);
+
+  const primaryArtist = extractPrimaryArtist(finalArtist);
+  const artistParts = [
+    primaryArtist !== 'Unknown Artist' ? primaryArtist : '',
+    ...finalArtist
+      .split(/\s*(?:,|\s&\s|\bx\b|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b)\s*/i)
+      .map((s) => s.trim())
+      .filter(Boolean),
+    ...featuredArtists,
+    ...(input.artists || []).map((s) => (s || '').trim()).filter(Boolean),
+  ].filter(Boolean);
+
+  const uniqueArtists: string[] = [];
+  const seenArtists = new Set<string>();
+  for (const a of artistParts) {
+    const key = a.toLowerCase();
+    if (!seenArtists.has(key)) {
+      seenArtists.add(key);
+      uniqueArtists.push(a);
+    }
+  }
+  if (uniqueArtists.length === 0) {
+    uniqueArtists.push('Unknown Artist');
+  }
+
+  return {
+    title: finalTitle || originalTitle || 'Unknown Title',
+    artistName: finalArtist,
+    primaryArtist: primaryArtist || 'Unknown Artist',
+    featuredArtists,
+    artists: uniqueArtists,
+    ...(uploaderRaw ? { uploaderName: uploaderRaw } : {}),
+    confidence,
+    splitApplied,
+  };
 }
 
 /**
@@ -155,12 +408,13 @@ export function normalizeTrackMetadata(rawTitle: string, rawArtist = ''): Normal
   ].filter((name, idx, arr) => arr.indexOf(name) === idx);
 
   // 1. Check if title contains an "Artist - Title" (or "Title (Official Video) - Artist") separator
+  // Guard against pure version suffixes like "Bohemian Rhapsody - Remastered 2011"
   const sepMatch = candidateTitle.match(/^(.*?)\s+[-–—~]\s+(.*)$/);
   if (sepMatch) {
     const left = sepMatch[1].trim();
     const right = sepMatch[2].trim();
 
-    if (left.length > 0 && right.length > 0) {
+    if (left.length > 0 && right.length > 0 && !isPureVersionOrPartSuffix(right)) {
       const cleanRight = cleanArtistName(right).toLowerCase();
       const cleanOrigArtist = cleanArtistName(originalArtist).toLowerCase();
       const leftHasNoise = PRESENTATION_NOISE_RE.test(left);

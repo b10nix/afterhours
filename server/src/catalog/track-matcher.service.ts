@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { resolveConservativeArtistTitle } from '../common/title-cleaner';
 import { CanonicalTrack, CanonicalVersionType } from '../database/entities';
 
 export interface ParsedTrackIdentity {
@@ -23,6 +24,10 @@ export interface MatchCandidateInput {
   title: string;
   artistName: string;
   artists?: string[];
+  uploaderName?: string | null;
+  isOfficialArtist?: boolean;
+  isTopicChannel?: boolean;
+  provider?: string | null;
   albumTitle?: string | null;
   durationMs?: number;
   isrc?: string | null;
@@ -35,27 +40,44 @@ const DURATION_ISRC_TOLERANCE_MS = 5000;
 @Injectable()
 export class TrackMatcherService {
   /**
-   * Parses version markers and normalizes title & artist tokens conservatively.
+   * Parses version markers and normalizes title & artist tokens conservatively,
+   * preventing fan/lyric channel uploader names from polluting canonical artist identity.
    */
   public parseIdentity(input: {
     title: string;
     artistName: string;
     artists?: string[];
+    uploaderName?: string | null;
+    isOfficialArtist?: boolean;
+    isTopicChannel?: boolean;
+    provider?: string | null;
     explicit?: boolean | null;
   }): ParsedTrackIdentity {
-    const rawTitle = (input.title || '').trim();
-    const rawArtist = (input.artistName || 'Unknown Artist').trim() || 'Unknown Artist';
+    const resolved = resolveConservativeArtistTitle({
+      title: input.title || '',
+      artistName: input.artistName,
+      uploaderName: input.uploaderName,
+      artists: input.artists,
+      isOfficialArtist: input.isOfficialArtist,
+      isTopicChannel: input.isTopicChannel,
+      provider: input.provider,
+    });
+
+    const cleanInputTitle = resolved.title;
+    const rawArtist = resolved.artistName || 'Unknown Artist';
 
     const { versionType, markers, strippedTitle, detectedExplicit } =
-      this.extractVersionMarkers(rawTitle);
+      this.extractVersionMarkers(cleanInputTitle);
 
-    const normalizedTitle = this.normalizeText(strippedTitle || rawTitle);
-    const artistList = this.parseArtists(rawArtist, input.artists);
-    const primaryArtist = artistList[0] || 'Unknown Artist';
+    const normalizedTitle = this.normalizeText(strippedTitle || cleanInputTitle);
+    const artistList = this.parseArtists(rawArtist, resolved.artists);
+    const primaryArtist = resolved.primaryArtist !== 'Unknown Artist'
+      ? resolved.primaryArtist
+      : artistList[0] || 'Unknown Artist';
     const normalizedArtist = this.normalizeArtistToken(primaryArtist);
 
     return {
-      baseTitle: (strippedTitle || rawTitle).trim() || 'Unknown Title',
+      baseTitle: (strippedTitle || cleanInputTitle).trim() || 'Unknown Title',
       normalizedTitle,
       primaryArtist,
       normalizedArtist,
@@ -154,7 +176,7 @@ export class TrackMatcherService {
       .normalize('NFKD')
       .replace(/[\u0300-\u036f]/g, '')
       .toLowerCase()
-      .replace(/\s*(feat\.?|ft\.?|featuring)\s+[^\(\)\[\]-]+/gi, ' ')
+      .replace(/\s*\b(?:feat\.?|ft\.?|featuring)\b\s+[^\(\)\[\]-]+/gi, ' ')
       .replace(/[^\p{L}\p{N}\s]/gu, ' ')
       .replace(/\s+/g, ' ')
       .trim();

@@ -210,9 +210,11 @@ export class DeezerProvider implements IMusicProvider {
       canSearchArtists: true,
       canSearchAlbums: true,
       canGetTrackDetails: true,
-      canStream: true,
-      canSeek: true,
+      canStream: false,
+      canSeek: false,
       requiresAuth: false,
+      supportsFullTrackPlayback: false,
+      metadataOnly: true,
     };
   }
 
@@ -1261,6 +1263,7 @@ export class DeezerProvider implements IMusicProvider {
       throw new BadRequestException('Invalid Deezer track ID.');
     }
 
+    const arlStatus = this.getArlStatusRaw();
     const track = await this.fetchJsonAllowNotFound<
       DeezerApiTrack & { error?: DeezerApiErrorPayload }
     >(`https://api.deezer.com/track/${cleanId}`);
@@ -1274,29 +1277,24 @@ export class DeezerProvider implements IMusicProvider {
       });
     }
 
-    // Legitimate preview/stream resolution without DRM bypass — explicitly marked preview-only
-    if (track.preview && /^https?:\/\//i.test(track.preview)) {
-      return {
-        sourceType: 'url',
-        uri: track.preview,
-        bitrateKbps: 128,
-        seekable: true,
-        durationMs: 30_000,
-        isPreviewOnly: true,
-      };
-    }
+    // Feasibility gate: Deezer public API only supplies 30-second preview clips (`track.preview`),
+    // and full-track streaming via ARL requires unsupported internal DRM/encryption bypasses.
+    // Keep Deezer strictly metadata-only and NEVER return a 30s preview URL to playback.
+    const message = arlStatus.configured
+      ? 'Deezer ARL full-track audio streaming is not supported/verified; Deezer remains metadata-only and 30-second previews cannot be played.'
+      : 'Deezer full-track playback is not available; 30-second catalog previews are metadata-only and cannot be played.';
 
     throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
       code: 'NO_PLAYABLE_SOURCE',
-      message: 'Deezer full-track playback is not available for this track without licensed stream access.',
+      message,
       retryable: false,
       provider: 'deezer',
     });
   }
 
   public async downloadPreviewToFile(
-    externalId: string,
-    destPath: string,
+    _externalId: string,
+    _destPath: string,
   ): Promise<{
     ext: string;
     codec: string;
@@ -1304,31 +1302,12 @@ export class DeezerProvider implements IMusicProvider {
     bitrateKbps: number;
     durationMs?: number;
   }> {
-    const resolved = await this.resolvePlayback(externalId);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
-    try {
-      const resp = await fetch(resolved.uri, { signal: controller.signal });
-      if (!resp.ok || !resp.body) {
-        throw new Error(`Deezer preview download failed with HTTP ${resp.status}`);
-      }
-      const { pipeline } = await import('stream/promises');
-      const { Readable } = await import('stream');
-      await pipeline(Readable.fromWeb(resp.body as any), fs.createWriteStream(destPath));
-      const stat = await fs.promises.stat(destPath);
-      if (!stat.isFile() || stat.size <= 0) {
-        throw new Error('Deezer preview download produced an empty file');
-      }
-      return {
-        ext: '.mp3',
-        codec: 'mp3',
-        container: 'mp3',
-        bitrateKbps: resolved.bitrateKbps || 128,
-        durationMs: resolved.durationMs,
-      };
-    } finally {
-      clearTimeout(timer);
-    }
+    throw createPlaybackHttpException(HttpStatus.UNPROCESSABLE_ENTITY, {
+      code: 'NO_PLAYABLE_SOURCE',
+      message: 'Deezer 30-second previews are metadata-only and cannot be downloaded for playback.',
+      retryable: false,
+      provider: 'deezer',
+    });
   }
 
   public async verifyConnectionAndArl(): Promise<DeezerVerificationResult> {
@@ -1672,6 +1651,10 @@ export class DeezerProvider implements IMusicProvider {
       isPlayable: false,
       isAvailable: t.readable !== false,
       isPreviewOnly: true,
+      metadataAvailable: true,
+      hasFullTrackPlayback: false,
+      hasPreviewOnlyPlayback: Boolean(t.preview),
+      playbackVerified: false,
       playbackCapabilities: {
         streamType: 'none',
         seekable: false,

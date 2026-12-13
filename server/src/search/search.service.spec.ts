@@ -204,4 +204,74 @@ describe('SearchService', () => {
       }),
     );
   });
+
+  it('excludes preview-only Deezer results and Deezer-only local tracks from search API output', async () => {
+    const trackRepo = {
+      find: jest.fn().mockResolvedValue([
+        {
+          id: 't-dz-only',
+          title: 'Preview Only Song',
+          artistName: 'Test Artist',
+          sources: [{ sourceType: 'external', status: 'active', provider: 'deezer' }],
+        },
+        {
+          id: 't-yt-local',
+          title: 'Playable Local Song',
+          artistName: 'Test Artist',
+          sources: [{ sourceType: 'external', status: 'active', provider: 'youtube' }],
+        },
+      ]),
+    } as any;
+    const emptyRepo = { find: jest.fn().mockResolvedValue([]) } as any;
+    const pm = {
+      searchDiscovery: jest.fn().mockResolvedValue({
+        tracks: [
+          {
+            id: 'deezer:100',
+            provider: 'deezer',
+            externalId: '100',
+            title: 'Deezer Preview',
+            artistName: 'Artist',
+            durationMs: 200000,
+            isPlayable: false,
+            isAvailable: true,
+            isPreviewOnly: true,
+            hasFullTrackPlayback: false,
+            sourceAttribution: 'Deezer',
+            playbackCapabilities: { streamType: 'none', seekable: false },
+          },
+          {
+            id: 'youtube:yt-ok',
+            provider: 'youtube',
+            externalId: 'yt-ok',
+            title: 'Real YouTube Track',
+            artistName: 'Artist',
+            durationMs: 200000,
+            isPlayable: true,
+            isAvailable: true,
+            isPreviewOnly: false,
+            hasFullTrackPlayback: true,
+            sourceAttribution: 'YouTube',
+            playbackCapabilities: { streamType: 'direct_url', seekable: true },
+          },
+        ],
+        playlists: [],
+      }),
+    } as any;
+
+    const svc = new SearchService(
+      trackRepo,
+      emptyRepo,
+      emptyRepo,
+      emptyRepo,
+      emptyRepo,
+      emptyRepo,
+      pm,
+    );
+
+    const res = await svc.search('Artist Song', 'tracks', 20);
+    expect(res.tracks.map((t) => t.id)).toEqual(['t-yt-local']);
+    expect(res.externalTracks.map((t) => t.id)).toEqual(['youtube:yt-ok']);
+    expect(res.externalTracks.some((t) => t.provider === 'deezer')).toBe(false);
+  });
 });

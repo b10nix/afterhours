@@ -544,4 +544,41 @@ describe('YouTubeInnertubeService — Smart Queue V2 Circuit Breaker, Cache & Si
     expect(reOpened.openCount).toBe(2);
     expect(reOpened.cooldownRemainingMs).toBeGreaterThan(60_000);
   });
+
+  it('extracts actual Artist - Title on lyrics channels, strips spurious badges, and preserves uploaderName', () => {
+    const lyricVideo: ParsedInnertubeVideo = {
+      videoId: 'lyric123456',
+      title: 'Taylor Swift - Cruel Summer (Official Lyric Video)',
+      channelName: 'Lyrics4U',
+      durationSec: 178,
+      views: 5_000_000,
+      isOfficialArtist: false,
+      isVerified: true, // YouTube channel checkmark for a third-party lyric uploader
+      isTopicChannel: false,
+      thumbnail: 'https://i.ytimg.com/vi/lyric123456/hqdefault.jpg',
+    };
+    const normalized = service.toNormalizedTrack(lyricVideo);
+    expect(normalized.artistName).toBe('Taylor Swift');
+    expect(normalized.title).toBe('Cruel Summer');
+    expect(normalized.uploaderName).toBe('Lyrics4U');
+    expect(normalized.isVerified).toBe(false);
+    expect(normalized.isOfficialArtist).toBe(false);
+
+    const officialVideo: ParsedInnertubeVideo = {
+      videoId: 'off12345678',
+      title: 'Taylor Swift - Cruel Summer (Official Audio)',
+      channelName: 'Taylor Swift',
+      durationSec: 178,
+      views: 120_000_000,
+      isOfficialArtist: true,
+      isVerified: true,
+      isTopicChannel: false,
+      thumbnail: 'https://i.ytimg.com/vi/off12345678/hqdefault.jpg',
+    };
+    const officialNormalized = service.toNormalizedTrack(officialVideo);
+    expect(officialNormalized.artistName).toBe('Taylor Swift');
+    expect(officialNormalized.title).toBe('Cruel Summer');
+    expect(officialNormalized.isOfficialArtist).toBe(true);
+    expect(officialNormalized.isVerified).toBe(true);
+  });
 });

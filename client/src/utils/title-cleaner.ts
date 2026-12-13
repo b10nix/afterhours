@@ -53,7 +53,7 @@ export interface NormalizedMetadata {
 
 function extractFeaturedArtists(text: string): string[] {
   const featured: string[] = [];
-  const featRe = /\(?(?:feat\.?|ft\.?|featuring)\s+([^()[\]]+)\)?/gi;
+  const featRe = /(?:^|[\s(\[])(?:feat\.|ft\.|featuring\b|feat\b|ft\b)\s+([^()[\]]+)\)?/gi;
   let match: RegExpExecArray | null;
   while ((match = featRe.exec(text)) !== null) {
     const rawList = match[1]
@@ -177,4 +177,17 @@ export function getArtworkImageClass(artworkUrl?: string | null): string {
     return 'w-full h-full object-cover scale-[1.34]';
   }
   return 'w-full h-full object-cover';
+}
+
+export function formatOptionalDuration(ms?: number | null): string | null {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) {
+    return null;
+  }
+  const totalSec = Math.floor(ms / 1000);
+  if (totalSec <= 0) {
+    return null;
+  }
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return `${min}:${sec.toString().padStart(2, '0')}`;
 }

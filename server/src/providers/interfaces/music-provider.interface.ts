@@ -11,6 +11,8 @@ export interface ProviderCapabilities {
   canStream: boolean;
   canSeek: boolean;
   requiresAuth: boolean;
+  supportsFullTrackPlayback?: boolean;
+  metadataOnly?: boolean;
 }
 
 export interface NormalizedTrack {
@@ -19,6 +21,7 @@ export interface NormalizedTrack {
   externalId: string; // e.g. "dQw4w9WgXcQ"
   title: string;
   artistName: string;
+  uploaderName?: string;
   artistId?: string;
   artists?: string[];
   albumTitle?: string;
@@ -36,6 +39,10 @@ export interface NormalizedTrack {
   isPlayable: boolean;
   isAvailable: boolean;
   isPreviewOnly?: boolean;
+  metadataAvailable?: boolean;
+  hasFullTrackPlayback?: boolean;
+  hasPreviewOnlyPlayback?: boolean;
+  playbackVerified?: boolean;
   playbackCapabilities: {
     streamType: 'direct_url' | 'stream' | 'none';
     seekable: boolean;

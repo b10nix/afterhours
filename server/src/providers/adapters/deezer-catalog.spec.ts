@@ -564,4 +564,102 @@ describe('DeezerProvider — M8.1 Album & Artist Catalog', () => {
       expect(taylorCount).toBeLessThanOrEqual(3);
     });
   });
+
+  describe('Batch 1 Stage 2 — Metadata-Only Separation & Preview Playback Rejection', () => {
+    it('exposes explicit metadataOnly/no-stream capabilities and marks search results non-playable with separate metadata flags', async () => {
+      const caps = provider.getCapabilities();
+      expect(caps.canSearchTracks).toBe(true);
+      expect(caps.canStream).toBe(false);
+      expect(caps.metadataOnly).toBe(true);
+      expect(caps.supportsFullTrackPlayback).toBe(false);
+
+      global.fetch = jest.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [
+            {
+              id: 3135556,
+              title: 'Harder, Better, Faster, Stronger',
+              duration: 226,
+              preview: 'https://cdnt-preview.dzcdn.net/preview.mp3',
+              readable: true,
+              isrc: 'GBDUW0000059',
+              artist: { id: 27, name: 'Daft Punk' },
+              album: { id: 302127, title: 'Discovery', cover_xl: 'https://cdn/cover.jpg' },
+            },
+          ],
+        }),
+      }) as any;
+
+      const tracks = await provider.searchTracks('Daft Punk Harder Better Faster Stronger', 5);
+      expect(tracks).toHaveLength(1);
+      expect(tracks[0]).toMatchObject({
+        provider: 'deezer',
+        metadataAvailable: true,
+        hasFullTrackPlayback: false,
+        hasPreviewOnlyPlayback: true,
+        playbackVerified: false,
+        isPlayable: false,
+        isPreviewOnly: true,
+        playbackCapabilities: { streamType: 'none', seekable: false },
+      });
+    });
+
+    it('rejects resolvePlayback and downloadPreviewToFile without returning 30s preview URLs even when encrypted ARL is configured, without leaking ARL', async () => {
+      const fs = await import('fs');
+      const os = await import('os');
+      const path = await import('path');
+      const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'dz-arl-test-'));
+      try {
+        const cfg = {
+          get: jest.fn((key: string, def?: any) => {
+            if (key === 'deezer.enabled') return true;
+            if (key === 'storage.dataDir') return tmpDir;
+            if (key === 'auth.jwtSecret') return 'test-secret-key-min-32-chars-padding!!';
+            return def;
+          }),
+        } as unknown as ConfigService;
+
+        const secretArl = 'supersecret_deezer_arl_token_1234567890';
+        const arlProvider = new DeezerProvider(cfg);
+        arlProvider.saveEncryptedArl(secretArl);
+
+        global.fetch = jest.fn().mockResolvedValue({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 3135556,
+            title: 'Harder, Better, Faster, Stronger',
+            preview: 'https://cdnt-preview.dzcdn.net/preview.mp3',
+          }),
+        }) as any;
+
+        await expect(arlProvider.resolvePlayback('3135556')).rejects.toMatchObject({
+          response: expect.objectContaining({
+            code: 'NO_PLAYABLE_SOURCE',
+            provider: 'deezer',
+          }),
+        });
+
+        try {
+          await arlProvider.resolvePlayback('3135556');
+        } catch (err: any) {
+          expect(JSON.stringify(err)).not.toContain(secretArl);
+          expect(JSON.stringify(err)).not.toContain('cdnt-preview.dzcdn.net');
+        }
+
+        await expect(
+          arlProvider.downloadPreviewToFile('3135556', path.join(tmpDir, 'out.mp3')),
+        ).rejects.toMatchObject({
+          response: expect.objectContaining({
+            code: 'NO_PLAYABLE_SOURCE',
+            provider: 'deezer',
+          }),
+        });
+      } finally {
+        await fs.promises.rm(tmpDir, { recursive: true, force: true });
+      }
+    });
+  });
 });

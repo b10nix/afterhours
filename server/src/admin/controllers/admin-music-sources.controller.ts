@@ -96,7 +96,7 @@ export class AdminMusicSourcesController {
           enabled: policy.deezerEnabled,
           mode: policy.deezerEnabled ? 'enabled' : 'disabled',
           supportsSearch: true,
-          supportsPlayback: true,
+          supportsPlayback: this.deezerProvider?.getCapabilities().canStream ?? false,
           adapterAvailable: this.deezerProvider?.isEnabled() ?? false,
           credentialRequired: false,
           credentialConfigured: deezerArl.configured,

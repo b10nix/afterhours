@@ -22,6 +22,7 @@ import {
 import {
   extractBaseSongIdentity,
   isSameUnderlyingSong,
+  resolveConservativeArtistTitle,
   type BaseSongIdentity,
 } from '../../common/title-cleaner';
 
@@ -675,7 +676,26 @@ export class YouTubeInnertubeService {
       // Pre-evaluate exact artist/title & version match tier to prevent exact official
       // studio uploads from being pushed below covers/live/wrong-artist before outer ranking.
       const matchEval = queryLower
-        ? evaluateSearchTrackMatch(this.toNormalizedTrack(video), rawQuery)
+        ? evaluateSearchTrackMatch(
+            {
+              id: `youtube:${video.videoId}`,
+              provider: 'youtube',
+              externalId: video.videoId,
+              title: video.title,
+              artistName: video.channelName || 'YouTube',
+              artistId: video.artistBrowseId,
+              durationMs: Math.round((video.durationSec || 0) * 1000),
+              artworkUrl: video.thumbnail || `https://i.ytimg.com/vi/${video.videoId}/hqdefault.jpg`,
+              sourceAttribution: 'YouTube',
+              isOfficialArtist: video.isOfficialArtist,
+              isVerified: video.isVerified,
+              views: video.views || undefined,
+              isPlayable: true,
+              isAvailable: true,
+              playbackCapabilities: { streamType: 'direct_url', seekable: true },
+            },
+            rawQuery,
+          )
         : null;
       if (matchEval?.isVerifiedExactYouTube) {
         score += 120;
@@ -1174,21 +1194,46 @@ export class YouTubeInnertubeService {
   }
 
   public toNormalizedTrack(video: ParsedInnertubeVideo): NormalizedTrack {
+    const cleaned = resolveConservativeArtistTitle({
+      title: video.title,
+      artistName: video.channelName,
+      uploaderName: video.channelName,
+      isOfficialArtist: video.isOfficialArtist,
+      isTopicChannel: video.isTopicChannel,
+      provider: 'youtube',
+    });
+    const uploaderNorm = (video.channelName || '').toLowerCase().trim();
+    const artistNorm = cleaned.artistName.toLowerCase().trim();
+    const thirdPartyUploader =
+      cleaned.splitApplied &&
+      !video.isOfficialArtist &&
+      !video.isTopicChannel &&
+      Boolean(uploaderNorm) &&
+      !uploaderNorm.includes(artistNorm) &&
+      !artistNorm.includes(uploaderNorm);
+
     return {
       id: `youtube:${video.videoId}`,
       provider: 'youtube',
       externalId: video.videoId,
-      title: video.title,
-      artistName: video.channelName || 'YouTube',
+      title: cleaned.title,
+      artistName: cleaned.artistName || 'YouTube',
+      ...(video.channelName ? { uploaderName: video.channelName } : {}),
+      ...(cleaned.artists.length > 0 ? { artists: cleaned.artists } : {}),
       artistId: video.artistBrowseId,
       durationMs: Math.round((video.durationSec || 0) * 1000),
       artworkUrl: video.thumbnail || `https://i.ytimg.com/vi/${video.videoId}/hqdefault.jpg`,
       sourceAttribution: 'YouTube',
-      isOfficialArtist: video.isOfficialArtist,
-      isVerified: video.isVerified,
+      isOfficialArtist: thirdPartyUploader ? false : video.isOfficialArtist,
+      isVerified: thirdPartyUploader ? false : video.isVerified,
       views: video.views || undefined,
       isPlayable: true,
       isAvailable: true,
+      isPreviewOnly: false,
+      metadataAvailable: true,
+      hasFullTrackPlayback: true,
+      hasPreviewOnlyPlayback: false,
+      playbackVerified: false,
       playbackCapabilities: {
         streamType: 'direct_url',
         seekable: true,
